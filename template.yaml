@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Welt on AWS Lambda: the Slack Events API frontend for AgentCore agents.
+  Welt on AWS Lambda: the Slack Events API frontend for AI agents on
+  AgentCore, Lambda Web Functions, or any HTTPS endpoint.
   Deploy with the AWS SAM CLI (see docs/lambda.md).
 
 Parameters:
@@ -41,6 +42,23 @@ Parameters:
     Default: ""
     Description: ARN of that Gateway, for the function's invocation permission.
 
+  AgentUrl:
+    Type: String
+    Default: ""
+    Description: Base URL of an agent served over HTTP outside AgentCore Runtime, used instead of AgentArn and AgentGatewayUrl.
+  AgentSigv4Service:
+    Type: String
+    Default: ""
+    Description: Service to sign AgentUrl requests for with SigV4 (lambda for a Lambda Web Function); leave empty to send them unsigned.
+  AgentSigv4Region:
+    Type: String
+    Default: ""
+    Description: Region to sign AgentUrl requests for, with AgentSigv4Service.
+  WebFunctionArn:
+    Type: String
+    Default: ""
+    Description: ARN of the Lambda Web Function at AgentUrl, for the function's invocation permission on its endpoints.
+
 Rules:
   SlackCredentials:
     Assertions:
@@ -57,7 +75,8 @@ Rules:
           Fn::Or:
             - Fn::Not: [Fn::Equals: [!Ref AgentArn, ""]]
             - Fn::Not: [Fn::Equals: [!Ref AgentGatewayUrl, ""]]
-        AssertDescription: Set AgentArn or AgentGatewayUrl.
+            - Fn::Not: [Fn::Equals: [!Ref AgentUrl, ""]]
+        AssertDescription: Set AgentArn, AgentGatewayUrl, or AgentUrl.
   GatewaySettings:
     Assertions:
       - Assert:
@@ -69,11 +88,23 @@ Rules:
                 - Fn::Not: [Fn::Equals: [!Ref AgentGatewayUrl, ""]]
                 - Fn::Not: [Fn::Equals: [!Ref GatewayArn, ""]]
         AssertDescription: Set AgentGatewayUrl and GatewayArn together.
+  Sigv4Settings:
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals: [!Ref AgentSigv4Service, ""]
+                - Fn::Equals: [!Ref AgentSigv4Region, ""]
+            - Fn::And:
+                - Fn::Not: [Fn::Equals: [!Ref AgentSigv4Service, ""]]
+                - Fn::Not: [Fn::Equals: [!Ref AgentSigv4Region, ""]]
+        AssertDescription: Set AgentSigv4Service and AgentSigv4Region together.
 
 Conditions:
   UseSlackSecret: !Not [!Equals [!Ref SlackSecretArn, ""]]
   UseGateway: !Not [!Equals [!Ref AgentGatewayUrl, ""]]
   UseAgentArn: !Not [!Equals [!Ref AgentArn, ""]]
+  UseWebFunction: !Not [!Equals [!Ref WebFunctionArn, ""]]
 
 Resources:
   WeltFunction:
@@ -84,7 +115,7 @@ Resources:
       BuildMethod: makefile
     Properties:
       FunctionName: !Ref FunctionName
-      Description: Slack frontend for AI agents on Amazon Bedrock AgentCore Runtime.
+      Description: A Slack frontend for AI agents on Amazon Bedrock AgentCore, AWS Lambda, and anywhere else they serve HTTP.
       CodeUri: .
       Handler: lambda_function.lambda_handler
       # The Makefile reads the Python version from here, and Renovate raises it
@@ -114,6 +145,9 @@ Resources:
           SLACK_SIGNING_SECRET: !Ref SlackSigningSecret
           AGENT_ARN: !Ref AgentArn
           AGENT_GATEWAY_URL: !Ref AgentGatewayUrl
+          AGENT_URL: !Ref AgentUrl
+          AGENT_SIGV4_SERVICE: !Ref AgentSigv4Service
+          AGENT_SIGV4_REGION: !Ref AgentSigv4Region
       Policies:
         - Statement:
             # Bolt acks each event within Slack's 3-second window and
@@ -132,6 +166,12 @@ Resources:
               - Effect: Allow
                 Action: bedrock-agentcore:InvokeGateway
                 Resource: !Ref GatewayArn
+              - !Ref AWS::NoValue
+            - !If
+              - UseWebFunction
+              - Effect: Allow
+                Action: lambda:InvokeWebFunctionEndpoint
+                Resource: !Sub ${WebFunctionArn}/endpoint/*
               - !Ref AWS::NoValue
             - !If
               - UseAgentArn

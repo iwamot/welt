@@ -2,18 +2,18 @@
 
 [![ghcr.io](https://img.shields.io/github/v/release/iwamot/welt?logo=docker&label=ghcr.io)](https://github.com/iwamot/welt/pkgs/container/welt)
 
-**A Slack frontend for AI agents on Amazon Bedrock AgentCore.**
+**A Slack frontend for AI agents on Amazon Bedrock AgentCore, AWS Lambda, and anywhere else they serve HTTP.**
 
 ![Welt in a Slack thread: a request is sent, the agent streams a reply, pauses on an approval question with Approve/Cancel buttons and a text field, and proceeds once approved](docs/images/interrupt-demo.gif)
 
-Welt forwards conversations to your agent on AgentCore and streams the reply back into the Slack thread.
+Welt forwards conversations to your agent — on AgentCore Runtime, on Lambda Web Functions, or wherever it serves HTTP — and streams the reply back into the Slack thread.
 
 You focus on the agent — model, tools, MCP, memory. Welt handles the Slack side — tokens, event intake, history fetch, streaming rendering, and uploading the files your agent generates.
 
 The pieces line up like this:
 
 ```
-Slack ⇄ Welt ⇄ AgentCore Runtime
+Slack ⇄ Welt ⇄ AgentCore Runtime, Lambda Web Functions, or any HTTPS endpoint
                 └── your agent, using an adapter for Welt's JSON wire
 ```
 
@@ -44,7 +44,7 @@ SLACK_APP_TOKEN=xapp-1-...
 SLACK_BOT_TOKEN=xoxb-...
 ```
 
-With neither `AGENT_ARN` nor `AGENT_GATEWAY_URL` set, Welt runs in local mode: it forwards conversations to the agent at `http://localhost:8080`.
+With none of `AGENT_ARN`, `AGENT_GATEWAY_URL` and `AGENT_URL` set, Welt runs in local mode: it forwards conversations to the agent at `http://localhost:8080`.
 
 ### 3. Run Welt
 
@@ -68,14 +68,15 @@ To continue the conversation, reply in that thread. A post outside it starts a n
 
 ## Deployment
 
-The Quick Start keeps everything on your machine. For real use, the agent goes to AgentCore and Welt goes somewhere it keeps running.
+The Quick Start keeps everything on your machine. For real use, the agent goes to AgentCore or AWS Lambda, and Welt goes somewhere it keeps running.
 
-**The agent** is one of two things:
+**The agent** is one of three things:
 
 - Your own, on AgentCore Runtime. Build it on one of the [adapters](#agent-side-adapters), with its example agent as the reference — deploying that example as it is makes a fine start — and deploy it; each example's README has a **Deploy** section. `AGENT_ARN` is the agent runtime ARN.
 - A [managed harness](docs/harness.md), with no agent code at all. Follow the [AgentCore CLI setup](docs/harness.md#create-a-harness) to create one; `AGENT_ARN` is its ARN.
+- Your own, served over HTTP anywhere else — on AWS Lambda Web Functions, for one. `AGENT_URL` is its base URL; see [Invoking an Agent by URL](docs/agent-url.md).
 
-To invoke either directly, add `AGENT_ARN` to your `.env` file and restart Welt:
+To invoke an agent on AgentCore directly, add `AGENT_ARN` to your `.env` file and restart Welt:
 
 ```sh
 AGENT_ARN=arn:aws:bedrock-agentcore:...
@@ -137,8 +138,11 @@ Optional environment variables, all with working defaults:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AGENT_ARN` | (unset) | The AgentCore Runtime agent — or managed harness — to invoke, as its own ARN or as one of its endpoints' (`.../runtime-endpoint/<name>`, `.../harness-endpoint/<name>`); an endpoint ARN selects that endpoint, and an ARN naming none invokes the `DEFAULT` endpoint. With both this and `AGENT_GATEWAY_URL` unset, Welt invokes the local agent at `http://localhost:8080` for development. |
+| `AGENT_ARN` | (unset) | The AgentCore Runtime agent — or managed harness — to invoke, as its own ARN or as one of its endpoints' (`.../runtime-endpoint/<name>`, `.../harness-endpoint/<name>`); an endpoint ARN selects that endpoint, and an ARN naming none invokes the `DEFAULT` endpoint. With this, `AGENT_GATEWAY_URL` and `AGENT_URL` all unset, Welt invokes the local agent at `http://localhost:8080` for development. |
 | `AGENT_GATEWAY_URL` | (unset) | IAM-authenticated Gateway target base URL, such as `https://<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com/agent`. Set it alone to POST to the Gateway without a Runtime ARN; also set `AGENT_ARN` to use the SDK endpoint-override mode. Both modes carry conversation turns and interrupt responses. See [Gateway routing](docs/gateway.md). |
+| `AGENT_URL` | (unset) | The base URL of an agent served over HTTP outside AgentCore Runtime, such as on AWS Lambda. Welt POSTs conversation turns and interrupt responses to its `/invocations`. Cannot be combined with `AGENT_ARN` or `AGENT_GATEWAY_URL`. See [Invoking an Agent by URL](docs/agent-url.md). |
+| `AGENT_SIGV4_SERVICE` | (unset) | The service name to sign `AGENT_URL` requests for with SigV4, using Welt's AWS credentials. Set it with `AGENT_SIGV4_REGION`; leave both unset to send the requests unsigned. |
+| `AGENT_SIGV4_REGION` | (unset) | The region to sign `AGENT_URL` requests for. Set it with `AGENT_SIGV4_SERVICE`. |
 | `AGENT_MANAGES_HISTORY` | `false` | What Welt sends per turn: the full thread history (`false`), or only the new messages (`true`). Set `true` only when your agent keeps its own history, which would otherwise hold each earlier turn twice. |
 | `FILE_INPUT_MODALITIES` | (unset) | Comma-separated modalities to accept from Slack uploads; unset disables file input. See [Files](docs/files.md). |
 | `LOG_LEVEL` | `INFO` | Logging level for Welt's own loggers. |

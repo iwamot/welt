@@ -8,16 +8,17 @@ One exception: a [managed harness](harness.md) is invoked through AgentCore's ty
 
 ## Transport
 
-The wire rides AgentCore's invoke surface, in one of two modes:
+The wire rides AgentCore's invoke surface, or the same HTTP surface served elsewhere, in one of three modes:
 
 | Mode | Request | Reply |
 |---|---|---|
 | Deployed (`AGENT_ARN` is a Runtime agent ARN) | `InvokeAgentRuntime` with the JSON payload | SSE stream |
-| Local (`AGENT_ARN` unset) | `POST http://localhost:8080/invocations`, `Accept: text/event-stream` | SSE stream |
+| By URL (`AGENT_URL`) | `POST <AGENT_URL>/invocations`, `Accept: text/event-stream`, signed with SigV4 when `AGENT_SIGV4_SERVICE` and `AGENT_SIGV4_REGION` are set | SSE stream |
+| Local (none of `AGENT_ARN`, `AGENT_GATEWAY_URL` and `AGENT_URL` set) | `POST http://localhost:8080/invocations`, `Accept: text/event-stream` | SSE stream |
 
 A harness ARN in `AGENT_ARN` is neither: it selects `InvokeHarness`, the exception above.
 
-Local mode targets the surface the AgentCore SDK's local server provides — the session id travels in the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header. The agent doesn't have to be up when Welt starts; each conversation opens a fresh connection, so the agent can start, stop, or be swapped at any time.
+Local mode targets the surface the AgentCore SDK's local server provides — the session id travels in the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header. A request by URL carries the same header, so an agent built on the AgentCore SDK reads it the same way wherever it is served; it also carries `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`, and an `X-Amz-Content-SHA256` header with the payload hash, which Lambda Web Functions require of a signed request. The agent doesn't have to be up when Welt starts; each conversation opens a fresh connection, so the agent can start, stop, or be swapped at any time.
 
 In the reply stream, each event is one `data: {json}` SSE line carrying a JSON object. Anything else on the stream is ignored.
 

@@ -43,6 +43,14 @@ class Env:
     # Optional IAM-authenticated Gateway target base URL, in the Runtime's
     # region. The same client carries turns and interrupt responses.
     agent_gateway_url: str | None
+    # The base URL of an agent served over plain HTTP anywhere — AWS Lambda,
+    # a container, another host — that Welt POSTs to at `/invocations`. Set
+    # only when neither `agent_arn` nor `agent_gateway_url` is.
+    agent_url: str | None
+    # The service name and region Welt signs `agent_url` requests for with
+    # SigV4, from AGENT_SIGV4_SERVICE and AGENT_SIGV4_REGION; None sends the
+    # requests unsigned.
+    agent_sigv4: tuple[str, str] | None
     # The Slack bot token (xoxb) for Web API calls. Transport credentials
     # (the Socket Mode xapp token, the HTTP signing secret) belong to the
     # entry points, which read them with `require_env`.
@@ -84,9 +92,11 @@ def load_env(environ: Mapping[str, str]) -> Env:
 
     With AGENT_GATEWAY_URL alone, Welt addresses the Gateway over signed
     HTTP and derives its signing region from that URL. With AGENT_ARN too,
-    Welt uses the Runtime SDK's endpoint-override mode. With neither set,
-    Welt invokes the local agent over HTTP; `agent_service.log_local_mode`
-    names that target URL in the log.
+    Welt uses the Runtime SDK's endpoint-override mode. With AGENT_URL
+    instead of either, Welt POSTs to that agent over HTTP, signed with SigV4
+    when AGENT_SIGV4_SERVICE and AGENT_SIGV4_REGION name what to sign for.
+    With none set, Welt invokes the local agent over HTTP;
+    `agent_service.log_local_mode` names that target URL in the log.
 
     AGENT_ARN carries the endpoint too: an ARN that names one
     (`.../runtime-endpoint/<name>`, `.../harness-endpoint/<name>`) is split
@@ -108,6 +118,22 @@ def load_env(environ: Mapping[str, str]) -> Env:
     """
     agent_arn = environ.get("AGENT_ARN") or None
     agent_gateway_url = environ.get("AGENT_GATEWAY_URL") or None
+    agent_url = environ.get("AGENT_URL") or None
+    agent_sigv4_service = environ.get("AGENT_SIGV4_SERVICE") or None
+    agent_sigv4_region = environ.get("AGENT_SIGV4_REGION") or None
+    if agent_url is not None:
+        if agent_arn is not None or agent_gateway_url is not None:
+            raise ValueError(
+                "AGENT_URL cannot be combined with AGENT_ARN or AGENT_GATEWAY_URL"
+            )
+        if not agent_url.startswith(("http://", "https://")):
+            raise ValueError(
+                f"AGENT_URL must be an HTTP or HTTPS URL, got {agent_url!r}"
+            )
+        if (agent_sigv4_service is None) != (agent_sigv4_region is None):
+            raise ValueError(
+                "AGENT_SIGV4_SERVICE and AGENT_SIGV4_REGION must be set together"
+            )
     arn_endpoint: str | None = None
     if agent_arn is None:
         agent_region = None
@@ -148,6 +174,16 @@ def load_env(environ: Mapping[str, str]) -> Env:
             "Ignoring AGENT_MANAGES_HISTORY: AGENT_ARN is a harness "
             "ARN, and the harness keeps the conversation history itself"
         )
+    if agent_url is None:
+        for name, value in (
+            ("AGENT_SIGV4_REGION", agent_sigv4_region),
+            ("AGENT_SIGV4_SERVICE", agent_sigv4_service),
+        ):
+            if value is not None:
+                boot_warnings.append(
+                    f"Ignoring {name}: it signs requests to AGENT_URL, which is unset"
+                )
+        agent_sigv4_service = agent_sigv4_region = None
     file_input_modalities = parse_file_input_modalities(
         environ.get("FILE_INPUT_MODALITIES", "")
     )
@@ -162,6 +198,12 @@ def load_env(environ: Mapping[str, str]) -> Env:
         agent_region=agent_region,
         agent_qualifier=arn_endpoint,
         agent_gateway_url=agent_gateway_url,
+        agent_url=agent_url,
+        agent_sigv4=(
+            (agent_sigv4_service, agent_sigv4_region)
+            if agent_sigv4_service is not None and agent_sigv4_region is not None
+            else None
+        ),
         slack_bot_token=require_env(environ, "SLACK_BOT_TOKEN"),
         log_level=_get_log_level(environ, "LOG_LEVEL"),
         deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),

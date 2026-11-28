@@ -1,7 +1,8 @@
-"""Signed HTTP transport for a Gateway target addressed without a Runtime ARN."""
+"""HTTP transport for an agent addressed by URL: a Gateway target, or AGENT_URL."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 
@@ -20,25 +21,37 @@ from botocore.retries.standard import (
 )
 
 
-class GatewayClient:
-    """POST Welt's wire payload to a Gateway, using the AWS credential chain.
+class HttpAgentClient:
+    """POST Welt's wire payload to an agent's URL.
 
     Credential refresh, SigV4, HTTP streaming, error parsing, and the standard
     retry policy come from botocore. Retries stop once the stream is returned,
     so consuming part of a reply can never cause the turn to be sent again.
     """
 
-    def __init__(self, *, url: str, region_name: str) -> None:
+    def __init__(self, *, url: str, signing: tuple[str, str] | None) -> None:
+        """
+        Prepare the client.
+
+        Args:
+            url (str): The agent's base URL; requests go to its
+                `/invocations`.
+            signing (tuple[str, str] | None): The service name and region
+                to sign each request for with SigV4, using the AWS credential
+                chain, or None to send the requests unsigned.
+        """
         session = botocore.session.get_session()
-        credentials = session.get_credentials()
-        if credentials is None:
-            raise NoCredentialsError
-        self._credentials = credentials
+        self._credentials = None
+        if signing is not None:
+            self._credentials = session.get_credentials()
+            if self._credentials is None:
+                raise NoCredentialsError
+        self._signing = signing
         self._url = url.rstrip("/") + "/invocations"
-        self._region = region_name
         self._http = URLLib3Session(timeout=60)
-        # The Gateway forwards Runtime's HTTP response unchanged. Its error
-        # shape and retryable session-conflict error use the Runtime model.
+        # A Gateway forwards Runtime's HTTP response unchanged, and an agent
+        # served elsewhere speaks the same wire. The error shape and the
+        # retryable session-conflict error come from the Runtime model.
         self._operation = session.get_service_model(
             "bedrock-agentcore"
         ).operation_model("InvokeAgentRuntime")
@@ -48,6 +61,10 @@ class GatewayClient:
     def invoke(self, *, payload: dict, session_id: str, user_id: str) -> StreamingBody:
         """Send a turn or interrupt response and return its open SSE body."""
         payload_bytes = json.dumps(payload).encode("utf-8")
+        # Lambda Web Functions take the payload hash from this header rather
+        # than reading the body, and reject a signed request without it; to
+        # any other SigV4 service it is the hash the signature covers anyway.
+        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
         attempt = 0
         while True:
             attempt += 1
@@ -60,13 +77,14 @@ class GatewayClient:
                     "Accept": "text/event-stream",
                     "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
                     "X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id,
+                    "X-Amz-Content-SHA256": payload_hash,
                 },
             )
-            SigV4Auth(
-                self._credentials.get_frozen_credentials(),
-                "bedrock-agentcore",
-                self._region,
-            ).add_auth(request)
+            if self._signing is not None and self._credentials is not None:
+                service, region = self._signing
+                SigV4Auth(
+                    self._credentials.get_frozen_credentials(), service, region
+                ).add_auth(request)
             request.stream_output = True
             try:
                 response = self._http.send(request.prepare())
@@ -97,5 +115,5 @@ class GatewayClient:
                     http_response=response,
                 )
                 if not self._retry.should_retry(context):
-                    raise ClientError(parsed, "InvokeGateway")
+                    raise ClientError(parsed, "InvokeAgent")
             time.sleep(self._retry.compute_retry_delay(context))

@@ -2,7 +2,7 @@
 
 As a resident process, Welt connects to Slack over Socket Mode: `main.py` holds the connection open, and Slack pushes events down it. Nothing has to be reachable from the internet, so there is no request URL to configure. The container image [`ghcr.io/iwamot/welt`](https://github.com/iwamot/welt/pkgs/container/welt) packages that process for hosting.
 
-The setup below assumes you already have an agent on AgentCore Runtime, or a [managed harness](harness.md), for Welt to invoke.
+The setup below assumes you already have an agent on AgentCore Runtime, a [managed harness](harness.md), or an agent served over HTTP elsewhere, such as on Lambda Web Functions, for Welt to invoke.
 
 ## Setup
 
