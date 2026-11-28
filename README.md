@@ -2,18 +2,18 @@
 
 [![ghcr.io](https://img.shields.io/github/v/release/iwamot/welt?logo=docker&label=ghcr.io)](https://github.com/iwamot/welt/pkgs/container/welt)
 
-**A Slack frontend for AI agents on Amazon Bedrock AgentCore, AWS Lambda, and anywhere else they serve HTTP.**
+**A Slack frontend for AI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions.**
 
 ![Welt in a Slack thread: a request is sent, the agent streams a reply, pauses on an approval question with Approve/Cancel buttons and a text field, and proceeds once approved](docs/images/interrupt-demo.gif)
 
-Welt forwards conversations to your agent — on AgentCore Runtime, on Lambda Web Functions, or wherever it serves HTTP — and streams the reply back into the Slack thread.
+Welt forwards conversations to your agent on AgentCore Runtime or Lambda Web Functions, and streams the reply back into the Slack thread.
 
 You focus on the agent — model, tools, MCP, memory. Welt handles the Slack side — tokens, event intake, history fetch, streaming rendering, and uploading the files your agent generates.
 
 The pieces line up like this:
 
 ```
-Slack ⇄ Welt ⇄ AgentCore Runtime, Lambda Web Functions, or any HTTPS endpoint
+Slack ⇄ Welt ⇄ AgentCore Runtime or Lambda Web Functions
                 └── your agent, using an adapter for Welt's JSON wire
 ```
 
