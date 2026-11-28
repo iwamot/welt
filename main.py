@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetry
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app import bolt_listeners
-from app.agent_service import init_client, log_local_mode
+from app.agent_service import init_client, init_url_client, log_local_mode
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize
 from app.env import Env, load_env, require_env
@@ -47,8 +47,11 @@ async def main() -> None:
     logger.setLevel(env.log_level)
     for warning in env.boot_warnings:
         logger.warning(warning)
-    # Local mode has neither an ARN nor a Gateway URL, so no signing region.
-    if env.agent_region is None:
+    # An agent addressed by AGENT_URL needs no ARN; with no ARN, Gateway URL
+    # or AGENT_URL, there is no signing region and Welt runs in local mode.
+    if env.agent_url is not None:
+        init_url_client(url=env.agent_url, signing=env.agent_sigv4)
+    elif env.agent_region is None:
         log_local_mode()
     else:
         init_client(

@@ -31,7 +31,7 @@ from botocore.exceptions import ReadTimeoutError
 
 from app.agent_logic import build_qualifier_kwargs, is_harness_arn
 from app.converse_logic import Message, keep_messages_after_last_assistant
-from app.gateway_service import GatewayClient
+from app.http_agent_service import HttpAgentClient
 from app.stream_logic import (
     RenderEvent,
     harness_final_stop_error,
@@ -48,7 +48,7 @@ class AgentSilenceTimeout(Exception):
 
 
 _client = None
-_gateway_client: GatewayClient | None = None
+_http_client: HttpAgentClient | None = None
 
 # Welt puts no ceiling on how long a reply may take — that is between the
 # agent and AgentCore Runtime's own limits. Hang detection is the connection
@@ -95,11 +95,13 @@ def init_client(
     Returns:
         None
     """
-    global _client, _gateway_client
+    global _client, _http_client
     _client = None
-    _gateway_client = None
+    _http_client = None
     if gateway_only and gateway_url is not None:
-        _gateway_client = GatewayClient(url=gateway_url, region_name=region_name)
+        _http_client = HttpAgentClient(
+            url=gateway_url, signing=("bedrock-agentcore", region_name)
+        )
     else:
         _client = boto3.client(
             "bedrock-agentcore",
@@ -107,6 +109,24 @@ def init_client(
             endpoint_url=gateway_url,
             config=_CLIENT_CONFIG,
         )
+
+
+def init_url_client(*, url: str, signing: tuple[str, str] | None) -> None:
+    """
+    Address the agent at AGENT_URL, once at startup.
+
+    Args:
+        url (str): The agent's base URL (`Env.agent_url`).
+        signing (tuple[str, str] | None): The SigV4 service name and region
+            (`Env.agent_sigv4_service`, `Env.agent_sigv4_region`), or None
+            to send the requests unsigned.
+
+    Returns:
+        None
+    """
+    global _client, _http_client
+    _client = None
+    _http_client = HttpAgentClient(url=url, signing=signing)
 
 
 def _get_client():
@@ -119,8 +139,8 @@ def log_local_mode() -> None:
     """
     Announce local mode, once at startup.
 
-    Local mode's counterpart to `init_client`: with neither an ARN nor a
-    Gateway URL configured, this log line names the local target. The agent
+    Local mode's counterpart to `init_client`: with no ARN, Gateway URL or
+    AGENT_URL configured, this log line names the local target. The agent
     may start, stop, or be swapped while Welt runs, and an unreachable one
     surfaces as a failed reply.
 
@@ -128,7 +148,7 @@ def log_local_mode() -> None:
         None
     """
     logger.info(
-        "AGENT_ARN and AGENT_GATEWAY_URL are not set — invoking the local agent at %s",
+        "AGENT_ARN, AGENT_GATEWAY_URL and AGENT_URL are not set — invoking the local agent at %s",
         LOCAL_AGENT_URL,
     )
 
@@ -141,21 +161,19 @@ def stream_agent_events(
     session_id: str,
     user_id: str,
     agent_manages_history: bool,
-    agent_gateway_url: str | None = None,
 ) -> AsyncIterator[RenderEvent]:
     """
     Invoke the agent and stream render events parsed from its reply.
 
     Args:
         agent_arn (str | None): The ARN of the AgentCore Runtime agent or
-            managed harness to invoke, or None for Gateway URL-only or local mode.
+            managed harness to invoke, or None for an agent addressed by URL
+            (a Gateway's or AGENT_URL) or for local mode.
         agent_qualifier (str | None): The endpoint to invoke on that target
             (`Env.agent_qualifier`), or None for the DEFAULT endpoint.
         messages (list[Message]): The conversation, Converse-shaped.
         session_id (str): The runtimeSessionId (Slack thread/DM key).
         user_id (str): The runtimeUserId (verified Slack identity).
-        agent_gateway_url (str | None): Configured Gateway URL; without an
-            ARN, selects the signed HTTP path.
         agent_manages_history (bool): Whether the agent keeps the
             conversation history itself (`Env.agent_manages_history`). If
             so, only the messages it has not seen yet are sent — re-sending
@@ -167,8 +185,8 @@ def stream_agent_events(
     """
     if agent_manages_history:
         messages = keep_messages_after_last_assistant(messages)
-    if agent_arn is None and agent_gateway_url is not None:
-        events = _stream_gateway_events(
+    if agent_arn is None and _http_client is not None:
+        events = _stream_http_events(
             payload={"messages": messages}, session_id=session_id, user_id=user_id
         )
     elif agent_arn is None:
@@ -201,7 +219,6 @@ def stream_agent_resume_events(
     interrupt_responses: dict,
     session_id: str,
     user_id: str,
-    agent_gateway_url: str | None = None,
 ) -> AsyncIterator[RenderEvent]:
     """
     Resume an interrupted run with the collected answers.
@@ -213,11 +230,9 @@ def stream_agent_resume_events(
 
     Args:
         agent_arn (str | None): The ARN of the AgentCore Runtime agent to
-            resume, or None for Gateway URL-only or local mode.
+            resume, or None for an agent addressed by URL or for local mode.
         agent_qualifier (str | None): The endpoint the interrupted run was
             invoked on, so the resume reaches the same agent version.
-        agent_gateway_url (str | None): Configured Gateway URL; without an
-            ARN, selects the same signed HTTP path as the original turn.
         interrupt_responses (dict): The collected answers, one value per
             interrupt id (`interrupt_logic.build_interrupt_responses`).
         session_id (str): The runtimeSessionId the interrupted run used.
@@ -227,8 +242,8 @@ def stream_agent_resume_events(
         AsyncIterator[RenderEvent]: The resumed reply's render events.
     """
     payload = {"interrupt_responses": interrupt_responses}
-    if agent_arn is None and agent_gateway_url is not None:
-        events = _stream_gateway_events(
+    if agent_arn is None and _http_client is not None:
+        events = _stream_http_events(
             payload=payload, session_id=session_id, user_id=user_id
         )
     elif agent_arn is None:
@@ -292,13 +307,13 @@ async def _stream_runtime_events(
         stream.close()
 
 
-async def _stream_gateway_events(
+async def _stream_http_events(
     *, payload: dict, session_id: str, user_id: str
 ) -> AsyncIterator[RenderEvent]:
-    if _gateway_client is None:
+    if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
     stream = await asyncio.to_thread(
-        _gateway_client.invoke, payload=payload, session_id=session_id, user_id=user_id
+        _http_client.invoke, payload=payload, session_id=session_id, user_id=user_id
     )
     try:
         async for event in _render_events_from_sse_lines(stream.iter_lines()):

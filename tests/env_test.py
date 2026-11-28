@@ -381,3 +381,89 @@ def test_slack_secret_applies_only_slack_credentials():
 
     assert environ == {"AGENT_ARN": _RUNTIME_ARN, "SLACK_BOT_TOKEN": "xoxb-secret"}
     assert warnings == ()
+
+
+_AGENT_URL = "https://abcdefghij.example.lambda-web.us-east-1.on.aws"
+
+
+def test_an_agent_can_be_addressed_by_url_without_signing():
+    result = load_env(
+        {"SLACK_BOT_TOKEN": "xoxb-test", "AGENT_URL": "http://localhost:9000"}
+    )
+
+    assert result.agent_url == "http://localhost:9000"
+    assert result.agent_sigv4 is None
+    assert result.agent_arn is None
+    assert result.agent_region is None
+    assert result.agent_gateway_url is None
+    assert result.boot_warnings == ()
+
+
+def test_an_agent_url_is_signed_for_the_service_and_region_given():
+    result = load_env(
+        {
+            "SLACK_BOT_TOKEN": "xoxb-test",
+            "AGENT_URL": _AGENT_URL,
+            "AGENT_SIGV4_SERVICE": "lambda",
+            "AGENT_SIGV4_REGION": "us-east-1",
+            "AGENT_MANAGES_HISTORY": "true",
+            "FILE_INPUT_MODALITIES": "image",
+        }
+    )
+
+    assert result.agent_url == _AGENT_URL
+    assert result.agent_sigv4 == ("lambda", "us-east-1")
+    assert result.agent_manages_history is True
+    assert result.file_input_modalities == ("image",)
+    assert result.boot_warnings == ()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"AGENT_URL": ""},
+        {"AGENT_URL": "", "AGENT_SIGV4_SERVICE": "", "AGENT_SIGV4_REGION": ""},
+    ],
+)
+def test_empty_agent_url_settings_are_unset(extra):
+    result = load_env({**_REQUIRED, **extra})
+
+    assert result.agent_url is None
+    assert result.agent_sigv4 is None
+    assert result.boot_warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"AGENT_ARN": _RUNTIME_ARN}, "AGENT_URL cannot be combined"),
+        ({"AGENT_GATEWAY_URL": _GATEWAY_URL}, "AGENT_URL cannot be combined"),
+        ({"AGENT_URL": "example.com/agent"}, "AGENT_URL must be an HTTP or HTTPS URL"),
+        ({"AGENT_SIGV4_SERVICE": "lambda"}, "must be set together"),
+        ({"AGENT_SIGV4_REGION": "us-east-1"}, "must be set together"),
+    ],
+)
+def test_an_agent_url_rejects_what_it_cannot_honor(extra, message):
+    environ = {"SLACK_BOT_TOKEN": "xoxb-test", "AGENT_URL": _AGENT_URL, **extra}
+
+    with pytest.raises(ValueError, match=message):
+        load_env(environ)
+
+
+def test_signing_settings_without_an_agent_url_are_ignored_with_warnings():
+    result = load_env(
+        {
+            **_REQUIRED,
+            "AGENT_ARN": _HARNESS_ARN,
+            "AGENT_GATEWAY_URL": _GATEWAY_URL,
+            "AGENT_SIGV4_SERVICE": "lambda",
+            "AGENT_SIGV4_REGION": "us-east-1",
+        }
+    )
+
+    assert result.agent_sigv4 is None
+    assert result.boot_warnings == (
+        "Ignoring AGENT_GATEWAY_URL: Gateway routing is for Runtime agents",
+        "Ignoring AGENT_SIGV4_REGION: it signs requests to AGENT_URL, which is unset",
+        "Ignoring AGENT_SIGV4_SERVICE: it signs requests to AGENT_URL, which is unset",
+    )

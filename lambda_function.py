@@ -25,7 +25,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app import bolt_listeners
-from app.agent_service import init_client, log_local_mode
+from app.agent_service import init_client, init_url_client, log_local_mode
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize_http
 from app.env import (
@@ -94,9 +94,12 @@ def _get_handler(
     logger.setLevel(env.log_level)
     for warning in (*secret_warnings, *env.boot_warnings):
         logger.warning(warning)
-    # No signing region means neither an ARN nor a Gateway URL is set.
-    # Name the resulting local target in the log, including on Lambda.
-    if env.agent_region is None:
+    # An agent addressed by AGENT_URL needs no ARN; with no ARN, Gateway URL
+    # or AGENT_URL, there is no signing region, and the resulting local
+    # target is named in the log, including on Lambda.
+    if env.agent_url is not None:
+        init_url_client(url=env.agent_url, signing=env.agent_sigv4)
+    elif env.agent_region is None:
         log_local_mode()
     else:
         init_client(
