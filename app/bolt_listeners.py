@@ -58,6 +58,11 @@ from app.interrupt_logic import (
 )
 from app.message_logic import tool_chunks
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
+from app.resend_logic import (
+    apply_history_cut,
+    drop_older_turns,
+    history_cut_metadata,
+)
 from app.slack_file_logic import FileToFetch, select_files_for_replies
 from app.slack_file_service import fetch_file_blocks
 from app.slack_reaction_service import WaitingReaction
@@ -177,6 +182,8 @@ async def respond_to_new_post(
             replies = keep_replies_after_last_bot_reply(
                 replies, bot_user_id=context.bot_user_id
             )
+        else:
+            replies = apply_history_cut(replies, bot_user_id=context.bot_user_id)
         selections = select_files_for_replies(
             context, replies, allowed_modalities=env.file_input_modalities
         )
@@ -193,20 +200,6 @@ async def respond_to_new_post(
             max_payload_bytes=MAX_PAYLOAD_BYTES,
         )
         file_blocks = await fetch_file_blocks_for_selections(context, selections)
-        messages = build_messages(
-            replies,
-            bot_user_id=context.bot_user_id,
-            file_blocks_by_id=file_blocks,
-            display_names=display_names,
-        )
-        events = stream_agent_events(
-            agent_arn=env.agent_arn,
-            agent_qualifier=env.agent_qualifier,
-            messages=messages,
-            agent_manages_history=env.agent_manages_history,
-            session_id=session_id,
-            user_id=build_runtime_user_id(team_id=context.team_id, user_id=user_id),
-        )
         streamer = RotatingChatStream(
             client,
             channel=context.channel_id,
@@ -215,14 +208,71 @@ async def respond_to_new_post(
             recipient_user_id=user_id,
             buffer_size=env.slack_stream_buffer_size,
         )
-        await stream_reply_with_interrupt_prompt(
-            client=client,
-            channel_id=context.channel_id,
-            thread_ts=reply_thread_ts,
-            streamer=streamer,
-            events=events,
-            session_id=session_id,
-        )
+        # A failure before the agent sent anything is resent: once as it
+        # was, then without the oldest turns (see `resend_logic`). One after
+        # it started is not, since the agent may already have run tools, and
+        # neither is an agent holding its own history, which Welt cannot
+        # make smaller, nor Welt's own silence timeout, which no overflow
+        # causes.
+        sent = replies
+        resent_unchanged = False
+        dropping_tries = 0
+        while True:
+            arrival = _Arrival()
+            events = arrival.watch(
+                stream_agent_events(
+                    agent_arn=env.agent_arn,
+                    agent_qualifier=env.agent_qualifier,
+                    messages=build_messages(
+                        sent,
+                        bot_user_id=context.bot_user_id,
+                        file_blocks_by_id=file_blocks,
+                        display_names=display_names,
+                    ),
+                    agent_manages_history=env.agent_manages_history,
+                    session_id=session_id,
+                    user_id=build_runtime_user_id(
+                        team_id=context.team_id, user_id=user_id
+                    ),
+                )
+            )
+            try:
+                await stream_reply_with_interrupt_prompt(
+                    client=client,
+                    channel_id=context.channel_id,
+                    thread_ts=reply_thread_ts,
+                    streamer=streamer,
+                    events=events,
+                    session_id=session_id,
+                    metadata=(
+                        history_cut_metadata(sent[0]["ts"]) if dropping_tries else None
+                    ),
+                )
+                break
+            except AgentSilenceTimeout:
+                raise
+            except Exception:
+                if arrival.arrived or env.agent_manages_history:
+                    raise
+                if resent_unchanged:
+                    dropping_tries += 1
+                    shorter = drop_older_turns(
+                        replies, bot_user_id=context.bot_user_id, attempt=dropping_tries
+                    )
+                    if shorter is None:
+                        raise
+                else:
+                    shorter = sent
+                    resent_unchanged = True
+                logger.warning(
+                    "The agent failed before replying; resending %d of %d replies "
+                    "(session: %s)",
+                    len(shorter),
+                    len(replies),
+                    session_id,
+                    exc_info=True,
+                )
+                sent = shorter
     except AgentSilenceTimeout:
         logger.warning("The agent went quiet (session: %s)", session_id)
         await report_reply_failure(
@@ -243,6 +293,34 @@ async def respond_to_new_post(
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+class _Arrival:
+    """Notes whether an agent's event stream has delivered anything yet."""
+
+    def __init__(self) -> None:
+        self.arrived = False
+
+    async def watch(
+        self, events: AsyncIterator[RenderEvent]
+    ) -> AsyncIterator[RenderEvent]:
+        """
+        Pass the events through, noting the first one that is not an error.
+
+        An `error` event is how an agent reports the failure itself — a
+        conversation its model refused among them — so it does not count as
+        the agent having started on the reply.
+
+        Args:
+            events (AsyncIterator[RenderEvent]): The agent's event stream.
+
+        Yields:
+            RenderEvent: The same events.
+        """
+        async for event in events:
+            if not isinstance(event, StreamError):
+                self.arrived = True
+            yield event
 
 
 # Parent-mention decisions, keyed by (channel, thread_ts): without this,
@@ -381,6 +459,9 @@ async def get_thread_replies(
         channel=channel_id,
         ts=thread_ts,
         limit=MAX_THREAD_REPLIES,
+        # Where Welt last cut the conversation is recorded in its replies'
+        # metadata (see `resend_logic`).
+        include_all_metadata=True,
     )
     return response.get("messages", [])
 
@@ -462,6 +543,7 @@ async def stream_reply_with_interrupt_prompt(
     streamer: RotatingChatStream,
     events: AsyncIterator[RenderEvent],
     session_id: str,
+    metadata: dict | None = None,
 ) -> None:
     """
     Render the reply stream, then prompt for its interrupts, if any.
@@ -482,6 +564,7 @@ async def stream_reply_with_interrupt_prompt(
         streamer (RotatingChatStream): The stream helper for this reply.
         events (AsyncIterator[RenderEvent]): Parsed agent stream events.
         session_id (str): The AgentCore session ID for this conversation.
+        metadata (dict | None): Message metadata for the streamed reply.
 
     Returns:
         None
@@ -492,6 +575,7 @@ async def stream_reply_with_interrupt_prompt(
         thread_ts=thread_ts,
         streamer=streamer,
         events=events,
+        metadata=metadata,
     )
     if not interrupts:
         return
@@ -518,6 +602,7 @@ async def stream_agent_reply_to_slack(
     thread_ts: str,
     streamer: RotatingChatStream,
     events: AsyncIterator[RenderEvent],
+    metadata: dict | None = None,
 ) -> list[Interrupt]:
     """
     Render the agent's event stream into the streaming reply.
@@ -541,6 +626,7 @@ async def stream_agent_reply_to_slack(
         thread_ts (str): The thread timestamp being replied to.
         streamer (RotatingChatStream): The stream helper for this reply.
         events (AsyncIterator[RenderEvent]): Parsed agent stream events.
+        metadata (dict | None): Message metadata for the finished reply.
 
     Returns:
         list[Interrupt]: The interrupts the run stopped on, stream order.
@@ -583,7 +669,8 @@ async def stream_agent_reply_to_slack(
             active_tool = None
         await streamer.append(markdown_text=event.text)
     await streamer.stop(
-        chunks=tool_chunks(completed=active_tool) if active_tool else None
+        chunks=tool_chunks(completed=active_tool) if active_tool else None,
+        metadata=metadata,
     )
     return interrupts
 
