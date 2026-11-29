@@ -62,7 +62,7 @@ The setup below assumes you already have an agent on AgentCore Runtime, a [manag
 
 ## Notes
 
-- Agent replies are bounded by Lambda's 15-minute cap, and a reply that hits it is not retried.
+- Agent replies are bounded by Lambda's 15-minute cap, shorter than AgentCore Runtime's 60 minutes, and a reply that hits it is not retried. [Deployment](../README.md#deployment) compares the limits on both sides.
 - The optional variables in [Configuration](../README.md#configuration) go under `Environment.Variables` in `template.yaml`.
 - To redeploy from source after a change, run `sam build && sam deploy`. When using a release ZIP, repeat the release ZIP steps with the desired tag.
 - `sam delete` removes everything the setup created.
