@@ -91,6 +91,13 @@ Routing a Runtime through an IAM-authenticated AgentCore Gateway is optional and
 - [Running Welt as a Resident Process](docs/socket.md) — Socket Mode, so no public URL is involved. Runs as a container on ECS or any host you already have.
 - [Running Welt on AWS Lambda](docs/lambda.md) — no always-on process, no cost while idle. Slack reaches it at a Function URL.
 
+How long one reply can run is the shorter of two limits, one on each side:
+
+- **Welt**: on Lambda, the function's 15-minute [timeout](https://docs.aws.amazon.com/lambda/latest/dg/configuration-timeout.html), the most Lambda allows; as a resident process, none of its own.
+- **The agent**: on AgentCore Runtime, the 60-minute [streaming maximum duration](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html), which cannot be raised; a harness also stops at its own [`timeoutSeconds`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-operations.html) (one hour by default); an agent served by URL, whatever its host allows — a Lambda Web Function request at most 900 seconds.
+
+Separately, an agent that sends nothing for 60 seconds is treated as a stalled connection, wherever it runs.
+
 Welt has no user allowlist: anyone who can DM the bot, or post in a channel it is in, reaches the agent. The agent receives the verified Slack user as [`runtimeUserId`](docs/wire.md#session-and-identity), so per-user rules go there.
 
 ### Lambda release ZIP
