@@ -25,10 +25,14 @@ from cobito import (
     apply_history_cut,
     collect_user_ids,
     compact_to_payload_budget,
+    determine_thread_ts_to_reply,
     drop_older_turns,
     fetch_display_names,
     fetch_files,
+    get_replies,
     history_cut_metadata,
+    is_addressed_to_bot,
+    is_post_from_bot,
     note_after_reply,
     select_files,
     tool_chunks,
@@ -43,12 +47,7 @@ from app.agent_service import (
     stream_agent_resume_events,
 )
 from app.bolt_logic import (
-    MAX_THREAD_REPLIES,
-    determine_thread_ts_to_reply,
     extract_user_id_from_context,
-    is_post_from_bot,
-    is_post_in_dm,
-    is_post_mentioned,
 )
 from app.converse_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
@@ -162,10 +161,11 @@ async def respond_to_new_post(
     streamer = None
     waiting = None
     try:
-        if not (
-            is_post_mentioned(context.bot_user_id, payload)
-            or is_post_in_dm(payload)
-            or await has_parent_post_mentioned(context, payload, client)
+        if not await is_addressed_to_bot(
+            client,
+            payload,
+            channel_id=context.channel_id,
+            bot_user_id=context.bot_user_id,
         ):
             return
         waiting = WaitingReaction(
@@ -173,8 +173,8 @@ async def respond_to_new_post(
         )
         await waiting.add()
         replies = await get_replies(
-            client=client,
-            payload=payload,
+            client,
+            payload,
             channel_id=context.channel_id,
             user_id=user_id,
         )
@@ -341,149 +341,6 @@ class _Arrival:
             if not isinstance(event, StreamError):
                 self.arrived = True
             yield event
-
-
-# Parent-mention decisions, keyed by (channel, thread_ts): without this,
-# every reply in every thread the bot can see would cost a
-# conversations_history call. A parent edited after the first check can leave
-# a stale entry; accepted, since edits to thread parents are rare and the
-# cache only spans this process. Oldest entries fall out first.
-_PARENT_MENTION_CACHE_MAX_SIZE = 1000
-_parent_mention_cache: dict[tuple[str, str], bool] = {}
-
-
-async def has_parent_post_mentioned(
-    context: BaseContext,
-    payload: dict,
-    client: AsyncWebClient,
-) -> bool:
-    """
-    Check whether the parent post of the thread mentions the bot.
-
-    Args:
-        context (BaseContext): The Bolt context object.
-        payload (dict): The payload of the incoming Slack post.
-        client (AsyncWebClient): The Slack Web API client.
-
-    Returns:
-        bool: True if the parent post mentions the bot, False otherwise.
-    """
-    thread_ts = payload.get("thread_ts")
-    if context.channel_id is None or not isinstance(thread_ts, str):
-        return False
-    key = (context.channel_id, thread_ts)
-    cached = _parent_mention_cache.get(key)
-    if cached is not None:
-        return cached
-    parent_post = await find_parent_post(
-        client=client,
-        channel_id=context.channel_id,
-        thread_ts=thread_ts,
-    )
-    mentioned = is_post_mentioned(context.bot_user_id, parent_post)
-    if len(_parent_mention_cache) >= _PARENT_MENTION_CACHE_MAX_SIZE:
-        del _parent_mention_cache[next(iter(_parent_mention_cache))]
-    _parent_mention_cache[key] = mentioned
-    return mentioned
-
-
-async def find_parent_post(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    thread_ts: str,
-) -> dict | None:
-    """
-    Find the parent post of a thread in Slack.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        channel_id (str): The ID of the channel with the thread.
-        thread_ts (str): The timestamp of the thread.
-
-    Returns:
-        dict | None: The parent post if found, None otherwise.
-    """
-    response = await client.conversations_history(
-        channel=channel_id,
-        latest=thread_ts,
-        limit=1,
-        inclusive=True,
-    )
-    posts: list[dict] = response.get("messages", [])
-    return posts[0] if posts else None
-
-
-async def get_replies(
-    *,
-    client: AsyncWebClient,
-    payload: dict,
-    channel_id: str,
-    user_id: str,
-) -> list[dict]:
-    """
-    Retrieve the replies to use as conversation history for the incoming post.
-
-    One thread is one conversation: a post inside a thread brings the whole
-    thread as history, and a post outside a thread (channel mention or a new
-    DM message) starts a new conversation from that post alone — carried
-    with the blocks and attachments the event brought, so that the post
-    reads the same whether it is the conversation or the first line of one.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        payload (dict): The payload of the incoming Slack post.
-        channel_id (str): The ID of the channel where the post was made.
-        user_id (str): The ID of the user who made the post.
-
-    Returns:
-        list[dict]: A list of replies based on the post context.
-    """
-    thread_ts = payload.get("thread_ts")
-    if thread_ts is not None:
-        return await get_thread_replies(client, channel_id, thread_ts)
-    return [
-        {
-            "text": payload["text"],
-            "blocks": payload.get("blocks"),
-            "attachments": payload.get("attachments"),
-            "user": user_id,
-            "bot_id": payload.get("bot_id"),
-            "files": payload.get("files"),
-        }
-    ]
-
-
-async def get_thread_replies(
-    client: AsyncWebClient, channel_id: str, thread_ts: str
-) -> list[dict]:
-    """
-    Retrieve one page of a Slack thread: its newest replies.
-
-    A page is what `limit` asks for, taken from the newest end — a thread
-    longer than that comes back as its parent plus its most recent
-    replies, which is what an answer needs. Slack caps the page at 1000,
-    and Welt asks for the cap rather than paginating past it: the posts a
-    reply is answering are always in the newest page, and a thread that
-    long has already lost its early context to the payload budget.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        channel_id (str): The ID of the channel containing the thread.
-        thread_ts (str): The timestamp of the parent post.
-
-    Returns:
-        list[dict]: The newest replies in the thread, in chronological order.
-    """
-    response = await client.conversations_replies(
-        channel=channel_id,
-        ts=thread_ts,
-        limit=MAX_THREAD_REPLIES,
-        # Where Welt last cut the conversation is recorded in its replies'
-        # metadata (see `cobito.apply_history_cut`).
-        include_all_metadata=True,
-    )
-    return response.get("messages", [])
 
 
 async def fetch_file_blocks_for_selections(
