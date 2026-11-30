@@ -41,9 +41,11 @@ async def main() -> None:
         level=env.deps_log_level,
         format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
     )
-    # LOG_LEVEL applies to Welt's own loggers only; the root level above
-    # (DEPS_LOG_LEVEL) covers the dependencies. See Env.deps_log_level.
+    # LOG_LEVEL applies to Welt's own loggers only, cobito's among them (it
+    # holds Welt's Slack side); the root level above (DEPS_LOG_LEVEL) covers
+    # the dependencies. See Env.deps_log_level.
     logging.getLogger("app").setLevel(env.log_level)
+    logging.getLogger("cobito").setLevel(env.log_level)
     logger.setLevel(env.log_level)
     for warning in env.boot_warnings:
         logger.warning(warning)

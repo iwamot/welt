@@ -56,8 +56,9 @@ class Env:
     # (the Socket Mode xapp token, the HTTP signing secret) belong to the
     # entry points, which read them with `require_env`.
     slack_bot_token: str
-    # Logging level for Welt's own loggers: the `app` package and the entry
-    # points. Dependencies follow `deps_log_level` instead.
+    # Logging level for Welt's own loggers: the `app` package, the entry
+    # points, and `cobito`, which holds Welt's Slack side. Dependencies
+    # follow `deps_log_level` instead.
     log_level: str
     # Logging level for everything else — the root logger, which dependency
     # libraries (botocore, slack_bolt, ...) inherit. Separate from
