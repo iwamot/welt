@@ -17,7 +17,6 @@ from app.converse_logic import (
     build_image_block,
     build_messages,
     build_video_block,
-    collect_user_ids,
     keep_messages_after_last_assistant,
     keep_replies_after_last_bot_reply,
     sanitize_document_name,
@@ -981,38 +980,6 @@ def test_reply_history_cut_preserves_unseen_turns_before_or_after_conversion():
 
 
 # --- names ------------------------------------------------------------------
-
-
-def test_a_thread_is_read_for_who_it_mentions():
-    replies = [
-        {"user": "U0AAA", "text": "<@U0WELT> ask <@W0CCC> too"},
-        {"user": "U0BBB", "text": "no mentions here"},
-    ]
-
-    assert collect_user_ids(replies, bot_user_id="U0WELT") == {
-        "U0AAA",
-        "U0BBB",
-        "U0WELT",
-        "W0CCC",
-    }
-
-
-def test_the_files_in_a_reply_mention_nobody():
-    replies = [
-        {"user": "U0AAA", "text": "look", "files": [{"id": "F1", "name": "a.png"}]}
-    ]
-
-    assert collect_user_ids(replies, bot_user_id="U0WELT") == {"U0AAA"}
-
-
-def test_a_mention_that_is_not_an_id_is_not_read_as_one():
-    # A message from a webhook is prefixed with the name it posted under.
-    assert (
-        collect_user_ids(
-            [{"username": "some-webhook", "text": "hi"}], bot_user_id="U0WELT"
-        )
-        == set()
-    )
 
 
 def test_everyone_is_said_by_name():

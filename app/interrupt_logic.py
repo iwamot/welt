@@ -964,30 +964,3 @@ def _receipt_label(block: object, action_id: str, answer: object) -> str | None:
         label = text.get("text") if isinstance(text, dict) else None
         return label if isinstance(label, str) and label else "Selected"
     return None
-
-
-def pick_display_name(user: object) -> str | None:
-    """
-    Pick a human-readable name from a users.info user object.
-
-    Args:
-        user (object): The `user` value of a users.info response.
-
-    Returns:
-        str | None: The profile display name, falling back to the profile
-            real name, then the top-level real name and username; None when
-            nothing usable is present.
-    """
-    if not isinstance(user, dict):
-        return None
-    profile = user.get("profile")
-    if isinstance(profile, dict):
-        for key in ("display_name", "real_name"):
-            name = profile.get(key)
-            if isinstance(name, str) and name:
-                return name
-    for key in ("real_name", "name"):
-        name = user.get(key)
-        if isinstance(name, str) and name:
-            return name
-    return None

@@ -15,7 +15,7 @@ answered. All classification and formatting is delegated to the pure
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator
 
 from cobito import (
     FileToFetch,
@@ -23,7 +23,9 @@ from cobito import (
     ToolUse,
     WaitingReaction,
     apply_history_cut,
+    collect_user_ids,
     drop_older_turns,
+    fetch_display_names,
     fetch_files,
     history_cut_metadata,
     note_after_reply,
@@ -31,7 +33,6 @@ from cobito import (
     tool_chunks,
 )
 from slack_bolt.context.base_context import BaseContext
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.agent_logic import build_runtime_session_id, build_runtime_user_id
@@ -52,7 +53,6 @@ from app.converse_logic import (
     ContentBlock,
     build_file_block,
     build_messages,
-    collect_user_ids,
     keep_replies_after_last_bot_reply,
 )
 from app.env import Env
@@ -66,7 +66,6 @@ from app.interrupt_logic import (
     is_fully_answered,
     parse_action_answer,
     parse_collection_state,
-    pick_display_name,
     record_answer,
     replace_answered_blocks,
 )
@@ -484,55 +483,6 @@ async def get_thread_replies(
         include_all_metadata=True,
     )
     return response.get("messages", [])
-
-
-# Slack IDs to the names their profiles show, kept for as long as the process
-# lives. A name is read once and used for every thread after: a workspace's
-# names change rarely, and the reply path is no place to keep asking. A
-# thousand of them come to about 130 KiB (measured 2026-08-29).
-_display_names: dict[str, str] = {}
-
-# Whether names can be read at all. An installation without users:read says
-# so on the first attempt, and is not asked again.
-_names_readable = True
-
-
-async def fetch_display_names(
-    client: AsyncWebClient, user_ids: Collection[str]
-) -> dict[str, str]:
-    """
-    Look up what a thread's people and apps are called.
-
-    A thread shows names, not IDs, so the conversation the agent is given
-    says the same. Whoever cannot be looked up is left out, and their ID
-    travels as it was: a name is worth a call, never a failed reply.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        user_ids (Collection[str]): The Slack IDs the conversation mentions.
-
-    Returns:
-        dict[str, str]: Names by Slack ID, for those that have one.
-    """
-    global _names_readable
-    for user_id in [uid for uid in user_ids if uid not in _display_names]:
-        if not _names_readable:
-            break
-        try:
-            user = (await client.users_info(user=user_id))["user"]
-        except SlackApiError as error:
-            # Without users:read there is nothing to come back for; asking
-            # again every turn would only spend a round trip per speaker.
-            _names_readable = error.response.get("error") != "missing_scope"
-            logger.debug("Failed to look up %s", user_id, exc_info=True)
-            continue
-        except Exception:
-            logger.debug("Failed to look up %s", user_id, exc_info=True)
-            continue
-        name = pick_display_name(user)
-        if name is not None:
-            _display_names[user_id] = name
-    return {uid: _display_names[uid] for uid in user_ids if uid in _display_names}
 
 
 async def fetch_file_blocks_for_selections(

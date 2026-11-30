@@ -18,10 +18,7 @@ import re
 from collections.abc import Mapping
 from typing import Literal, TypedDict, TypeGuard
 
-from cobito import FileToFetch
-from slack_as_markdown import message_as_markdown
-
-from app.message_logic import build_slack_user_prefixed_text
+from cobito import FileToFetch, build_reply_text, is_bot_reply
 
 
 class TextBlock(TypedDict):
@@ -88,12 +85,6 @@ class Message(TypedDict):
 
 # The longest document name Converse accepts.
 DOCUMENT_NAME_MAX_LENGTH = 200
-
-# A mention of a person or an app, as a message carries it. What Slack
-# writes for a user group (`<!subteam^S0123>`), for a broadcast (`<!here>`)
-# and for a channel (`<#C0123>`) is left as it came: each of those says on
-# its own what it points at, where an ID says nothing without a lookup.
-_MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
 
 
 def build_messages(
@@ -270,7 +261,7 @@ def _reply_to_message(
     display_names: Mapping[str, str],
 ) -> Message | None:
     text = build_reply_text(reply, bot_user_id=bot_user_id, display_names=display_names)
-    if _is_welt_reply(reply, bot_user_id):
+    if is_bot_reply(reply, bot_user_id):
         return {"role": "assistant", "content": [{"text": text}]} if text else None
     document_blocks, media_blocks = _file_blocks_of(reply, file_blocks_by_id)
     text_block: TextBlock = {"text": text}
@@ -280,118 +271,9 @@ def _reply_to_message(
     }
 
 
-def build_reply_text(
-    reply: dict,
-    *,
-    bot_user_id: str | None,
-    display_names: Mapping[str, str] | None = None,
-) -> str:
-    """
-    Say what a reply contributes to the conversation, as Markdown.
-
-    The single reading of a reply's words, so what `payload_logic` counts
-    towards the budget is what `build_messages` goes on to send.
-
-    Args:
-        reply (dict): A Slack reply.
-        bot_user_id (str | None): The bot's own user ID.
-        display_names (Mapping[str, str] | None): Names by Slack ID.
-            Whoever is not in it is named by their ID.
-
-    Returns:
-        str: Welt's own reply as its blocks read, everyone else's as they
-            typed it behind their name. Empty only for a reply of Welt's
-            that says nothing — a `user` message always carries its speaker.
-    """
-    return _named(_said(reply, bot_user_id), display_names or {})
-
-
-def _said(reply: dict, bot_user_id: str | None) -> str:
-    """
-    Say what a reply contributes, with its mentions still in Slack's form.
-
-    What `build_reply_text` reads before it names anyone, and what
-    `collect_user_ids` reads to know who there is to name.
-
-    Args:
-        reply (dict): A Slack reply.
-        bot_user_id (str | None): The bot's own user ID.
-
-    Returns:
-        str: The reply's words, behind its speaker's mention where it has
-            one.
-    """
-    spoken = _with_file_names(reply, message_as_markdown(reply))
-    if _is_welt_reply(reply, bot_user_id):
-        # Whitespace alone says nothing, and Anthropic's models refuse a
-        # text block that holds nothing else.
-        return spoken if spoken.strip() else ""
-    return build_slack_user_prefixed_text(reply, spoken)
-
-
-def _with_file_names(reply: dict, spoken: str) -> str:
-    """
-    Name the files a reply shows, under what it said.
-
-    A thread shows a file by name whether or not its bytes are anywhere
-    the model can read them, so the name travels either way: an image a
-    person sent reaches the model as the picture and nothing else, and a
-    file nobody downloaded — one an app uploaded, one of a kind Welt does
-    not take, one too large for the payload — would otherwise not reach it
-    at all.
-
-    Args:
-        reply (dict): A Slack reply.
-        spoken (str): What the reply says.
-
-    Returns:
-        str: The reply's words and the files it shows.
-    """
-    shown = "\n".join(_file_lines(reply))
-    return "\n\n".join(part for part in (spoken, shown) if part)
-
-
-def _file_lines(reply: dict) -> list[str]:
-    """
-    Name the files a reply shows, in the order it shows them.
-
-    A file is shown under its title, which is its file name unless someone
-    gave it one of its own; where the two differ, the thread shows the
-    title and the name is what the file downloads as, so both travel.
-
-    Args:
-        reply (dict): A Slack reply.
-
-    Returns:
-        list[str]: One line per file; a file Slack names in neither field
-            is left out.
-    """
-    files = reply.get("files")
-    if not isinstance(files, list):
-        return []
-    lines = []
-    for file in files:
-        if not isinstance(file, dict):
-            continue
-        name = file.get("name")
-        title = file.get("title")
-        name = name if isinstance(name, str) and name else ""
-        title = title if isinstance(title, str) and title else ""
-        if title and name and title != name:
-            lines.append(f"[file: {title} ({name})]")
-        elif title or name:
-            lines.append(f"[file: {title or name}]")
-    return lines
-
-
-def _is_welt_reply(reply: dict, bot_user_id: str | None) -> bool:
-    """Tell whether a reply is one of Welt's own."""
-    return bot_user_id is not None and reply.get("user") == bot_user_id
-
-
 def _is_assistant_reply(reply: dict, bot_user_id: str | None) -> bool:
     """Tell whether a reply is one of Welt's own, with something in it."""
-    return _is_welt_reply(reply, bot_user_id) and bool(
+    return is_bot_reply(reply, bot_user_id) and bool(
         build_reply_text(reply, bot_user_id=bot_user_id)
     )
 
@@ -559,47 +441,3 @@ def sanitize_document_name(name: str | None) -> str:
     sanitized = re.sub(r"\s+", " ", sanitized).strip()
     sanitized = sanitized[:DOCUMENT_NAME_MAX_LENGTH].strip()
     return sanitized or "document"
-
-
-def collect_user_ids(replies: list[dict], *, bot_user_id: str | None) -> set[str]:
-    """
-    Find the people and apps a thread mentions.
-
-    Read from what each reply will say, so that whoever ends up in the
-    payload is looked up and nobody else is.
-
-    Args:
-        replies (list[dict]): Slack replies in chronological order.
-        bot_user_id (str | None): The bot's own user ID.
-
-    Returns:
-        set[str]: The Slack IDs mentioned anywhere in them — every reply's
-            sender among them, since a reply is prefixed with its own.
-    """
-    found: set[str] = set()
-    for reply in replies:
-        found.update(_MENTION.findall(_said(reply, bot_user_id)))
-    return found
-
-
-def _named(said: str, display_names: Mapping[str, str]) -> str:
-    """
-    Say who a reply names, in words rather than in Slack's mentions.
-
-    A Slack ID means nothing to a model, and a thread shows nobody by one:
-    it shows the names, and so should the conversation the model is given.
-    An ID that resolves to no name is still written as a name — the ID
-    itself — because of the second thing this does.
-
-    It takes the mention syntax off: `<@U0123>` copied out of the history
-    into a reply posts as a real mention and notifies somebody, where
-    `@iwamot` is only ever text.
-
-    Args:
-        said (str): What a reply says.
-        display_names (Mapping[str, str]): Names by Slack ID.
-
-    Returns:
-        str: The same, everyone in it named.
-    """
-    return _MENTION.sub(lambda match: f"@{display_names.get(match[1], match[1])}", said)

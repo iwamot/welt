@@ -11,9 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from cobito import FileToFetch
-
-from app.converse_logic import build_reply_text
+from cobito import FileToFetch, build_reply_text
 
 # What Welt lets one payload reach. Converse refuses a request whose whole
 # body passes 32,000,000 bytes (measured 2026-08-26, the same boundary on
