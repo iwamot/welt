@@ -18,6 +18,7 @@ import logging
 from collections.abc import AsyncIterator
 
 from cobito import (
+    TIMEOUT_TEXT,
     Arrival,
     DisplayNames,
     FileToFetch,
@@ -97,25 +98,12 @@ class AgentReplyError(Exception):
 
 
 # Fixed texts of Welt's own messages — deliberately not configurable, so
-# the frame around the conversation reads the same on every deployment.
-REPLY_FAILURE_TEXT = ":warning: Failed to reply. Please check the app logs."
-# Appended to a reply that a shutdown cut off. Unlike the failure above,
-# this one lands under the half-written answer it interrupted, so it says
-# the answer is unfinished as well as why.
-SHUTDOWN_TEXT = (
-    ":warning: The app is shutting down. This reply is incomplete — please try again."
-)
+# the frame around the conversation reads the same on every deployment. The
+# failure, timeout, and shutdown notes are cobito's, shared with every app
+# built on it.
 RESUME_FAILURE_TEXT = (
     ":warning: Could not resume the agent. The approval may have "
     "expired or already been answered — ask again if needed."
-)
-# For the one failure that is not a failure of Welt's or the agent's: a
-# reply that sent nothing for long enough to be cut off as a stalled one.
-# It reads under a half-written reply, on its own, and under the buttons of
-# a resume, so it says nothing about where the reply got to.
-AGENT_TIMEOUT_TEXT = (
-    ":warning: The agent went quiet for too long, so this reply was ended. "
-    "It may just be slow — please ask again."
 )
 # What stands in for a button message whose blocks read as nothing at all.
 # Every message Welt builds says more than this; it is here so that `text`
@@ -293,7 +281,7 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
-            text=AGENT_TIMEOUT_TEXT,
+            text=TIMEOUT_TEXT,
         )
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
@@ -302,7 +290,6 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
-            text=REPLY_FAILURE_TEXT,
         )
     finally:
         if waiting is not None:
@@ -664,7 +651,7 @@ async def respond_to_interrupt_action(
             first = await anext(aiter(events), None)
         except AgentSilenceTimeout:
             logger.warning("The agent went quiet on resume (session: %s)", session_id)
-            notice_text = AGENT_TIMEOUT_TEXT
+            notice_text = TIMEOUT_TEXT
         except Exception:
             logger.exception("Failed to resume the agent (session: %s)", session_id)
         if first is None or isinstance(first, StreamError):
@@ -706,7 +693,7 @@ async def respond_to_interrupt_action(
             channel_id=context.channel_id,
             thread_ts=thread_ts,
             streamer=streamer,
-            text=AGENT_TIMEOUT_TEXT,
+            text=TIMEOUT_TEXT,
         )
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
@@ -715,7 +702,6 @@ async def respond_to_interrupt_action(
             channel_id=context.channel_id,
             thread_ts=thread_ts,
             streamer=streamer,
-            text=REPLY_FAILURE_TEXT,
         )
     finally:
         if waiting is not None:

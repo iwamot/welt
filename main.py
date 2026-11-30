@@ -76,7 +76,7 @@ async def main() -> None:
     # Bolt runs the listeners as untracked tasks, so the replies in flight
     # are cancelled when the loop closes and never reach their own cleanup.
     # Their messages are closed here instead, while there is still a loop.
-    await close_open_streams(markdown_text=bolt_listeners.SHUTDOWN_TEXT)
+    await close_open_streams()
 
 
 def create_bolt_app(env: Env) -> AsyncApp:
