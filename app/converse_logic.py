@@ -75,6 +75,12 @@ class VideoBlock(TypedDict):
 
 ContentBlock = TextBlock | ImageBlock | DocumentBlock | VideoBlock
 
+# What the JSON around one file's content block adds to the payload, at most,
+# for `cobito.compact_to_payload_budget`. The largest is a document block, at
+# 268 bytes once its name runs to the 200 characters Converse allows; an
+# image block is 53.
+FILE_BLOCK_OVERHEAD_BYTES = 320
+
 
 class Message(TypedDict):
     """A Bedrock Converse message."""
