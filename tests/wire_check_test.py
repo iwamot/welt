@@ -4,6 +4,7 @@ import base64
 import json
 
 import pytest
+from cobito import ToolUse
 
 from app.stream_logic import (
     FileOutput,
@@ -11,7 +12,6 @@ from app.stream_logic import (
     StreamError,
     TextDelta,
     ToolResult,
-    ToolUse,
 )
 from wire_check import (
     LoadedFile,

@@ -6,13 +6,14 @@ import logging
 from copy import deepcopy
 from itertools import product
 
+from cobito import ToolUse
+
 from app.stream_logic import (
     FileOutput,
     Interrupt,
     StreamError,
     TextDelta,
     ToolResult,
-    ToolUse,
     fills_in_tool_name,
     harness_final_stop_error,
     parse_harness_event,

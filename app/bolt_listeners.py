@@ -17,6 +17,16 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Collection
 
+from cobito import (
+    RotatingChatStream,
+    ToolUse,
+    WaitingReaction,
+    apply_history_cut,
+    drop_older_turns,
+    history_cut_metadata,
+    note_after_reply,
+    tool_chunks,
+)
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -56,29 +66,22 @@ from app.interrupt_logic import (
     record_answer,
     replace_answered_blocks,
 )
-from app.message_logic import tool_chunks
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
-from app.resend_logic import (
-    apply_history_cut,
-    drop_older_turns,
-    history_cut_metadata,
-)
 from app.slack_file_logic import FileToFetch, select_files_for_replies
 from app.slack_file_service import fetch_file_blocks
-from app.slack_reaction_service import WaitingReaction
-from app.slack_stream_logic import note_after_reply
-from app.slack_stream_service import RotatingChatStream
 from app.stream_logic import (
     FileOutput,
     Interrupt,
     RenderEvent,
     StreamError,
     ToolResult,
-    ToolUse,
     fills_in_tool_name,
 )
 
 logger = logging.getLogger(__name__)
+
+# The message metadata event Welt records where a conversation was cut.
+HISTORY_EVENT_TYPE = "welt_history"
 
 
 class AgentReplyError(Exception):
@@ -183,7 +186,11 @@ async def respond_to_new_post(
                 replies, bot_user_id=context.bot_user_id
             )
         else:
-            replies = apply_history_cut(replies, bot_user_id=context.bot_user_id)
+            replies = apply_history_cut(
+                replies,
+                bot_user_id=context.bot_user_id,
+                event_type=HISTORY_EVENT_TYPE,
+            )
         selections = select_files_for_replies(
             context, replies, allowed_modalities=env.file_input_modalities
         )
@@ -209,11 +216,11 @@ async def respond_to_new_post(
             buffer_size=env.slack_stream_buffer_size,
         )
         # A failure before the agent sent anything is resent: once as it
-        # was, then without the oldest turns (see `resend_logic`). One after
-        # it started is not, since the agent may already have run tools, and
-        # neither is an agent holding its own history, which Welt cannot
-        # make smaller, nor Welt's own silence timeout, which no overflow
-        # causes.
+        # was, then without the oldest turns (see `cobito.drop_older_turns`).
+        # One after it started is not, since the agent may already have run
+        # tools, and neither is an agent holding its own history, which Welt
+        # cannot make smaller, nor Welt's own silence timeout, which no
+        # overflow causes.
         sent = replies
         resent_unchanged = False
         dropping_tries = 0
@@ -245,7 +252,11 @@ async def respond_to_new_post(
                     events=events,
                     session_id=session_id,
                     metadata=(
-                        history_cut_metadata(sent[0]["ts"]) if dropping_tries else None
+                        history_cut_metadata(
+                            sent[0]["ts"], event_type=HISTORY_EVENT_TYPE
+                        )
+                        if dropping_tries
+                        else None
                     ),
                 )
                 break
@@ -460,7 +471,7 @@ async def get_thread_replies(
         ts=thread_ts,
         limit=MAX_THREAD_REPLIES,
         # Where Welt last cut the conversation is recorded in its replies'
-        # metadata (see `resend_logic`).
+        # metadata (see `cobito.apply_history_cut`).
         include_all_metadata=True,
     )
     return response.get("messages", [])

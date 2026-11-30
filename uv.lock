@@ -7,6 +7,7 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P1D"
 
 [options.exclude-newer-package]
+cobito = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 slack-as-markdown = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
@@ -245,6 +246,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ca/34/8525d2d4e72bbd7987882f22b5a9579ce914970ce1656f18e77f29cc52ae/botocore-1.44.13.tar.gz", hash = "sha256:9e5684e0cccc012ac2eb6db0bbf89617af3f369251aa89b02193789007c043d3", size = 17231105, upload-time = "2026-11-27T20:23:47.645Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2e/3e/28446680b3f373c705d188b3070d761d8ec1bd17eaa57614a1cb6eb4ab0e/botocore-1.44.13-py3-none-any.whl", hash = "sha256:9d7944b8c7f66c775756ae2ec26a4b903fa5c6f0aad1b58bf0d89e0a85913425", size = 16934031, upload-time = "2026-11-27T20:23:45.091Z" },
+]
+
+[[package]]
+name = "cobito"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "slack-sdk" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8a/8d/08b894240d44e1422fe5aa9a08ef76ec0bf58f6f28584c9250bed8df6e6f/cobito-0.1.0.tar.gz", hash = "sha256:5c846609792e9e99b1cac734a1e02b3992ded431747b65650d1640be1c9a2039", size = 19365, upload-time = "2026-11-30T00:36:42.881Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/19/a1383e2342acd43a37625a9947fe1b08aff8712137d09a152609108786b1/cobito-0.1.0-py3-none-any.whl", hash = "sha256:8489ba8f4a9e13e6355a63541a8a161e3023675532d0233e2d47f3434fad2409", size = 15634, upload-time = "2026-11-30T00:36:41.588Z" },
 ]
 
 [[package]]
@@ -1099,6 +1113,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "boto3" },
+    { name = "cobito" },
     { name = "slack-as-markdown" },
     { name = "slack-bolt" },
     { name = "slack-sdk" },
@@ -1118,6 +1133,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = "==3.14.5" },
     { name = "boto3", specifier = "==1.44.13" },
+    { name = "cobito", specifier = "==0.1.0" },
     { name = "slack-as-markdown", specifier = "==0.1.0" },
     { name = "slack-bolt", specifier = "==1.30.0" },
     { name = "slack-sdk", specifier = "==3.48.0" },

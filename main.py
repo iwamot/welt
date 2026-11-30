@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 
+from cobito import close_open_streams
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncAck, AsyncApp
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -21,7 +22,6 @@ from app.agent_service import init_client, init_url_client, log_local_mode
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize
 from app.env import Env, load_env, require_env
-from app.slack_stream_service import close_open_streams
 
 logger = logging.getLogger(__name__)
 
