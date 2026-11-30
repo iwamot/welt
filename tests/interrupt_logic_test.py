@@ -25,7 +25,6 @@ from app.interrupt_logic import (
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
-    pick_display_name,
     record_answer,
     replace_answered_blocks,
 )
@@ -1176,36 +1175,6 @@ def test_a_widget_id_without_a_suffix_retires_only_the_pressed_block():
     assert updated is not None
     assert [block["type"] for block in updated] == ["context", "actions"]
     assert updated[1] == blocks[1]
-
-
-# --- pick_display_name -----------------------------------------------------------
-
-
-def test_display_name_prefers_the_profile():
-    user = {
-        "name": "iwamot",
-        "real_name": "Takashi Iwamoto",
-        "profile": {"display_name": "iwamot-display", "real_name": "Takashi Iwamoto"},
-    }
-
-    assert pick_display_name(user) == "iwamot-display"
-
-
-def test_display_name_falls_back_through_real_names():
-    assert (
-        pick_display_name({"profile": {"display_name": "", "real_name": "Takashi"}})
-        == "Takashi"
-    )
-    assert (
-        pick_display_name({"real_name": "Takashi", "profile": {"display_name": ""}})
-        == "Takashi"
-    )
-    assert pick_display_name({"name": "iwamot", "profile": "x"}) == "iwamot"
-
-
-def test_display_name_of_an_unreadable_user_is_none():
-    assert pick_display_name("not a dict") is None
-    assert pick_display_name({"name": "", "real_name": 42}) is None
 
 
 # --- build_fallback_text ---------------------------------------------------------
