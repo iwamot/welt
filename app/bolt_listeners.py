@@ -19,7 +19,9 @@ from collections.abc import AsyncIterator
 
 from cobito import (
     Arrival,
+    DisplayNames,
     FileToFetch,
+    ParentMentions,
     RotatingChatStream,
     ToolUse,
     WaitingReaction,
@@ -27,7 +29,6 @@ from cobito import (
     collect_user_ids,
     compact_to_payload_budget,
     determine_thread_ts_to_reply,
-    fetch_display_names,
     fetch_files,
     get_replies,
     is_addressed_to_bot,
@@ -80,6 +81,12 @@ from app.stream_logic import (
 )
 
 logger = logging.getLogger(__name__)
+
+# What the bot has looked up about its threads, kept for the life of the
+# process: the names of the people and apps they mention, and whether each
+# thread's parent post mentions the bot.
+_names = DisplayNames()
+_parent_mentions = ParentMentions()
 
 # The message metadata event Welt records where a conversation was cut.
 HISTORY_EVENT_TYPE = "welt_history"
@@ -166,6 +173,7 @@ async def respond_to_new_post(
             payload,
             channel_id=context.channel_id,
             bot_user_id=context.bot_user_id,
+            parent_mentions=_parent_mentions,
         ):
             return
         waiting = WaitingReaction(
@@ -205,7 +213,7 @@ async def respond_to_new_post(
         )
         # Names are read before the thread is trimmed, so what the budget
         # counts is the text the payload will carry.
-        display_names = await fetch_display_names(
+        display_names = await _names.fetch(
             client, collect_user_ids(replies, bot_user_id=context.bot_user_id)
         )
         replies, selections = compact_to_payload_budget(
@@ -772,5 +780,5 @@ async def fetch_display_name(*, client: AsyncWebClient, user_id: str) -> str:
             profile is unreadable (for example, an install that predates
             the users:read scope).
     """
-    names = await fetch_display_names(client, [user_id])
+    names = await _names.fetch(client, [user_id])
     return names.get(user_id, user_id)
