@@ -7,7 +7,6 @@ from app.bolt_logic import (
     INTERRUPT_ACTION_PATTERN,
     INTERRUPT_ACTION_PREFIX,
     extract_user_id_from_context,
-    is_retried_request,
     should_skip_event,
 )
 
@@ -24,26 +23,6 @@ from app.bolt_logic import (
 )
 def test_interrupt_action_pattern(action_id: str, expected: bool):
     assert (INTERRUPT_ACTION_PATTERN.search(action_id) is not None) is expected
-
-
-@pytest.mark.parametrize(
-    "headers, expected",
-    [
-        ({"x-slack-retry-num": ["1"]}, True),
-        ({"x-slack-retry-num": ["2"], "x-slack-retry-reason": ["http_timeout"]}, True),
-        # Socket Mode mirrors the envelope's retry_attempt, 0 on the first
-        # delivery — presence alone must not read as a retry.
-        ({"x-slack-retry-num": ["0"]}, False),
-        ({"x-slack-retry-num": []}, False),
-        ({}, False),
-        (
-            {"x-slack-signature": ["v0=abc"], "content-type": ["application/json"]},
-            False,
-        ),
-    ],
-)
-def test_is_retried_request(headers: dict[str, list[str]], expected: bool):
-    assert is_retried_request(headers) is expected
 
 
 @pytest.mark.parametrize(

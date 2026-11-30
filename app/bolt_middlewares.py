@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+from cobito import is_retried_request
 from slack_bolt import BoltResponse
 from slack_bolt.request import BoltRequest
 from slack_bolt.request.async_request import AsyncBoltRequest
 
-from app.bolt_logic import is_retried_request, should_skip_event
+from app.bolt_logic import should_skip_event
 
 logger = logging.getLogger(__name__)
 
