@@ -6,12 +6,14 @@ from copy import deepcopy
 from itertools import product
 
 import pytest
+from cobito import FileToFetch, Modality
 
 from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     DocumentBlock,
     Message,
     build_document_block,
+    build_file_block,
     build_image_block,
     build_messages,
     build_video_block,
@@ -1074,3 +1076,42 @@ def test_a_named_speakers_files_are_left_alone():
             "content": [{"text": "@iwamot: look\n\n[file: a.png]"}, block],
         }
     ]
+
+
+# --- build_file_block ---------------------------------------------------------
+
+
+def _selection(modality: Modality, fmt: str, name: str | None = None) -> FileToFetch:
+    return FileToFetch(
+        file_id="F1",
+        url="https://files.slack.com/F1",
+        modality=modality,
+        format=fmt,
+        name=name,
+    )
+
+
+def test_build_file_block_shapes_an_image():
+    assert build_file_block(_selection("image", "png"), data_base64="AAAA") == {
+        "image": {"format": "png", "source": {"bytes": "AAAA"}}
+    }
+
+
+def test_build_file_block_shapes_a_video():
+    assert build_file_block(_selection("video", "mp4"), data_base64="AAAA") == {
+        "video": {"format": "mp4", "source": {"bytes": "AAAA"}}
+    }
+
+
+def test_build_file_block_shapes_a_document_under_its_name():
+    block = build_file_block(
+        _selection("document", "pdf", "spec.pdf"), data_base64="AAAA"
+    )
+
+    assert block == {
+        "document": {
+            "format": "pdf",
+            "name": sanitize_document_name("spec.pdf"),
+            "source": {"bytes": "AAAA"},
+        }
+    }

@@ -18,6 +18,7 @@ import re
 from collections.abc import Mapping
 from typing import Literal, TypedDict, TypeGuard
 
+from cobito import FileToFetch
 from slack_as_markdown import message_as_markdown
 
 from app.message_logic import build_slack_user_prefixed_text
@@ -466,6 +467,28 @@ def keep_messages_after_last_assistant(messages: list[Message]) -> list[Message]
         if messages[index]["role"] == "assistant":
             return messages[index + 1 :]
     return messages
+
+
+def build_file_block(selection: FileToFetch, data_base64: str) -> ContentBlock:
+    """
+    Shape a downloaded file into the wire block its modality calls for.
+
+    Args:
+        selection (FileToFetch): The file, as selected for download.
+        data_base64 (str): The downloaded content, base64-encoded.
+
+    Returns:
+        ContentBlock: The image, video, or document block for the JSON wire.
+    """
+    if selection.modality == "image":
+        return build_image_block(image_format=selection.format, data_base64=data_base64)
+    if selection.modality == "video":
+        return build_video_block(video_format=selection.format, data_base64=data_base64)
+    return build_document_block(
+        document_format=selection.format,
+        name=selection.name,
+        data_base64=data_base64,
+    )
 
 
 def build_image_block(*, image_format: str, data_base64: str) -> ImageBlock:

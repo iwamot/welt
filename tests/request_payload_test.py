@@ -14,6 +14,7 @@ from itertools import product
 from pathlib import Path
 
 import pytest
+from cobito import CONVERSE_FORMATS
 from jsonschema import Draft202012Validator
 
 from app.converse_logic import (
@@ -25,7 +26,6 @@ from app.converse_logic import (
     keep_messages_after_last_assistant,
 )
 from app.interrupt_logic import Answer, CollectionState, build_interrupt_responses
-from app.slack_file_logic import CONVERSE_FORMATS
 
 SCHEMA = json.loads(
     (

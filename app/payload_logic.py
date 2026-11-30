@@ -1,6 +1,6 @@
 """Pure logic for cutting a thread down to what one request payload holds.
 
-`slack_file_logic` decides which files are eligible at all; this module
+`cobito.select_files` decides which files are eligible at all; this module
 decides which of them, and which replies, survive once the whole payload has
 to fit. It works from Slack's size metadata rather than the files themselves,
 so what it discards is never downloaded.
@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
+from cobito import FileToFetch
+
 from app.converse_logic import build_reply_text
-from app.slack_file_logic import FileToFetch
 
 # What Welt lets one payload reach. Converse refuses a request whose whole
 # body passes 32,000,000 bytes (measured 2026-08-26, the same boundary on

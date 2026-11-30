@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 
-from slack_bolt.authorization.authorize_result import AuthorizeResult
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
 
@@ -133,20 +132,3 @@ def determine_thread_ts_to_reply(payload: dict) -> str:
 # accepts, and a page is taken from the thread's newest end, so this is
 # also the most replies any answer is built from.
 MAX_THREAD_REPLIES = 1000
-
-
-def has_read_files_scope(authorize_result: AuthorizeResult | None) -> bool:
-    """
-    Check if the bot has the "files:read" scope.
-
-    Args:
-        authorize_result (AuthorizeResult | None): The authorization result.
-
-    Returns:
-        bool: True if the bot has the "files:read" scope, False otherwise.
-    """
-    return (
-        authorize_result is not None
-        and authorize_result.bot_scopes is not None
-        and "files:read" in authorize_result.bot_scopes
-    )

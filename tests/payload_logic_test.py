@@ -5,6 +5,8 @@ import json
 from copy import deepcopy
 from itertools import product
 
+from cobito import FileToFetch
+
 from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     ContentBlock,
@@ -19,7 +21,6 @@ from app.payload_logic import (
     file_payload_bytes,
     reply_payload_bytes,
 )
-from app.slack_file_logic import FileToFetch
 
 
 def _reply(
