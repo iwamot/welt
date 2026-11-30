@@ -12,13 +12,14 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from cobito import Modality, parse_file_input_modalities
+
 from app.agent_logic import (
     is_harness_arn,
     parse_arn_region,
     parse_gateway_region,
     split_endpoint_arn,
 )
-from app.slack_file_logic import Modality, parse_file_input_modalities
 
 
 @dataclass(frozen=True)

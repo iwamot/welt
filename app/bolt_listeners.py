@@ -18,13 +18,16 @@ import logging
 from collections.abc import AsyncIterator, Collection
 
 from cobito import (
+    FileToFetch,
     RotatingChatStream,
     ToolUse,
     WaitingReaction,
     apply_history_cut,
     drop_older_turns,
+    fetch_files,
     history_cut_metadata,
     note_after_reply,
+    select_files,
     tool_chunks,
 )
 from slack_bolt.context.base_context import BaseContext
@@ -47,6 +50,7 @@ from app.bolt_logic import (
 )
 from app.converse_logic import (
     ContentBlock,
+    build_file_block,
     build_messages,
     collect_user_ids,
     keep_replies_after_last_bot_reply,
@@ -67,8 +71,6 @@ from app.interrupt_logic import (
     replace_answered_blocks,
 )
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
-from app.slack_file_logic import FileToFetch, select_files_for_replies
-from app.slack_file_service import fetch_file_blocks
 from app.stream_logic import (
     FileOutput,
     Interrupt,
@@ -191,8 +193,15 @@ async def respond_to_new_post(
                 bot_user_id=context.bot_user_id,
                 event_type=HISTORY_EVENT_TYPE,
             )
-        selections = select_files_for_replies(
-            context, replies, allowed_modalities=env.file_input_modalities
+        selections = select_files(
+            replies,
+            bot_user_id=context.bot_user_id,
+            bot_scopes=(
+                context.authorize_result.bot_scopes
+                if context.authorize_result is not None
+                else None
+            ),
+            allowed_modalities=env.file_input_modalities,
         )
         # Names are read before the thread is trimmed, so what the budget
         # counts is the text the payload will carry.
@@ -543,7 +552,9 @@ async def fetch_file_blocks_for_selections(
         return {}
     if context.bot_token is None:
         raise ValueError("context.bot_token cannot be None")
-    return await fetch_file_blocks(selections, bot_token=context.bot_token)
+    return await fetch_files(
+        selections, bot_token=context.bot_token, build=build_file_block
+    )
 
 
 async def stream_reply_with_interrupt_prompt(
