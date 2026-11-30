@@ -16,6 +16,8 @@ import json
 import logging
 from dataclasses import dataclass
 
+from cobito import ToolUse
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,14 +26,6 @@ class TextDelta:
     """A chunk of assistant text to append to the streaming reply."""
 
     text: str
-
-
-@dataclass(frozen=True)
-class ToolUse:
-    """A tool the agent is invoking, for a "using tool" indicator."""
-
-    name: str | None
-    tool_use_id: str | None
 
 
 @dataclass(frozen=True)

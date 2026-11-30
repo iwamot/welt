@@ -35,6 +35,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from cobito import ToolUse
+
 from app.agent_logic import build_runtime_session_id
 from app.agent_service import LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, LOCAL_AGENT_TIMEOUT
 from app.converse_logic import (
@@ -52,7 +54,6 @@ from app.stream_logic import (
     StreamError,
     TextDelta,
     ToolResult,
-    ToolUse,
     parse_sse_data_line,
     parse_stream_event,
 )
