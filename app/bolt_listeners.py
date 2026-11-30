@@ -24,6 +24,7 @@ from cobito import (
     WaitingReaction,
     apply_history_cut,
     collect_user_ids,
+    compact_to_payload_budget,
     drop_older_turns,
     fetch_display_names,
     fetch_files,
@@ -50,6 +51,7 @@ from app.bolt_logic import (
     is_post_mentioned,
 )
 from app.converse_logic import (
+    FILE_BLOCK_OVERHEAD_BYTES,
     ContentBlock,
     build_file_block,
     build_messages,
@@ -69,7 +71,6 @@ from app.interrupt_logic import (
     record_answer,
     replace_answered_blocks,
 )
-from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
 from app.stream_logic import (
     FileOutput,
     Interrupt,
@@ -212,7 +213,7 @@ async def respond_to_new_post(
             selections,
             bot_user_id=context.bot_user_id,
             display_names=display_names,
-            max_payload_bytes=MAX_PAYLOAD_BYTES,
+            file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
         )
         file_blocks = await fetch_file_blocks_for_selections(context, selections)
         streamer = RotatingChatStream(
