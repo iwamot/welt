@@ -18,6 +18,7 @@ import logging
 from collections.abc import AsyncIterator
 
 from cobito import (
+    Arrival,
     FileToFetch,
     RotatingChatStream,
     ToolUse,
@@ -26,15 +27,14 @@ from cobito import (
     collect_user_ids,
     compact_to_payload_budget,
     determine_thread_ts_to_reply,
-    drop_older_turns,
     fetch_display_names,
     fetch_files,
     get_replies,
-    history_cut_metadata,
     is_addressed_to_bot,
     is_post_from_bot,
-    note_after_reply,
+    report_reply_failure,
     select_files,
+    send_with_resend,
     tool_chunks,
 )
 from slack_bolt.context.base_context import BaseContext
@@ -224,17 +224,18 @@ async def respond_to_new_post(
             recipient_user_id=user_id,
             buffer_size=env.slack_stream_buffer_size,
         )
+
         # A failure before the agent sent anything is resent: once as it
-        # was, then without the oldest turns (see `cobito.drop_older_turns`).
+        # was, then without the oldest turns (see `cobito.send_with_resend`).
         # One after it started is not, since the agent may already have run
         # tools, and neither is an agent holding its own history, which Welt
         # cannot make smaller, nor Welt's own silence timeout, which no
         # overflow causes.
-        sent = replies
-        resent_unchanged = False
-        dropping_tries = 0
-        while True:
-            arrival = _Arrival()
+        channel_id = context.channel_id
+
+        async def send(
+            sent: list[dict], metadata: dict | None, arrival: Arrival
+        ) -> None:
             events = arrival.watch(
                 stream_agent_events(
                     agent_arn=env.agent_arn,
@@ -252,51 +253,35 @@ async def respond_to_new_post(
                     ),
                 )
             )
-            try:
-                await stream_reply_with_interrupt_prompt(
-                    client=client,
-                    channel_id=context.channel_id,
-                    thread_ts=reply_thread_ts,
-                    streamer=streamer,
-                    events=events,
-                    session_id=session_id,
-                    metadata=(
-                        history_cut_metadata(
-                            sent[0]["ts"], event_type=HISTORY_EVENT_TYPE
-                        )
-                        if dropping_tries
-                        else None
-                    ),
-                )
-                break
-            except AgentSilenceTimeout:
-                raise
-            except Exception:
-                if arrival.arrived or env.agent_manages_history:
-                    raise
-                if resent_unchanged:
-                    dropping_tries += 1
-                    shorter = drop_older_turns(
-                        replies, bot_user_id=context.bot_user_id, attempt=dropping_tries
-                    )
-                    if shorter is None:
-                        raise
-                else:
-                    shorter = sent
-                    resent_unchanged = True
-                logger.warning(
-                    "The agent failed before replying; resending %d of %d replies "
-                    "(session: %s)",
-                    len(shorter),
-                    len(replies),
-                    session_id,
-                    exc_info=True,
-                )
-                sent = shorter
+            await stream_reply_with_interrupt_prompt(
+                client=client,
+                channel_id=channel_id,
+                thread_ts=reply_thread_ts,
+                streamer=streamer,
+                events=events,
+                session_id=session_id,
+                metadata=metadata,
+            )
+
+        await send_with_resend(
+            replies,
+            send,
+            bot_user_id=context.bot_user_id,
+            event_type=HISTORY_EVENT_TYPE,
+            resendable=lambda error: (
+                not env.agent_manages_history
+                and not isinstance(error, AgentSilenceTimeout)
+            ),
+            # An `error` event is how an agent reports the failure itself — a
+            # conversation its model refused among them — so it does not count
+            # as the agent having started on the reply.
+            counts=lambda event: not isinstance(event, StreamError),
+            log_suffix=f" (session: {session_id})",
+        )
     except AgentSilenceTimeout:
         logger.warning("The agent went quiet (session: %s)", session_id)
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
@@ -305,42 +290,15 @@ async def respond_to_new_post(
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
+            text=REPLY_FAILURE_TEXT,
         )
     finally:
         if waiting is not None:
             await waiting.clear()
-
-
-class _Arrival:
-    """Notes whether an agent's event stream has delivered anything yet."""
-
-    def __init__(self) -> None:
-        self.arrived = False
-
-    async def watch(
-        self, events: AsyncIterator[RenderEvent]
-    ) -> AsyncIterator[RenderEvent]:
-        """
-        Pass the events through, noting the first one that is not an error.
-
-        An `error` event is how an agent reports the failure itself — a
-        conversation its model refused among them — so it does not count as
-        the agent having started on the reply.
-
-        Args:
-            events (AsyncIterator[RenderEvent]): The agent's event stream.
-
-        Yields:
-            RenderEvent: The same events.
-        """
-        async for event in events:
-            if not isinstance(event, StreamError):
-                self.arrived = True
-            yield event
 
 
 async def fetch_file_blocks_for_selections(
@@ -736,7 +694,7 @@ async def respond_to_interrupt_action(
     except AgentSilenceTimeout:
         logger.warning("The agent went quiet (session: %s)", session_id)
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=thread_ts,
             streamer=streamer,
@@ -745,10 +703,11 @@ async def respond_to_interrupt_action(
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=thread_ts,
             streamer=streamer,
+            text=REPLY_FAILURE_TEXT,
         )
     finally:
         if waiting is not None:
@@ -815,44 +774,3 @@ async def fetch_display_name(*, client: AsyncWebClient, user_id: str) -> str:
     """
     names = await fetch_display_names(client, [user_id])
     return names.get(user_id, user_id)
-
-
-async def report_reply_failure(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    thread_ts: str,
-    streamer: RotatingChatStream | None,
-    text: str = REPLY_FAILURE_TEXT,
-) -> None:
-    """
-    Report a failed reply with a fixed note to Slack.
-
-    The caller logs the failure itself; the error text can carry internals
-    (ARNs, AWS error details), so the channel only gets one of Welt's own
-    texts. If the streaming reply is already visible, the note finalizes
-    that message so no empty half-open reply is left behind; otherwise it
-    is posted as a new reply.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        channel_id (str): The ID of the channel where the post was made.
-        thread_ts (str): The thread timestamp to reply to.
-        streamer (RotatingChatStream | None): The stream helper, if created.
-        text (str): The note to leave, for a failure whose cause is worth
-            naming. Defaults to the generic pointer to the app logs.
-
-    Returns:
-        None
-    """
-    if streamer is not None and streamer.ts is not None:
-        try:
-            await streamer.stop(markdown_text=note_after_reply(text))
-            return
-        except Exception:
-            logger.debug("Failed to stop the stream", exc_info=True)
-    await client.chat_postMessage(
-        channel=channel_id,
-        thread_ts=thread_ts,
-        text=text,
-    )
