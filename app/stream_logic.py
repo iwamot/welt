@@ -16,24 +16,9 @@ import json
 import logging
 from dataclasses import dataclass
 
-from cobito import ToolUse
+from cobito import TextDelta, ToolResult, ToolUse
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class TextDelta:
-    """A chunk of assistant text to append to the streaming reply."""
-
-    text: str
-
-
-@dataclass(frozen=True)
-class ToolResult:
-    """A tool invocation that finished, for closing its indicator."""
-
-    tool_use_id: str | None
-    error: bool
 
 
 @dataclass(frozen=True)
@@ -285,29 +270,3 @@ def harness_final_stop_error(stop_reason: object) -> StreamError | None:
             "tool, which Welt cannot run"
         )
     return None
-
-
-def fills_in_tool_name(*, active: ToolUse, event: ToolUse) -> bool:
-    """
-    Judge whether a repeated tool event names the tool the first one did not.
-
-    Some models put the name in a later event of the same invocation, which
-    leaves the indicator on its unnamed title until the name arrives. The id
-    has to be known for that: `toolUseId` is optional, and two invocations
-    that never carried one compare equal to each other — without the check,
-    an unnamed second tool would rename the first one's indicator.
-
-    Args:
-        active (ToolUse): The tool whose indicator is on screen.
-        event (ToolUse): The tool event that just arrived.
-
-    Returns:
-        bool: True when the event is the same invocation, carries a name,
-            and the indicator has none yet.
-    """
-    return (
-        event.tool_use_id is not None
-        and event.tool_use_id == active.tool_use_id
-        and bool(event.name)
-        and not active.name
-    )
