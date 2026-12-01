@@ -12,7 +12,7 @@ workflows:
     '.github/workflows/release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
-        - 'iwamot/actions@0d914fa9784b202add6a0ddf9014413962731e99'
+        - 'iwamot/actions@bf746472fbbfd277778da3ee4efd38812efd7d60'
         - 'jdx/mise-action@3277a0f272901982804abc53abd93520db809be4'
         - 'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c'
     '.github/workflows/renovate.yml': []
@@ -38,9 +38,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c':
-        ref: 'v0.24.3'
-        commit: 'sha1-66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c'
+    'anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56':
+        ref: 'v0.24.4'
+        commit: 'sha1-dfcb83b97731532d72be422cbc51ee64adb6fd56'
         owner_id: 16208487
         repo_id: 399925381
     'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc':
@@ -63,9 +63,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'iwamot/actions@0d914fa9784b202add6a0ddf9014413962731e99':
-        ref: 'v2.17.0'
-        commit: 'sha1-0d914fa9784b202add6a0ddf9014413962731e99'
+    'iwamot/actions@bf746472fbbfd277778da3ee4efd38812efd7d60':
+        ref: 'v2.19.0'
+        commit: 'sha1-bf746472fbbfd277778da3ee4efd38812efd7d60'
         owner_id: 16149
         repo_id: 1215968540
         uses:
@@ -73,19 +73,19 @@ dependencies:
             - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
             - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
             - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-            - 'anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c'
+            - 'anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56'
             - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
             - 'docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302'
             - 'docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069'
-            - 'sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532'
+            - 'sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab'
     'jdx/mise-action@3277a0f272901982804abc53abd93520db809be4':
         ref: 'v5.4.0'
         commit: 'sha1-3277a0f272901982804abc53abd93520db809be4'
         owner_id: 216188
         repo_id: 738284564
-    'sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532':
-        ref: 'v4.1.3'
-        commit: 'sha1-756fe2d284c7292c4e9b62c8a28f1e5629c59532'
+    'sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab':
+        ref: 'v4.1.4'
+        commit: 'sha1-881c63bd87e38389154debd8331404ce7ca8a3ab'
         owner_id: 71096353
         repo_id: 351211695
     'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c':
