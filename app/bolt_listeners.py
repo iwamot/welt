@@ -23,8 +23,8 @@ from cobito import (
     DisplayNames,
     FileToFetch,
     ParentMentions,
+    ReplyRenderer,
     RotatingChatStream,
-    ToolUse,
     WaitingReaction,
     apply_history_cut,
     collect_user_ids,
@@ -37,7 +37,6 @@ from cobito import (
     report_reply_failure,
     select_files,
     send_with_resend,
-    tool_chunks,
 )
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_client import AsyncWebClient
@@ -77,8 +76,6 @@ from app.stream_logic import (
     Interrupt,
     RenderEvent,
     StreamError,
-    ToolResult,
-    fills_in_tool_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -390,10 +387,11 @@ async def stream_agent_reply_to_slack(
     """
     Render the agent's event stream into the streaming reply.
 
-    Text deltas append markdown (buffered by the SDK helper); tool use is
-    shown as task_update chunks, marked complete (or error) when its tool
-    result arrives — or when the next text or tool does, for agents that do
-    not send tool results. A generated file is uploaded to the thread, where
+    Text deltas, tool use, and tool results go to `cobito.ReplyRenderer`:
+    text is appended as Markdown, and each tool shows as a task, marked
+    complete (or error) when its tool result arrives — or when the next text
+    or tool does, for agents that do not send tool results. A generated file
+    is uploaded to the thread, where
     it appears as its own message alongside the streamed reply. The message
     is finalized with chat.stopStream; a run that rendered nothing (one that
     stopped on interrupts alone) leaves no streamed message at all. A reply
@@ -414,7 +412,7 @@ async def stream_agent_reply_to_slack(
     Returns:
         list[Interrupt]: The interrupts the run stopped on, stream order.
     """
-    active_tool: ToolUse | None = None
+    renderer = ReplyRenderer(streamer)
     interrupts: list[Interrupt] = []
     async for event in events:
         if isinstance(event, StreamError):
@@ -430,31 +428,8 @@ async def stream_agent_reply_to_slack(
                 file=event.data,
             )
             continue
-        if isinstance(event, ToolUse):
-            if active_tool is not None and event.tool_use_id == active_tool.tool_use_id:
-                if fills_in_tool_name(active=active_tool, event=event):
-                    active_tool = event
-                    await streamer.append(chunks=tool_chunks(started=event))
-                continue
-            chunks = tool_chunks(completed=active_tool, started=event)
-            active_tool = event
-            await streamer.append(chunks=chunks)
-            continue
-        if isinstance(event, ToolResult):
-            if active_tool is not None and event.tool_use_id == active_tool.tool_use_id:
-                await streamer.append(
-                    chunks=tool_chunks(completed=active_tool, error=event.error)
-                )
-                active_tool = None
-            continue
-        if active_tool is not None:
-            await streamer.append(chunks=tool_chunks(completed=active_tool))
-            active_tool = None
-        await streamer.append(markdown_text=event.text)
-    await streamer.stop(
-        chunks=tool_chunks(completed=active_tool) if active_tool else None,
-        metadata=metadata,
-    )
+        await renderer.handle(event)
+    await renderer.finish(metadata=metadata)
     return interrupts
 
 

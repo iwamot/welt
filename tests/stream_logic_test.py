@@ -14,7 +14,6 @@ from app.stream_logic import (
     StreamError,
     TextDelta,
     ToolResult,
-    fills_in_tool_name,
     harness_final_stop_error,
     parse_harness_event,
     parse_sse_data_line,
@@ -301,47 +300,3 @@ def test_other_final_stops_are_normal():
     assert harness_final_stop_error("tool_result") is None
     assert harness_final_stop_error(None) is None
     assert parse_harness_event({"contentBlockStop": {"contentBlockIndex": 0}}) is None
-
-
-# --- fills_in_tool_name ------------------------------------------------------
-
-
-def test_a_later_event_naming_the_tool_fills_the_indicator_in():
-    active = ToolUse(name=None, tool_use_id="t-1")
-    event = ToolUse(name="get_weather", tool_use_id="t-1")
-
-    assert fills_in_tool_name(active=active, event=event)
-
-
-def test_an_indicator_that_already_has_a_name_keeps_it():
-    active = ToolUse(name="get_weather", tool_use_id="t-1")
-    event = ToolUse(name="current_time", tool_use_id="t-1")
-
-    assert not fills_in_tool_name(active=active, event=event)
-
-
-def test_a_repeat_carrying_no_name_leaves_the_indicator_alone():
-    active = ToolUse(name=None, tool_use_id="t-1")
-
-    assert not fills_in_tool_name(
-        active=active, event=ToolUse(name=None, tool_use_id="t-1")
-    )
-    assert not fills_in_tool_name(
-        active=active, event=ToolUse(name="", tool_use_id="t-1")
-    )
-
-
-def test_two_tools_that_never_carried_an_id_are_not_the_same_invocation():
-    # `toolUseId` is optional, so None == None would otherwise hand the
-    # second tool's name to the first one's indicator.
-    active = ToolUse(name=None, tool_use_id=None)
-    event = ToolUse(name="get_weather", tool_use_id=None)
-
-    assert not fills_in_tool_name(active=active, event=event)
-
-
-def test_another_invocation_does_not_fill_this_one_in():
-    active = ToolUse(name=None, tool_use_id="t-1")
-    event = ToolUse(name="get_weather", tool_use_id="t-2")
-
-    assert not fills_in_tool_name(active=active, event=event)
