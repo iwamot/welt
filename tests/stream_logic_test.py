@@ -4,7 +4,7 @@ import base64
 import json
 import logging
 from copy import deepcopy
-from itertools import product
+from itertools import pairwise, product
 
 from cobito import ToolUse
 
@@ -18,6 +18,7 @@ from app.stream_logic import (
     parse_harness_event,
     parse_sse_data_line,
     parse_stream_event,
+    split_lines,
 )
 
 
@@ -300,3 +301,57 @@ def test_other_final_stops_are_normal():
     assert harness_final_stop_error("tool_result") is None
     assert harness_final_stop_error(None) is None
     assert parse_harness_event({"contentBlockStop": {"contentBlockIndex": 0}}) is None
+
+
+def _cut(data: bytes, points: tuple[int, ...]) -> list[bytes]:
+    bounds = (0, *points, len(data))
+    return [data[a:b] for a, b in pairwise(bounds)]
+
+
+def _chunkings(data: bytes) -> list[list[bytes]]:
+    """
+    Ways to cut `data` into chunks, each also with empty reads around them.
+
+    Every way for a short stream; for a longer one, every chunk size and
+    every cut at one or two points.
+    """
+    inner = range(1, len(data))
+    if len(data) <= 8:
+        cut_sets: list[tuple[int, ...]] = [
+            tuple(i for i, cut in zip(inner, cuts, strict=True) if cut)
+            for cuts in product((False, True), repeat=len(inner))
+        ]
+    else:
+        cut_sets = [
+            *((point,) for point in inner),
+            *((a, b) for a in inner for b in inner if a < b),
+            *(tuple(range(size, len(data), size)) for size in inner),
+        ]
+    chunkings = []
+    for points in cut_sets:
+        chunks = _cut(data, points)
+        chunkings.append(chunks)
+        chunkings.append([b"", *[part for chunk in chunks for part in (chunk, b"")]])
+    return chunkings
+
+
+def test_lines_are_the_same_wherever_the_reads_cut_the_stream():
+    streams = (
+        b"",
+        b"\n",
+        b"\n\n",
+        b"a",
+        b"a\n",
+        b"a\nb",
+        b"\nab\n\n",
+        'data: {"data":"日本"}\n\n'.encode(),
+        b"data: {}\r\n\r\n",
+    )
+    for data in streams:
+        expected = data.split(b"\n")
+        if expected[-1] == b"":
+            expected.pop()
+        for chunks in _chunkings(data):
+            original = list(chunks)
+            assert list(split_lines(chunks)) == expected, (data, chunks)
+            assert chunks == original

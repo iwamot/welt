@@ -38,6 +38,7 @@ from app.stream_logic import (
     parse_harness_event,
     parse_sse_data_line,
     parse_stream_event,
+    split_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,9 @@ LOCAL_AGENT_URL = f"http://{LOCAL_AGENT_HOST}:{LOCAL_AGENT_PORT}"
 # The socket timeout plays the same role as the boto3 read timeout above:
 # it bounds each blocking read, not the whole reply.
 LOCAL_AGENT_TIMEOUT = 60
+
+# The most one read of the local agent's reply takes.
+_LOCAL_READ_SIZE = 65536
 
 
 def init_client(
@@ -356,8 +360,13 @@ async def _stream_local_events(
 
     try:
         response = await asyncio.to_thread(invoke)
-        # The response is a file object, so iterating it yields lines.
-        async for render_event in _render_events_from_sse_lines(iter(response)):
+        # read1 rather than iterating the response for its lines: iterating
+        # ends quietly when the stream is cut off mid-reply — the agent gone
+        # before its last chunk — as if the reply were complete, and a reply
+        # that renders nothing opens no message, so the failure would reach
+        # no one. read1 raises IncompleteRead there instead.
+        chunks = iter(lambda: response.read1(_LOCAL_READ_SIZE), b"")
+        async for render_event in _render_events_from_sse_lines(split_lines(chunks)):
             yield render_event
     finally:
         connection.close()

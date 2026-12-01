@@ -14,6 +14,7 @@ import base64
 import binascii
 import json
 import logging
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from cobito import TextDelta, ToolResult, ToolUse
@@ -46,6 +47,28 @@ class StreamError:
 
 
 RenderEvent = TextDelta | ToolUse | ToolResult | FileOutput | Interrupt | StreamError
+
+
+def split_lines(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """
+    Split a byte stream, read in chunks of any size, into its lines.
+
+    A chunk ends wherever the read did, mid-line or mid-character, so a line
+    is yielded only once its newline arrives, and the text after the last
+    newline when the stream ends.
+
+    Args:
+        chunks (Iterable[bytes]): The stream, in the chunks it was read in.
+
+    Yields:
+        bytes: Each line, without its newline.
+    """
+    pending = b""
+    for chunk in chunks:
+        *lines, pending = (pending + chunk).split(b"\n")
+        yield from lines
+    if pending:
+        yield pending
 
 
 def parse_sse_data_line(line: str) -> dict | None:
