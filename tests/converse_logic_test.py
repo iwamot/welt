@@ -63,10 +63,9 @@ def test_trailing_bot_replies_are_dropped():
     assert result == [{"role": "user", "content": [{"text": "@U0AAA: question"}]}]
 
 
-def test_leading_bot_replies_are_dropped():
-    # An overlong thread truncated to its newest replies can open with the
-    # bot's own replies; Converse requires the conversation to start with a
-    # user message.
+def test_leading_bot_replies_are_kept():
+    # What is left after the oldest replies are dropped can open on Welt's
+    # own reply, which the replies after it answer.
     replies = [
         {"user": "U0WELT", "text": "old answer"},
         {"user": "U0AAA", "text": "follow-up"},
@@ -77,6 +76,7 @@ def test_leading_bot_replies_are_dropped():
     result = _build(replies)
 
     assert result == [
+        {"role": "assistant", "content": [{"text": "old answer"}]},
         {"role": "user", "content": [{"text": "@U0AAA: follow-up"}]},
         {"role": "assistant", "content": [{"text": "answer"}]},
         {"role": "user", "content": [{"text": "@U0AAA: question"}]},

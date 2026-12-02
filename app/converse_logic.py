@@ -112,12 +112,13 @@ def build_messages(
     message holds a widget. A message with no blocks is one posted as text,
     and then its text is all there is.
 
-    Trailing bot replies (e.g. a stale loading message) are dropped, and so are
-    leading ones (left behind when an overlong thread is truncated to its
-    newest replies) so the conversation starts with something a person said
-    rather than mid-answer. Nova enforces the same shape, refusing a
-    conversation that opens on an assistant message, where Anthropic's
-    models take one. Welt's replies that say nothing, or only whitespace,
+    Trailing bot replies (e.g. a stale loading message) are dropped, so the
+    conversation ends on something a person said: models that take no
+    assistant prefill, Claude Sonnet 4.6 among them, refuse a conversation
+    that ends on an assistant message. Leading ones are kept, since the
+    replies after them answer them. A model that refuses a conversation
+    opening on an assistant message (Nova) gets one when the resend drops
+    the oldest reply. Welt's replies that say nothing, or only whitespace,
     are skipped so no blank content block is sent; the rest become
     `assistant` messages.
     Everyone else becomes a `user` message prefixed with their name so
@@ -146,7 +147,7 @@ def build_messages(
         list[Message]: The conversation as Converse-shaped messages.
     """
     messages: list[Message] = []
-    for reply in _drop_surrounding_bot_replies(replies, bot_user_id):
+    for reply in _drop_trailing_bot_replies(replies, bot_user_id):
         message = _reply_to_message(
             reply,
             bot_user_id=bot_user_id,
@@ -246,7 +247,7 @@ def _unique_document_name(name: str, taken: set[str]) -> str:
         counter += 1
 
 
-def _drop_surrounding_bot_replies(
+def _drop_trailing_bot_replies(
     replies: list[dict], bot_user_id: str | None
 ) -> list[dict]:
     result = list(replies)
@@ -254,8 +255,6 @@ def _drop_surrounding_bot_replies(
         return result
     while result and result[-1].get("user") == bot_user_id:
         result.pop()
-    while result and result[0].get("user") == bot_user_id:
-        result.pop(0)
     return result
 
 
@@ -304,7 +303,7 @@ def keep_replies_after_last_bot_reply(
         list[dict]: The replies after the last of Welt's own, or all of
             them when it has not replied in this thread yet.
     """
-    kept = _drop_surrounding_bot_replies(replies, bot_user_id)
+    kept = _drop_trailing_bot_replies(replies, bot_user_id)
     for index in range(len(kept) - 1, -1, -1):
         if _is_assistant_reply(kept[index], bot_user_id):
             return kept[index + 1 :]
