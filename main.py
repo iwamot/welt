@@ -6,11 +6,13 @@ Starts a Bolt AsyncApp on Socket Mode and routes new posts to the agent.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 
-from cobito import close_open_streams
+import boto3
+from cobito import QueuedRequest, close_open_streams, poll_queue
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncAck, AsyncApp
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -22,6 +24,7 @@ from app.agent_service import init_client, init_url_client, log_local_mode
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize
 from app.env import Env, load_env, require_env
+from app.queue_logic import queue_region, scopes_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +73,60 @@ async def main() -> None:
         loop.add_signal_handler(signum, stop.set)
 
     await handler.connect_async()
+    polling = await start_polling(env, app.client, os.environ.get("SQS_QUEUE_URL"))
     await stop.wait()
     logger.info("Shutting down...")
+    if polling is not None:
+        polling.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await polling
     await handler.close_async()
     # Bolt runs the listeners as untracked tasks, so the replies in flight
     # are cancelled when the loop closes and never reach their own cleanup.
     # Their messages are closed here instead, while there is still a loop.
     await close_open_streams()
+
+
+async def start_polling(
+    env: Env, client: AsyncWebClient, queue_url: str | None
+) -> asyncio.Task[None] | None:
+    """
+    Start answering the requests that arrive on SQS_QUEUE_URL's queue.
+
+    Nothing starts when the queue is not set. The workspace, Welt's own user
+    ID and the bot token's scopes are read once here: a queued request comes
+    with none of the context a Slack event carries.
+
+    Args:
+        env (Env): The validated configuration.
+        client (AsyncWebClient): The Slack Web API client.
+        queue_url (str | None): The queue's URL, if one is set.
+
+    Returns:
+        asyncio.Task[None] | None: The polling, to cancel on shutdown; None
+            when there is no queue.
+    """
+    if not queue_url:
+        return None
+    sqs = boto3.client("sqs", region_name=queue_region(queue_url))
+    identity = await client.auth_test()
+    team_id = identity["team_id"]
+    bot_user_id = identity["user_id"]
+    bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
+
+    async def answer(request: QueuedRequest, thread_ts: str) -> None:
+        await bolt_listeners.answer_queued_request(
+            env=env,
+            client=client,
+            request=request,
+            thread_ts=thread_ts,
+            team_id=team_id,
+            bot_user_id=bot_user_id,
+            bot_scopes=bot_scopes,
+        )
+
+    logger.info("Answering the requests on %s", queue_url)
+    return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 
 
 def create_bolt_app(env: Env) -> AsyncApp:

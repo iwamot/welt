@@ -58,7 +58,9 @@ class HttpAgentClient:
         self._parser = ResponseParserFactory().create_parser("rest-json")
         self._retry = RetryPolicy(StandardRetryConditions(), ExponentialBackoff())
 
-    def invoke(self, *, payload: dict, session_id: str, user_id: str) -> StreamingBody:
+    def invoke(
+        self, *, payload: dict, session_id: str, user_id: str | None
+    ) -> StreamingBody:
         """Send a turn or interrupt response and return its open SSE body."""
         payload_bytes = json.dumps(payload).encode("utf-8")
         # Lambda Web Functions take the payload hash from this header rather
@@ -76,8 +78,13 @@ class HttpAgentClient:
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream",
                     "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
-                    "X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id,
                     "X-Amz-Content-SHA256": payload_hash,
+                    # A turn on nobody's behalf names no user.
+                    **(
+                        {}
+                        if user_id is None
+                        else {"X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id}
+                    ),
                 },
             )
             if self._signing is not None and self._credentials is not None:

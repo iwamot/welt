@@ -86,6 +86,23 @@ def parse_arn_region(arn: str) -> str | None:
     return None
 
 
+def build_user_kwargs(user_id: str | None) -> dict[str, str]:
+    """
+    Build the caller argument both invoke APIs take.
+
+    InvokeAgentRuntime and InvokeHarness each accept the caller as an
+    optional `runtimeUserId`, and neither accepts None for it: a turn on
+    nobody's behalf, such as a request from outside Slack, leaves it out.
+
+    Args:
+        user_id (str | None): The runtimeUserId, or None for nobody.
+
+    Returns:
+        dict[str, str]: Keyword arguments to spread into the invoke call.
+    """
+    return {} if user_id is None else {"runtimeUserId": user_id}
+
+
 def build_qualifier_kwargs(qualifier: str | None) -> dict[str, str]:
     """
     Build the endpoint argument both invoke APIs take.

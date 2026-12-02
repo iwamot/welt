@@ -18,6 +18,7 @@ import logging
 import os
 from collections.abc import Mapping
 
+from cobito import QueuedRequest, answer_queued_message
 from slack_bolt import Ack, App, BoltContext
 from slack_bolt.adapter.aws_lambda import SlackRequestHandler
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -35,6 +36,7 @@ from app.env import (
     load_env,
     require_env,
 )
+from app.queue_logic import is_sqs_event, scopes_from_header
 from app.secret_service import fetch_slack_secret
 
 logger = logging.getLogger(__name__)
@@ -42,21 +44,69 @@ logger = logging.getLogger(__name__)
 
 def lambda_handler(event: dict, context: object) -> dict:
     """
-    Handle one Lambda invocation: an Events API request or a lazy run.
+    Handle one Lambda invocation: an Events API request, a lazy run, or
+    requests from an SQS queue.
 
     Args:
         event (dict): The Lambda event (an HTTP request from a Function URL
-            or API Gateway, or Bolt's lazy-listener re-invocation).
+            or API Gateway, Bolt's lazy-listener re-invocation, or an SQS
+            trigger's batch).
         context (object): The Lambda context object.
 
     Returns:
-        dict: The HTTP response for the Lambda runtime.
+        dict: The HTTP response for the Lambda runtime, or for an SQS batch,
+            the messages to deliver again (`batchItemFailures`).
     """
     environ, secret_warnings = _slack_environ(os.environ)
     credentials = tuple(
         (name, environ[name]) for name in SLACK_SECRET_KEYS if name in environ
     )
+    if is_sqs_event(event):
+        env = _get_env(credentials, secret_warnings)
+        return asyncio.run(_answer_queued_records(env, event["Records"]))
     return _get_handler(credentials, secret_warnings).handle(event, context)
+
+
+async def _answer_queued_records(env: Env, records: list[dict]) -> dict:
+    """
+    Answer the requests in an SQS trigger's batch, in order.
+
+    A message whose answer could not be opened is delivered again, and so is
+    every message after it in the batch, which a FIFO queue's order puts
+    behind it.
+
+    Args:
+        env (Env): The validated configuration.
+        records (list[dict]): The batch's records.
+
+    Returns:
+        dict: The messages to deliver again, as the trigger's
+            `batchItemFailures` response.
+    """
+    client = AsyncWebClient(token=env.slack_bot_token)
+    client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
+    identity = await client.auth_test()
+    bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
+
+    async def answer(request: QueuedRequest, thread_ts: str) -> None:
+        await bolt_listeners.answer_queued_request(
+            env=env,
+            client=client,
+            request=request,
+            thread_ts=thread_ts,
+            team_id=identity["team_id"],
+            bot_user_id=identity["user_id"],
+            bot_scopes=bot_scopes,
+        )
+
+    for index, record in enumerate(records):
+        if not await answer_queued_message(client, record["body"], answer):
+            return {
+                "batchItemFailures": [
+                    {"itemIdentifier": later["messageId"]} for later in records[index:]
+                ]
+            }
+    return {"batchItemFailures": []}
 
 
 @functools.lru_cache(maxsize=1)
@@ -84,8 +134,31 @@ def _get_handler(
         SlackRequestHandler: The handler wrapping the configured Bolt app.
     """
     environ = {**os.environ, **dict(credentials)}
-    env = load_env(environ)
+    env = _get_env(credentials, secret_warnings)
     signing_secret = require_env(environ, "SLACK_SIGNING_SECRET")
+    return SlackRequestHandler(app=create_bolt_app(env, signing_secret))
+
+
+@functools.lru_cache(maxsize=1)
+def _get_env(
+    credentials: tuple[tuple[str, str], ...], secret_warnings: tuple[str, ...]
+) -> Env:
+    """
+    Configure Welt for one set of Slack credentials.
+
+    Reads the configuration, sets up logging and the agent client, and
+    reuses them until the credentials change (see `_get_handler`).
+
+    Args:
+        credentials (tuple[tuple[str, str], ...]): The Slack credentials in
+            effect, as (name, value) pairs.
+        secret_warnings (tuple[str, ...]): Boot warnings from applying the
+            secret.
+
+    Returns:
+        Env: The validated configuration.
+    """
+    env = load_env({**os.environ, **dict(credentials)})
     SlackRequestHandler.clear_all_log_handlers()
     logging.basicConfig(level=env.deps_log_level)
     # LOG_LEVEL applies to Welt's own loggers only, cobito's among them (it
@@ -109,7 +182,7 @@ def _get_handler(
             gateway_url=env.agent_gateway_url,
             gateway_only=env.agent_arn is None,
         )
-    return SlackRequestHandler(app=create_bolt_app(env, signing_secret))
+    return env
 
 
 def _slack_environ(
