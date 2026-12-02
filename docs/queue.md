@@ -4,7 +4,9 @@ Anything that can send to an Amazon SQS queue can ask Welt to answer in a channe
 
 ## The Queue
 
-Use a FIFO queue. Its message groups keep the requests for one thread in the order they were sent, and its deduplication drops a request sent twice. Give each request the group ID of the thread or channel it is for, and turn on content-based deduplication or send a deduplication ID.
+Use a FIFO queue. Its message groups keep the requests for one thread in the order they were sent, and its deduplication drops a request sent twice: turn on content-based deduplication, or send a deduplication ID.
+
+Welt answers one request in a message group at a time, and the next waits until it is done. Give requests that must follow one another the same group ID, such as the thread they continue, and give a request that starts a thread of its own an ID of its own, so it does not wait behind the others.
 
 Give the queue a dead-letter queue with a `maxReceiveCount`, for requests that keep failing, such as one naming a channel Welt is not in.
 
@@ -29,6 +31,14 @@ The message body is a JSON object:
 | `thread_ts` | no | The thread to answer in. Without one, the answer starts a thread of its own at the top of the channel. |
 
 The opening post is the title in bold, or the text as it came when there is no title. It stays in the thread, so later turns read what Welt was asked. Slack takes about 12,000 characters in one post, so give a longer text a title. The text itself goes to the agent whole, and only this once: it is not posted.
+
+To send one with the AWS CLI:
+
+```sh
+aws sqs send-message --queue-url '<queue-url>' \
+  --message-group-id "$(uuidgen)" \
+  --message-body '{"channel": "C0123ABCD", "title": "Open issues", "text": "Summarize the open issues in #dev."}'
+```
 
 A body that is not such an object is dropped and logged. A request whose opening could not be posted is left for the queue to deliver again; once the opening is posted, the request comes off the queue whether or not the reply succeeds, and a failed reply is reported in the thread as one to a mention is.
 
