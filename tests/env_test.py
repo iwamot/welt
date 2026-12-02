@@ -467,3 +467,27 @@ def test_signing_settings_without_an_agent_url_are_ignored_with_warnings():
         "Ignoring AGENT_SIGV4_REGION: it signs requests to AGENT_URL, which is unset",
         "Ignoring AGENT_SIGV4_SERVICE: it signs requests to AGENT_URL, which is unset",
     )
+
+
+_QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/welt.fifo"
+
+
+def test_a_queue_url_is_kept():
+    assert load_env({**_REQUIRED, "SQS_QUEUE_URL": _QUEUE_URL}).sqs_queue_url == (
+        _QUEUE_URL
+    )
+    assert load_env(_REQUIRED).sqs_queue_url is None
+    assert load_env({**_REQUIRED, "SQS_QUEUE_URL": ""}).sqs_queue_url is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "<queue-url>",
+        "welt.fifo",
+        "arn:aws:sqs:ap-northeast-1:123456789012:welt.fifo",
+    ],
+)
+def test_what_is_not_a_queue_url_stops_at_startup(value: str):
+    with pytest.raises(ValueError, match="SQS_QUEUE_URL"):
+        load_env({**_REQUIRED, "SQS_QUEUE_URL": value})
