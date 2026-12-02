@@ -9,6 +9,7 @@ from app.agent_logic import (
     build_qualifier_kwargs,
     build_runtime_session_id,
     build_runtime_user_id,
+    build_user_kwargs,
     is_harness_arn,
     parse_arn_region,
     parse_gateway_region,
@@ -164,3 +165,8 @@ def test_session_ids_fit_both_invoke_apis_and_keep_threads_apart():
 )
 def test_gateway_signing_region_comes_from_its_aws_endpoint(url, region):
     assert parse_gateway_region(url) == region
+
+
+def test_a_turn_on_nobodys_behalf_names_no_user():
+    assert build_user_kwargs("slack:T1:U1") == {"runtimeUserId": "slack:T1:U1"}
+    assert build_user_kwargs(None) == {}

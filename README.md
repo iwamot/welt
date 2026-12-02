@@ -98,7 +98,7 @@ How long one reply can run is the shorter of two limits, one on each side:
 
 Separately, an agent that sends nothing for 60 seconds is treated as a stalled connection, wherever it runs.
 
-Welt has no user allowlist: anyone who can DM the bot, or post in a channel it is in, reaches the agent. The agent receives the verified Slack user as [`runtimeUserId`](docs/wire.md#session-and-identity), so per-user rules go there.
+Welt has no user allowlist: anyone who can DM the bot, or post in a channel it is in, reaches the agent, and so does anything that can send to its [SQS queue](docs/queue.md), if one is set. The agent receives the verified Slack user as [`runtimeUserId`](docs/wire.md#session-and-identity), so per-user rules go there; a request from the queue carries none, since nobody Slack verified asked.
 
 ### Lambda release ZIP
 
@@ -121,6 +121,7 @@ See the [Lambda guide](docs/lambda.md) for deployment steps.
 
 - [Files](docs/files.md) — file input from Slack uploads, and uploading the files your agent generates back into the thread.
 - [Interrupts](docs/interrupts.md) — human-in-the-loop: a tool (or hook) that interrupts pauses the run and becomes buttons or a text field in the thread; the answer resumes it.
+- [Requests from Outside Slack](docs/queue.md) — a job, an alarm or another agent asks through an Amazon SQS queue, and Welt answers in a channel without anyone mentioning it.
 
 ## Agent-Side Adapters
 
@@ -152,6 +153,7 @@ Optional environment variables, all with working defaults:
 | `AGENT_SIGV4_SERVICE` | (unset) | The service name to sign `AGENT_URL` requests for with SigV4, using Welt's AWS credentials. Set it with `AGENT_SIGV4_REGION`; leave both unset to send the requests unsigned. |
 | `AGENT_SIGV4_REGION` | (unset) | The region to sign `AGENT_URL` requests for. Set it with `AGENT_SIGV4_SERVICE`. |
 | `AGENT_MANAGES_HISTORY` | `false` | What Welt sends per turn: the full thread history (`false`), or only the new messages (`true`). Set `true` only when your agent keeps its own history, which would otherwise hold each earlier turn twice. |
+| `SQS_QUEUE_URL` | (unset) | Socket Mode only: the URL of an Amazon SQS FIFO queue to take requests from outside Slack from. See [Requests from Outside Slack](docs/queue.md). On Lambda, deploy with `QueueArn` instead. |
 | `FILE_INPUT_MODALITIES` | (unset) | Comma-separated modalities to accept from Slack uploads; unset disables file input. See [Files](docs/files.md). |
 | `LOG_LEVEL` | `INFO` | Logging level for Welt's own loggers, including those of cobito, the package that holds Welt's Slack side. |
 | `DEPS_LOG_LEVEL` | `INFO` | Logging level for dependency libraries (botocore, slack_bolt, ...). Separate from `LOG_LEVEL` because botocore logs credential material at `DEBUG`. |

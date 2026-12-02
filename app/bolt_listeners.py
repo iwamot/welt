@@ -15,7 +15,7 @@ answered. All classification and formatting is delegated to the pure
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 
 from cobito import (
     TIMEOUT_TEXT,
@@ -23,6 +23,7 @@ from cobito import (
     DisplayNames,
     FileToFetch,
     ParentMentions,
+    QueuedRequest,
     ReplyRenderer,
     RotatingChatStream,
     WaitingReaction,
@@ -141,80 +142,202 @@ async def respond_to_new_post(
     if is_post_from_bot(payload):
         return
 
+    channel_id = context.channel_id
     reply_thread_ts = determine_thread_ts_to_reply(payload)
+    try:
+        addressed = await is_addressed_to_bot(
+            client,
+            payload,
+            channel_id=channel_id,
+            bot_user_id=context.bot_user_id,
+            parent_mentions=_parent_mentions,
+        )
+    except Exception:
+        logger.exception("Failed to reply")
+        await report_reply_failure(
+            client, channel_id=channel_id, thread_ts=reply_thread_ts, streamer=None
+        )
+        return
+    if not addressed:
+        return
+
+    async def read_replies() -> list[dict]:
+        return await get_replies(
+            client, payload, channel_id=channel_id, user_id=user_id
+        )
+
+    await answer_in_thread(
+        env=env,
+        client=client,
+        channel_id=channel_id,
+        team_id=context.team_id,
+        bot_user_id=context.bot_user_id,
+        bot_token=context.bot_token,
+        bot_scopes=(
+            context.authorize_result.bot_scopes
+            if context.authorize_result is not None
+            else None
+        ),
+        recipient_user_id=user_id,
+        runtime_user_id=user_id,
+        reply_thread_ts=reply_thread_ts,
+        waiting_ts=payload["ts"],
+        read_replies=read_replies,
+    )
+
+
+async def answer_queued_request(
+    *,
+    env: Env,
+    client: AsyncWebClient,
+    request: QueuedRequest,
+    thread_ts: str,
+    team_id: str | None,
+    bot_user_id: str,
+    bot_scopes: Collection[str] | None,
+) -> None:
+    """
+    Answer a request that reached Welt from outside Slack.
+
+    cobito has posted the opening of the answer; this streams the reply into
+    its thread. The conversation is the thread as it stands, the opening
+    included, with the request after it as a message from nobody in
+    particular, sent on nobody's behalf. That message goes to the agent this
+    once and is not posted: what the thread keeps is the opening.
+
+    Args:
+        env (Env): The validated configuration.
+        client (AsyncWebClient): The Slack Web API client.
+        request (QueuedRequest): The request.
+        thread_ts (str): The thread the opening went into.
+        team_id (str | None): The workspace's team ID.
+        bot_user_id (str): Welt's own user ID.
+        bot_scopes (Collection[str] | None): The bot token's scopes.
+
+    Returns:
+        None
+    """
+
+    async def read_replies() -> list[dict]:
+        replies = await get_replies(
+            client,
+            {"thread_ts": thread_ts},
+            channel_id=request.channel,
+            user_id=bot_user_id,
+        )
+        # The request is nobody's, so it carries no user: it reaches the
+        # agent as its words alone.
+        return [*replies, {"text": request.text, "ts": replies[-1]["ts"]}]
+
+    await answer_in_thread(
+        env=env,
+        client=client,
+        channel_id=request.channel,
+        team_id=team_id,
+        bot_user_id=bot_user_id,
+        bot_token=env.slack_bot_token,
+        bot_scopes=bot_scopes,
+        # The stream shows live to its recipient only. A request is nobody's,
+        # so that is Welt itself, and the reply appears once it is done.
+        recipient_user_id=bot_user_id,
+        # Nobody Slack verified asked, so the turn names no user.
+        runtime_user_id=None,
+        reply_thread_ts=thread_ts,
+        waiting_ts=thread_ts,
+        read_replies=read_replies,
+    )
+
+
+async def answer_in_thread(
+    *,
+    env: Env,
+    client: AsyncWebClient,
+    channel_id: str,
+    team_id: str | None,
+    bot_user_id: str | None,
+    bot_token: str | None,
+    bot_scopes: Collection[str] | None,
+    recipient_user_id: str,
+    runtime_user_id: str | None,
+    reply_thread_ts: str,
+    waiting_ts: str,
+    read_replies: Callable[[], Awaitable[list[dict]]],
+) -> None:
+    """
+    Stream the agent's reply to a conversation into a Slack thread.
+
+    Marks the post being worked on, reads the conversation, cuts it to what
+    the agent is sent, and streams the reply, resending a conversation the
+    agent failed on before it replied. A failure is reported in the thread.
+
+    Args:
+        env (Env): The validated configuration.
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The channel to reply in.
+        team_id (str | None): The workspace's team ID.
+        bot_user_id (str | None): Welt's own user ID.
+        bot_token (str | None): The bot token, for downloading files.
+        bot_scopes (Collection[str] | None): The bot token's scopes.
+        recipient_user_id (str): Who the reply streams live for.
+        runtime_user_id (str | None): The verified Slack user the turn is
+            on behalf of, as the agent's runtimeUserId; None for nobody.
+        reply_thread_ts (str): The thread to reply in.
+        waiting_ts (str): The post to mark while the reply is worked on.
+        read_replies (Callable[[], Awaitable[list[dict]]]): Reads the
+            conversation, as Slack replies in chronological order.
+
+    Returns:
+        None
+    """
     # Built here rather than at the invoke below so the log lines in this
     # handler — the failure path included — carry the same value AgentCore
     # Observability keys its traces by.
     session_id = build_runtime_session_id(
-        team_id=context.team_id,
-        channel_id=context.channel_id,
+        team_id=team_id,
+        channel_id=channel_id,
         thread_ts=reply_thread_ts,
     )
     streamer = None
     waiting = None
     try:
-        if not await is_addressed_to_bot(
-            client,
-            payload,
-            channel_id=context.channel_id,
-            bot_user_id=context.bot_user_id,
-            parent_mentions=_parent_mentions,
-        ):
-            return
-        waiting = WaitingReaction(
-            client, channel_id=context.channel_id, message_ts=payload["ts"]
-        )
+        waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
-        replies = await get_replies(
-            client,
-            payload,
-            channel_id=context.channel_id,
-            user_id=user_id,
-        )
-        # An agent holding its own history is sent only the replies after
-        # Welt's last one. Cutting to them here rather than on the messages
-        # further down keeps the files on the earlier replies from being
-        # downloaded to be dropped, and leaves the budget below counting
-        # what the payload will actually carry.
+        replies = await read_replies()
         if env.agent_manages_history:
             replies = keep_replies_after_last_bot_reply(
-                replies, bot_user_id=context.bot_user_id
+                replies, bot_user_id=bot_user_id
             )
         else:
             replies = apply_history_cut(
                 replies,
-                bot_user_id=context.bot_user_id,
+                bot_user_id=bot_user_id,
                 event_type=HISTORY_EVENT_TYPE,
             )
         selections = select_files(
             replies,
-            bot_user_id=context.bot_user_id,
-            bot_scopes=(
-                context.authorize_result.bot_scopes
-                if context.authorize_result is not None
-                else None
-            ),
+            bot_user_id=bot_user_id,
+            bot_scopes=bot_scopes,
             allowed_modalities=env.file_input_modalities,
         )
         # Names are read before the thread is trimmed, so what the budget
         # counts is the text the payload will carry.
         display_names = await _names.fetch(
-            client, collect_user_ids(replies, bot_user_id=context.bot_user_id)
+            client, collect_user_ids(replies, bot_user_id=bot_user_id)
         )
         replies, selections = compact_to_payload_budget(
             replies,
             selections,
-            bot_user_id=context.bot_user_id,
+            bot_user_id=bot_user_id,
             display_names=display_names,
             file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
         )
-        file_blocks = await fetch_file_blocks_for_selections(context, selections)
+        file_blocks = await fetch_file_blocks_for_selections(bot_token, selections)
         streamer = RotatingChatStream(
             client,
-            channel=context.channel_id,
+            channel=channel_id,
             thread_ts=reply_thread_ts,
-            recipient_team_id=context.team_id,
-            recipient_user_id=user_id,
+            recipient_team_id=team_id,
+            recipient_user_id=recipient_user_id,
             buffer_size=env.slack_stream_buffer_size,
         )
 
@@ -224,8 +347,6 @@ async def respond_to_new_post(
         # tools, and neither is an agent holding its own history, which Welt
         # cannot make smaller, nor Welt's own silence timeout, which no
         # overflow causes.
-        channel_id = context.channel_id
-
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
@@ -235,14 +356,18 @@ async def respond_to_new_post(
                     agent_qualifier=env.agent_qualifier,
                     messages=build_messages(
                         sent,
-                        bot_user_id=context.bot_user_id,
+                        bot_user_id=bot_user_id,
                         file_blocks_by_id=file_blocks,
                         display_names=display_names,
                     ),
                     agent_manages_history=env.agent_manages_history,
                     session_id=session_id,
-                    user_id=build_runtime_user_id(
-                        team_id=context.team_id, user_id=user_id
+                    user_id=(
+                        None
+                        if runtime_user_id is None
+                        else build_runtime_user_id(
+                            team_id=team_id, user_id=runtime_user_id
+                        )
                     ),
                 )
             )
@@ -274,7 +399,7 @@ async def respond_to_new_post(
         logger.warning("The agent went quiet (session: %s)", session_id)
         await report_reply_failure(
             client,
-            channel_id=context.channel_id,
+            channel_id=channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
             text=TIMEOUT_TEXT,
@@ -283,7 +408,7 @@ async def respond_to_new_post(
         logger.exception("Failed to reply (session: %s)", session_id)
         await report_reply_failure(
             client,
-            channel_id=context.channel_id,
+            channel_id=channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
         )
@@ -293,13 +418,13 @@ async def respond_to_new_post(
 
 
 async def fetch_file_blocks_for_selections(
-    context: BaseContext, selections: list[FileToFetch]
+    bot_token: str | None, selections: list[FileToFetch]
 ) -> dict[str, ContentBlock]:
     """
     Download the selected files.
 
     Args:
-        context (BaseContext): The Bolt context object.
+        bot_token (str | None): The bot token.
         selections (list[FileToFetch]): The files that survived the trim.
 
     Returns:
@@ -307,11 +432,9 @@ async def fetch_file_blocks_for_selections(
     """
     if not selections:
         return {}
-    if context.bot_token is None:
-        raise ValueError("context.bot_token cannot be None")
-    return await fetch_files(
-        selections, bot_token=context.bot_token, build=build_file_block
-    )
+    if bot_token is None:
+        raise ValueError("bot_token cannot be None")
+    return await fetch_files(selections, bot_token=bot_token, build=build_file_block)
 
 
 async def stream_reply_with_interrupt_prompt(

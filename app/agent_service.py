@@ -29,7 +29,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ReadTimeoutError
 
-from app.agent_logic import build_qualifier_kwargs, is_harness_arn
+from app.agent_logic import build_qualifier_kwargs, build_user_kwargs, is_harness_arn
 from app.converse_logic import Message, keep_messages_after_last_assistant
 from app.http_agent_service import HttpAgentClient
 from app.stream_logic import (
@@ -163,7 +163,7 @@ def stream_agent_events(
     agent_qualifier: str | None,
     messages: list[Message],
     session_id: str,
-    user_id: str,
+    user_id: str | None,
     agent_manages_history: bool,
 ) -> AsyncIterator[RenderEvent]:
     """
@@ -177,7 +177,8 @@ def stream_agent_events(
             (`Env.agent_qualifier`), or None for the DEFAULT endpoint.
         messages (list[Message]): The conversation, Converse-shaped.
         session_id (str): The runtimeSessionId (Slack thread/DM key).
-        user_id (str): The runtimeUserId (verified Slack identity).
+        user_id (str | None): The runtimeUserId (verified Slack identity),
+            or None for a turn on nobody's behalf.
         agent_manages_history (bool): Whether the agent keeps the
             conversation history itself (`Env.agent_manages_history`). If
             so, only the messages it has not seen yet are sent — re-sending
@@ -286,7 +287,7 @@ async def _stream_runtime_events(
     qualifier: str | None,
     payload: dict,
     session_id: str,
-    user_id: str,
+    user_id: str | None,
 ) -> AsyncIterator[RenderEvent]:
     payload_bytes = json.dumps(payload).encode("utf-8")
 
@@ -294,10 +295,10 @@ async def _stream_runtime_events(
         return _get_client().invoke_agent_runtime(
             agentRuntimeArn=agent_arn,
             runtimeSessionId=session_id,
-            runtimeUserId=user_id,
             contentType="application/json",
             accept="text/event-stream",
             payload=payload_bytes,
+            **build_user_kwargs(user_id),
             **build_qualifier_kwargs(qualifier),
         )
 
@@ -312,7 +313,7 @@ async def _stream_runtime_events(
 
 
 async def _stream_http_events(
-    *, payload: dict, session_id: str, user_id: str
+    *, payload: dict, session_id: str, user_id: str | None
 ) -> AsyncIterator[RenderEvent]:
     if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
@@ -396,14 +397,14 @@ async def _stream_harness_events(
     qualifier: str | None,
     messages: list[Message],
     session_id: str,
-    user_id: str,
+    user_id: str | None,
 ) -> AsyncIterator[RenderEvent]:
     def invoke() -> dict:
         return _get_client().invoke_harness(
             harnessArn=harness_arn,
             runtimeSessionId=session_id,
-            runtimeUserId=user_id,
             messages=messages,
+            **build_user_kwargs(user_id),
             **build_qualifier_kwargs(qualifier),
         )
 
