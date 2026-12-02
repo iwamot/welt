@@ -17,7 +17,7 @@ Slack ⇄ Welt ⇄ AgentCore Runtime or Lambda Web Functions
                 └── your agent, using an adapter for Welt's JSON wire
 ```
 
-Adapters exist for several agent frameworks, in Python and TypeScript — see [Agent-Side Adapters](#agent-side-adapters). The Quick Start below runs welt-io-strands's example agent.
+Adapters exist for several agent frameworks, in Python, TypeScript, and Rust — see [Agent-Side Adapters](#agent-side-adapters). The Quick Start below runs welt-io-strands's example agent.
 
 ## Quick Start
 
@@ -134,6 +134,7 @@ The wire between Welt and the agent is plain JSON, and the [Wire Contract](docs/
 | [welt-io-strands-ts](https://github.com/iwamot/welt-io-strands-ts) | TypeScript | Strands Agents | [@welt-io/strands](https://www.npmjs.com/package/@welt-io/strands) |
 | [welt-io-mastra](https://github.com/iwamot/welt-io-mastra) | TypeScript | Mastra | [@welt-io/mastra](https://www.npmjs.com/package/@welt-io/mastra) |
 | [welt-io-openai-agents-ts](https://github.com/iwamot/welt-io-openai-agents-ts) | TypeScript | OpenAI Agents SDK | [@welt-io/openai-agents](https://www.npmjs.com/package/@welt-io/openai-agents) |
+| [welt-io-strands-rs](https://github.com/iwamot/welt-io-strands-rs) | Rust | Strands Agents | [welt-io-strands](https://crates.io/crates/welt-io-strands) |
 
 Frameworks differ in what they can carry — for example, files the model generates itself, or custom questions and free-text answers — so check the limits in an adapter's README before choosing it.
 
