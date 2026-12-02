@@ -73,7 +73,7 @@ async def main() -> None:
         loop.add_signal_handler(signum, stop.set)
 
     await handler.connect_async()
-    polling = await start_polling(env, app.client, os.environ.get("SQS_QUEUE_URL"))
+    polling = await start_polling(env, app.client, env.sqs_queue_url)
     await stop.wait()
     logger.info("Shutting down...")
     if polling is not None:
