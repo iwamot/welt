@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Welt request payload",
-  "description": "The JSON Welt sends to the agent, specified in prose by docs/wire.md. A payload that fails this schema is a bug on the sending side; see the wire contract's Malformed payloads section for what an adapter may do about it. What this schema cannot express stays in the prose: the content block order, the speaker prefix of a user text, and the suffix that keeps document names unique.",
+  "description": "The JSON Welt sends to the agent, specified in prose by docs/wire.md. A payload that fails this schema is a bug on the sending side; see the wire contract's Malformed payloads section for what an adapter may do about it. What this schema cannot express stays in the prose: the last message being a user one, the content block order, the speaker prefix of a user text, and the suffix that keeps document names unique.",
   "oneOf": [
     {
       "type": "object",
@@ -23,10 +23,9 @@
   "$defs": {
     "messages": {
       "title": "A conversation turn",
-      "description": "The Slack thread as Bedrock Converse-shaped messages, oldest first. Never empty, and the first message is always a user one.",
+      "description": "The Slack thread as Bedrock Converse-shaped messages, oldest first. Never empty.",
       "type": "array",
       "minItems": 1,
-      "prefixItems": [{ "$ref": "#/$defs/userMessage" }],
       "items": { "$ref": "#/$defs/message" }
     },
     "message": {

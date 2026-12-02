@@ -146,7 +146,6 @@ def test_a_resume_payload_matches_the_schema():
         {"messages": [], "interrupt_responses": {"i-1": "y"}},
         {"messages": []},
         {"messages": [{"role": "system", "content": [{"text": "hi"}]}]},
-        {"messages": [{"role": "assistant", "content": [{"text": "hi"}]}]},
         {"messages": [{"role": "user", "content": [{"toolUse": {}}]}]},
         {
             "messages": [
