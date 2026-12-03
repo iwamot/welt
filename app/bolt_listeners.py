@@ -47,7 +47,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from app.agent_logic import build_runtime_session_id, build_runtime_user_id
 from app.agent_service import (
+    AgentBusy,
     AgentSilenceTimeout,
+    AgentUnreachable,
     stream_agent_events,
     stream_agent_resume_events,
     stream_agui_resume_events,
@@ -106,6 +108,10 @@ _parent_mentions = ParentMentions()
 HISTORY_EVENT_TYPE = "welt_history"
 
 
+# The failures to invoke an agent that the conversation has no part in.
+_REFUSALS = (AgentBusy, AgentUnreachable)
+
+
 class AgentReplyError(Exception):
     """The agent's stream reported an error instead of completing the reply."""
 
@@ -126,6 +132,10 @@ RESUME_FAILURE_TEXT = (
     ":warning: Could not resume the agent. The approval may have "
     "expired or already been answered — ask again if needed."
 )
+AGENT_BUSY_TEXT = ":warning: The agent is busy right now. Please try again in a moment."
+AGENT_UNREACHABLE_TEXT = (
+    ":warning: Could not reach the agent. Please tell whoever runs this bot."
+)
 ANSWER_FIRST_TEXT = (
     ":warning: The agent is waiting for an answer to its question above. "
     "Answer it first, then send your message again."
@@ -140,6 +150,10 @@ PAUSED_RUN_TOO_LARGE_TEXT = (
 # Every message Welt builds says more than this; it is here so that `text`
 # is never empty.
 INTERRUPT_PROMPT_TEXT = "The agent needs your decision to continue."
+
+
+def _refusal_text(error: AgentBusy | AgentUnreachable) -> str:
+    return AGENT_BUSY_TEXT if isinstance(error, AgentBusy) else AGENT_UNREACHABLE_TEXT
 
 
 async def respond_to_new_post(
@@ -367,8 +381,8 @@ async def answer_in_thread(
         # was, then without the oldest turns (see `cobito.send_with_resend`).
         # One after it started is not, since the agent may already have run
         # tools, and neither is an agent holding its own history, which Welt
-        # cannot make smaller, nor Welt's own silence timeout, which no
-        # overflow causes.
+        # cannot make smaller, nor Welt's own silence timeout or an agent that
+        # is busy or unreachable, which no overflow causes.
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
@@ -426,7 +440,9 @@ async def answer_in_thread(
             event_type=HISTORY_EVENT_TYPE,
             resendable=lambda error: (
                 not env.agent_manages_history
-                and not isinstance(error, (AgentSilenceTimeout, FinalReplyError))
+                and not isinstance(
+                    error, (AgentSilenceTimeout, FinalReplyError, *_REFUSALS)
+                )
             ),
             # An `error` event is how an agent reports the failure itself — a
             # conversation its model refused among them — so it does not count
@@ -442,6 +458,15 @@ async def answer_in_thread(
             thread_ts=reply_thread_ts,
             streamer=streamer,
             text=TIMEOUT_TEXT,
+        )
+    except _REFUSALS as error:
+        logger.exception("Failed to invoke the agent (session: %s)", session_id)
+        await report_reply_failure(
+            client,
+            channel_id=channel_id,
+            thread_ts=reply_thread_ts,
+            streamer=streamer,
+            text=_refusal_text(error),
         )
     except RunStoppedError:
         logger.warning("The agent stopped the run (session: %s)", session_id)
@@ -901,6 +926,9 @@ async def respond_to_interrupt_action(
         except AgentSilenceTimeout:
             logger.warning("The agent went quiet on resume (session: %s)", session_id)
             notice_text = TIMEOUT_TEXT
+        except _REFUSALS as error:
+            logger.exception("Failed to invoke the agent (session: %s)", session_id)
+            notice_text = _refusal_text(error)
         except Exception:
             logger.exception("Failed to resume the agent (session: %s)", session_id)
         if first is None or isinstance(first, StreamError):

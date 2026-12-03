@@ -10,6 +10,7 @@ from app.agent_logic import (
     build_runtime_session_id,
     build_runtime_user_id,
     build_user_kwargs,
+    classify_refusal,
     is_harness_arn,
     parse_arn_region,
     parse_gateway_region,
@@ -170,3 +171,16 @@ def test_gateway_signing_region_comes_from_its_aws_endpoint(url, region):
 def test_a_turn_on_nobodys_behalf_names_no_user():
     assert build_user_kwargs("slack:T1:U1") == {"runtimeUserId": "slack:T1:U1"}
     assert build_user_kwargs(None) == {}
+
+
+@pytest.mark.parametrize(
+    "statuses,expected",
+    [
+        ((409, 429), "busy"),
+        ((401, 403, 404), "unreachable"),
+        ((None, 200, 400, 402, 413, 424, 500, 502, 503, 504), None),
+    ],
+)
+def test_only_a_status_that_settles_the_cause_is_classified(statuses, expected):
+    for status in statuses:
+        assert classify_refusal(status) == expected
