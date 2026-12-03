@@ -54,6 +54,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Region to sign AgentUrl requests for, with AgentSigv4Service.
+  AgentProtocol:
+    Type: String
+    Default: welt-io
+    AllowedValues: [welt-io, ag-ui]
+    Description: What the agent speaks, Welt's own wire (welt-io) or AG-UI (ag-ui).
   WebFunctionArn:
     Type: String
     Default: ""
@@ -153,6 +158,7 @@ Resources:
           AGENT_URL: !Ref AgentUrl
           AGENT_SIGV4_SERVICE: !Ref AgentSigv4Service
           AGENT_SIGV4_REGION: !Ref AgentSigv4Region
+          AGENT_PROTOCOL: !Ref AgentProtocol
       Policies:
         - Statement:
             # Bolt acks each event within Slack's 3-second window and

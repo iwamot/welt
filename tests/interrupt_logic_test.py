@@ -14,12 +14,15 @@ from app.interrupt_logic import (
     InterruptInput,
     InterruptOption,
     InterruptPrompt,
+    add_overflow_notice,
     append_context_notice,
+    build_agui_answers,
     build_collection_metadata,
     build_fallback_text,
     build_interrupt_blocks,
     build_interrupt_responses,
     derive_interrupt_prompt,
+    has_open_question,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
@@ -508,6 +511,143 @@ def test_initial_state_and_metadata_wrap():
         "event_type": METADATA_EVENT_TYPE,
         "event_payload": {"pending": ["i-1", "i-2"], "answers": {}},
     }
+
+
+def test_the_ag_ui_thread_survives_the_message_and_the_answers():
+    interrupts = [Interrupt(id="i-1", name="a", reason=None)]
+    for thread_id in (None, "thread-1"):
+        state = initial_collection_state(interrupts, agui_thread_id=thread_id)
+        answered = record_answer(
+            state, interrupt_id="i-1", value=True, source="option", user_id="U1"
+        )
+        assert answered is not None
+        for each in (state, answered):
+            assert each.agui_thread_id == thread_id
+            message = {"metadata": build_collection_metadata(each)}
+            assert parse_collection_state(message) == each
+
+
+def test_an_ag_ui_question_is_resumed_with_what_it_takes():
+    interrupts = [
+        Interrupt(id="i-1", name="a", reason=None, answer_field="name"),
+        Interrupt(id="i-2", name="b", reason=None),
+        Interrupt(id="i-3", name="c", reason=None),
+    ]
+    state = initial_collection_state(interrupts, agui_thread_id="thread-1")
+    for interrupt_id, value, source in (
+        ("i-3", "typed", "input"),
+        ("i-1", "岩本", "input"),
+        ("i-2", {"approved": True}, "option"),
+    ):
+        answered = record_answer(
+            state, interrupt_id=interrupt_id, value=value, source=source, user_id="U1"
+        )
+        assert answered is not None
+        message = {"metadata": build_collection_metadata(answered)}
+        state = parse_collection_state(message)
+        assert state == answered
+
+    assert build_agui_answers(state) == {
+        "i-1": {"name": "岩本"},
+        "i-2": {"approved": True},
+        "i-3": "typed",
+    }
+
+
+def _call(call_id: str, token: str = "") -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "delete_file", "arguments": "{}"},
+        "metadata": {"ag-ui": {"heldCall": token}},
+    }
+
+
+def test_only_an_unanswered_question_of_the_thread_is_open():
+    interrupts = [Interrupt(id=i, name="a", reason=None) for i in ("i-1", "i-2")]
+    asked = initial_collection_state(interrupts, agui_thread_id="thread-1")
+    half = record_answer(
+        asked, interrupt_id="i-1", value=True, source="option", user_id="U1"
+    )
+    assert half is not None
+    full = record_answer(
+        half, interrupt_id="i-2", value=True, source="option", user_id="U1"
+    )
+    assert full is not None
+    over_the_wire = initial_collection_state(interrupts)
+
+    def reply(state: CollectionState, user: str = "UBOT") -> dict:
+        return {"user": user, "metadata": build_collection_metadata(state)}
+
+    for replies, expected in (
+        ([], False),
+        ([{"user": "U1", "text": "hi"}], False),
+        ([reply(asked)], True),
+        ([reply(half), {"user": "U1", "text": "hi"}], True),
+        ([reply(full)], False),
+        ([reply(full), reply(asked)], True),
+        ([reply(over_the_wire)], False),
+        ([reply(asked, user="UOTHER")], False),
+    ):
+        for thread_id, matches in (("thread-1", True), ("thread-2", False)):
+            assert has_open_question(
+                replies, bot_user_id="UBOT", agui_thread_id=thread_id
+            ) is (expected and matches)
+
+
+def test_the_overflow_notice_goes_last_where_there_is_room():
+    for count in (2, 49):
+        blocks = [{"type": "divider"} for _ in range(count)]
+        *rest, notice = add_overflow_notice(blocks, "too large")
+        assert rest == blocks
+        assert notice["elements"] == [{"type": "plain_text", "text": "too large"}]
+    full = [{"type": "divider"} for _ in range(50)]
+    assert add_overflow_notice(full, "too large") == full
+
+
+def test_held_messages_are_kept_as_far_as_the_metadata_has_room():
+    # What Slack counts: 1 for a letter, 2 for a slash, 6 for a kana.
+    # A run that called two tools, got one result, and stopped on the other.
+    for filler, cost in (("x", 1), ("/", 2), ("あ", 6)):
+        for size in (0, 300, 600, 3000, 5000):
+            for token in ("t", "t" * 800, "t" * 5000):
+                paused = {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "content": "Let me see.",
+                    "toolCalls": [_call("c-1"), _call("c-2", token)],
+                }
+                result = {
+                    "id": "r-1",
+                    "role": "tool",
+                    "toolCallId": "c-1",
+                    "content": filler * size,
+                }
+                waiting = {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "toolCalls": [_call("c-2", token)],
+                }
+                state = CollectionState(
+                    pending=("c-2",),
+                    answers={},
+                    agui_thread_id="thread-1",
+                    agui_messages=(paused, result),
+                )
+
+                metadata = build_collection_metadata(state)
+                read = parse_collection_state({"metadata": metadata})
+
+                assert read is not None
+                assert read.pending == ("c-2",)
+                if len(token) == 5000:
+                    assert read.agui_messages == ()
+                elif cost * size + len(token) <= 3000:
+                    assert read.agui_messages == (paused, result)
+                elif cost * size > 4000:
+                    assert read.agui_messages == (waiting,)
+                else:
+                    assert read.agui_messages in ((paused, result), (waiting,))
 
 
 def test_metadata_carries_only_json_types():

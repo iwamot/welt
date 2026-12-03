@@ -19,7 +19,7 @@ from app.interrupt_logic import (
     InterruptOption,
     derive_interrupt_prompt,
 )
-from app.stream_logic import Interrupt, parse_stream_event
+from app.stream_logic import Interrupt, parse_stream_event, parse_stream_events
 
 
 @pytest.mark.parametrize(
@@ -36,6 +36,8 @@ from app.stream_logic import Interrupt, parse_stream_event
 )
 def test_an_event_the_contract_documents_is_one_welt_renders(event: dict):
     assert parse_stream_event(event) is not None
+    assert parse_stream_events(event) == [parse_stream_event(event)]
+    assert parse_stream_events({}) == []
 
 
 def test_the_documented_structured_reason_renders_as_its_widgets():

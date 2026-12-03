@@ -15,7 +15,7 @@ import binascii
 import json
 import logging
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cobito import TextDelta, ToolResult, ToolUse
 
@@ -37,6 +37,20 @@ class Interrupt:
     id: str
     name: str
     reason: object
+    # The field a typed answer goes into, for an AG-UI question that takes an
+    # object; None sends it as it was typed.
+    answer_field: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class HeldMessages:
+    """What an AG-UI run that stopped on a question added to the conversation.
+
+    The run that answers the question is sent them back, so they are kept
+    with the question; the thread shows none of them.
+    """
+
+    messages: tuple[dict, ...]
 
 
 @dataclass(frozen=True)
@@ -46,7 +60,23 @@ class StreamError:
     message: str
 
 
-RenderEvent = TextDelta | ToolUse | ToolResult | FileOutput | Interrupt | StreamError
+class FinalStreamError(StreamError):
+    """An error that sending the conversation again cannot help."""
+
+
+class RunStopped(FinalStreamError):
+    """The agent's own side stopped the run, which is no failure of it."""
+
+
+RenderEvent = (
+    TextDelta
+    | ToolUse
+    | ToolResult
+    | FileOutput
+    | Interrupt
+    | HeldMessages
+    | StreamError
+)
 
 
 def split_lines(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -141,7 +171,7 @@ def parse_stream_event(event: dict) -> RenderEvent | None:
         )
     file = event.get("file")
     if isinstance(file, dict):
-        return _parse_file_output(file)
+        return parse_file_output(file)
     interrupt = event.get("interrupt")
     if isinstance(interrupt, dict):
         return _parse_interrupt(interrupt)
@@ -149,6 +179,20 @@ def parse_stream_event(event: dict) -> RenderEvent | None:
     if isinstance(error, str):
         return StreamError(message=error or "unknown error")
     return None
+
+
+def parse_stream_events(event: dict) -> list[RenderEvent]:
+    """
+    Read one reply-stream event as the render events it makes.
+
+    Args:
+        event (dict): One decoded event of the agent's reply stream.
+
+    Returns:
+        list[RenderEvent]: The one `parse_stream_event` finds, or none.
+    """
+    render_event = parse_stream_event(event)
+    return [] if render_event is None else [render_event]
 
 
 def _parse_interrupt(interrupt: dict) -> Interrupt | None:
@@ -181,7 +225,7 @@ def _parse_interrupt(interrupt: dict) -> Interrupt | None:
     return Interrupt(id=interrupt_id, name=name, reason=interrupt.get("reason"))
 
 
-def _parse_file_output(file: dict) -> FileOutput | None:
+def parse_file_output(file: dict) -> FileOutput | None:
     """
     Decode a `file` event's base64 bytes into an upload-ready render event.
 

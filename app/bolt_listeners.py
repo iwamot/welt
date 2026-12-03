@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from uuid import uuid4
 
 from cobito import (
     TIMEOUT_TEXT,
@@ -48,24 +49,30 @@ from app.agent_service import (
     AgentSilenceTimeout,
     stream_agent_events,
     stream_agent_resume_events,
+    stream_agui_resume_events,
 )
+from app.agui_logic import build_thread_id
 from app.bolt_logic import (
     extract_user_id_from_context,
 )
 from app.converse_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     ContentBlock,
+    Message,
     build_file_block,
     build_messages,
     keep_replies_after_last_bot_reply,
 )
 from app.env import Env
 from app.interrupt_logic import (
+    add_overflow_notice,
     append_context_notice,
+    build_agui_answers,
     build_collection_metadata,
     build_fallback_text,
     build_interrupt_blocks,
     build_interrupt_responses,
+    has_open_question,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
@@ -75,8 +82,11 @@ from app.interrupt_logic import (
 )
 from app.stream_logic import (
     FileOutput,
+    FinalStreamError,
+    HeldMessages,
     Interrupt,
     RenderEvent,
+    RunStopped,
     StreamError,
 )
 
@@ -96,6 +106,14 @@ class AgentReplyError(Exception):
     """The agent's stream reported an error instead of completing the reply."""
 
 
+class FinalReplyError(AgentReplyError):
+    """An agent error that sending the conversation again cannot help."""
+
+
+class RunStoppedError(FinalReplyError):
+    """The agent's own side stopped the run before its reply was complete."""
+
+
 # Fixed texts of Welt's own messages — deliberately not configurable, so
 # the frame around the conversation reads the same on every deployment. The
 # failure, timeout, and shutdown notes are cobito's, shared with every app
@@ -103,6 +121,16 @@ class AgentReplyError(Exception):
 RESUME_FAILURE_TEXT = (
     ":warning: Could not resume the agent. The approval may have "
     "expired or already been answered — ask again if needed."
+)
+ANSWER_FIRST_TEXT = (
+    ":warning: The agent is waiting for an answer to its question above. "
+    "Answer it first, then send your message again."
+)
+RUN_STOPPED_TEXT = ":warning: The agent stopped before it finished."
+# Only some agents need what did not fit, and Welt cannot tell which.
+PAUSED_RUN_TOO_LARGE_TEXT = (
+    ":warning: This is too large for Welt to keep with the question, so some "
+    "agents may not be able to carry on after the answer."
 )
 # What stands in for a button message whose blocks read as nothing at all.
 # Every message Welt builds says more than this; it is here so that `text`
@@ -300,36 +328,28 @@ async def answer_in_thread(
     try:
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
-        replies = await read_replies()
-        if env.agent_manages_history:
-            replies = keep_replies_after_last_bot_reply(
-                replies, bot_user_id=bot_user_id
+        thread = await read_replies()
+        # On a thread of its own, each turn leaves an open question aside. On
+        # the one that the history is kept on, the agent takes only the answer.
+        if (
+            env.agent_protocol == "ag-ui"
+            and env.agent_manages_history
+            and has_open_question(
+                thread, bot_user_id=bot_user_id, agui_thread_id=session_id
             )
-        else:
-            replies = apply_history_cut(
-                replies,
-                bot_user_id=bot_user_id,
-                event_type=HISTORY_EVENT_TYPE,
+        ):
+            await client.chat_postMessage(
+                channel=channel_id, thread_ts=reply_thread_ts, text=ANSWER_FIRST_TEXT
             )
-        selections = select_files(
-            replies,
+            return
+        replies, file_blocks, display_names = await gather_conversation(
+            env=env,
+            client=client,
+            replies=thread,
             bot_user_id=bot_user_id,
+            bot_token=bot_token,
             bot_scopes=bot_scopes,
-            allowed_modalities=env.file_input_modalities,
         )
-        # Names are read before the thread is trimmed, so what the budget
-        # counts is the text the payload will carry.
-        display_names = await _names.fetch(
-            client, collect_user_ids(replies, bot_user_id=bot_user_id)
-        )
-        replies, selections = compact_to_payload_budget(
-            replies,
-            selections,
-            bot_user_id=bot_user_id,
-            display_names=display_names,
-            file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
-        )
-        file_blocks = await fetch_file_blocks_for_selections(bot_token, selections)
         streamer = RotatingChatStream(
             client,
             channel=channel_id,
@@ -348,6 +368,17 @@ async def answer_in_thread(
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
+            # A resend gets a thread of its own too: the one the failed try
+            # ran on may hold what it left there.
+            agui_thread_id = (
+                build_thread_id(
+                    session_id,
+                    turn_id=str(uuid4()),
+                    agent_manages_history=env.agent_manages_history,
+                )
+                if env.agent_protocol == "ag-ui"
+                else None
+            )
             events = arrival.watch(
                 stream_agent_events(
                     agent_arn=env.agent_arn,
@@ -367,6 +398,9 @@ async def answer_in_thread(
                             team_id=team_id, user_id=runtime_user_id
                         )
                     ),
+                    agui_thread_id=agui_thread_id,
+                    # Only a queued request is asked by nobody.
+                    last_is_posted=runtime_user_id is not None,
                 )
             )
             await stream_reply_with_interrupt_prompt(
@@ -377,6 +411,7 @@ async def answer_in_thread(
                 events=events,
                 session_id=session_id,
                 metadata=metadata,
+                agui_thread_id=agui_thread_id,
             )
 
         await send_with_resend(
@@ -386,7 +421,7 @@ async def answer_in_thread(
             event_type=HISTORY_EVENT_TYPE,
             resendable=lambda error: (
                 not env.agent_manages_history
-                and not isinstance(error, AgentSilenceTimeout)
+                and not isinstance(error, (AgentSilenceTimeout, FinalReplyError))
             ),
             # An `error` event is how an agent reports the failure itself — a
             # conversation its model refused among them — so it does not count
@@ -403,6 +438,15 @@ async def answer_in_thread(
             streamer=streamer,
             text=TIMEOUT_TEXT,
         )
+    except RunStoppedError:
+        logger.warning("The agent stopped the run (session: %s)", session_id)
+        await report_reply_failure(
+            client,
+            channel_id=channel_id,
+            thread_ts=reply_thread_ts,
+            streamer=streamer,
+            text=RUN_STOPPED_TEXT,
+        )
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
         await report_reply_failure(
@@ -414,6 +458,61 @@ async def answer_in_thread(
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+async def gather_conversation(
+    *,
+    env: Env,
+    client: AsyncWebClient,
+    replies: list[dict],
+    bot_user_id: str | None,
+    bot_token: str | None,
+    bot_scopes: Collection[str] | None,
+) -> tuple[list[dict], dict[str, ContentBlock], dict[str, str]]:
+    """
+    Cut the thread to what the agent is sent, and fetch what goes with it.
+
+    Args:
+        env (Env): The validated configuration.
+        client (AsyncWebClient): The Slack Web API client.
+        replies (list[dict]): The thread's replies, in chronological order.
+        bot_user_id (str | None): Welt's own user ID.
+        bot_token (str | None): The bot token, for downloading files.
+        bot_scopes (Collection[str] | None): The bot token's scopes.
+
+    Returns:
+        tuple[list[dict], dict[str, ContentBlock], dict[str, str]]: The
+            replies to send, their files by Slack file ID, and the names by
+            Slack ID.
+    """
+    if env.agent_manages_history:
+        replies = keep_replies_after_last_bot_reply(replies, bot_user_id=bot_user_id)
+    else:
+        replies = apply_history_cut(
+            replies,
+            bot_user_id=bot_user_id,
+            event_type=HISTORY_EVENT_TYPE,
+        )
+    selections = select_files(
+        replies,
+        bot_user_id=bot_user_id,
+        bot_scopes=bot_scopes,
+        allowed_modalities=env.file_input_modalities,
+    )
+    # Names are read before the thread is trimmed, so what the budget
+    # counts is the text the payload will carry.
+    display_names = await _names.fetch(
+        client, collect_user_ids(replies, bot_user_id=bot_user_id)
+    )
+    replies, selections = compact_to_payload_budget(
+        replies,
+        selections,
+        bot_user_id=bot_user_id,
+        display_names=display_names,
+        file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
+    )
+    file_blocks = await fetch_file_blocks_for_selections(bot_token, selections)
+    return replies, file_blocks, display_names
 
 
 async def fetch_file_blocks_for_selections(
@@ -445,6 +544,7 @@ async def stream_reply_with_interrupt_prompt(
     events: AsyncIterator[RenderEvent],
     session_id: str,
     metadata: dict | None = None,
+    agui_thread_id: str | None = None,
 ) -> None:
     """
     Render the reply stream, then prompt for its interrupts, if any.
@@ -466,11 +566,13 @@ async def stream_reply_with_interrupt_prompt(
         events (AsyncIterator[RenderEvent]): Parsed agent stream events.
         session_id (str): The AgentCore session ID for this conversation.
         metadata (dict | None): Message metadata for the streamed reply.
+        agui_thread_id (str | None): The AG-UI thread the run is on, for its
+            questions to be answered on; None over Welt's own wire.
 
     Returns:
         None
     """
-    interrupts = await stream_agent_reply_to_slack(
+    interrupts, held = await stream_agent_reply_to_slack(
         client=client,
         channel_id=channel_id,
         thread_ts=thread_ts,
@@ -487,12 +589,19 @@ async def stream_reply_with_interrupt_prompt(
         session_id,
     )
     blocks = build_interrupt_blocks(interrupts)
+    question_metadata = build_collection_metadata(
+        initial_collection_state(
+            interrupts, agui_thread_id=agui_thread_id, agui_messages=held
+        )
+    )
+    if held and "agui_messages" not in question_metadata["event_payload"]:
+        blocks = add_overflow_notice(blocks, PAUSED_RUN_TOO_LARGE_TEXT)
     await client.chat_postMessage(
         channel=channel_id,
         thread_ts=thread_ts,
         text=build_fallback_text(blocks, default=INTERRUPT_PROMPT_TEXT),
         blocks=blocks,
-        metadata=build_collection_metadata(initial_collection_state(interrupts)),
+        metadata=question_metadata,
     )
 
 
@@ -504,7 +613,7 @@ async def stream_agent_reply_to_slack(
     streamer: RotatingChatStream,
     events: AsyncIterator[RenderEvent],
     metadata: dict | None = None,
-) -> list[Interrupt]:
+) -> tuple[list[Interrupt], tuple[dict, ...]]:
     """
     Render the agent's event stream into the streaming reply.
 
@@ -531,15 +640,27 @@ async def stream_agent_reply_to_slack(
         metadata (dict | None): Message metadata for the finished reply.
 
     Returns:
-        list[Interrupt]: The interrupts the run stopped on, stream order.
+        tuple[list[Interrupt], tuple[dict, ...]]: The interrupts the run
+            stopped on, stream order, and the messages to hold with them.
     """
     renderer = ReplyRenderer(streamer)
     interrupts: list[Interrupt] = []
+    held: tuple[dict, ...] = ()
     async for event in events:
         if isinstance(event, StreamError):
-            raise AgentReplyError(f"The agent reported an error: {event.message}")
+            if isinstance(event, RunStopped):
+                raise RunStoppedError(event.message)
+            error = (
+                FinalReplyError
+                if isinstance(event, FinalStreamError)
+                else AgentReplyError
+            )
+            raise error(f"The agent reported an error: {event.message}")
         if isinstance(event, Interrupt):
             interrupts.append(event)
+            continue
+        if isinstance(event, HeldMessages):
+            held = event.messages
             continue
         if isinstance(event, FileOutput):
             await client.files_upload_v2(
@@ -551,7 +672,7 @@ async def stream_agent_reply_to_slack(
             continue
         await renderer.handle(event)
     await renderer.finish(metadata=metadata)
-    return interrupts
+    return interrupts, held
 
 
 async def respond_to_interrupt_action(
@@ -729,13 +850,37 @@ async def respond_to_interrupt_action(
 
         if not is_fully_answered(updated):
             return
-        events = stream_agent_resume_events(
-            agent_arn=env.agent_arn,
-            agent_qualifier=env.agent_qualifier,
-            interrupt_responses=build_interrupt_responses(updated),
-            session_id=session_id,
-            user_id=build_runtime_user_id(team_id=context.team_id, user_id=user_id),
+        runtime_user_id = build_runtime_user_id(
+            team_id=context.team_id, user_id=user_id
         )
+        if updated.agui_thread_id is None:
+            events = stream_agent_resume_events(
+                agent_arn=env.agent_arn,
+                agent_qualifier=env.agent_qualifier,
+                interrupt_responses=build_interrupt_responses(updated),
+                session_id=session_id,
+                user_id=runtime_user_id,
+            )
+        else:
+            events = stream_agui_resume_events(
+                agent_arn=env.agent_arn,
+                agent_qualifier=env.agent_qualifier,
+                messages=await read_interrupted_conversation(
+                    env=env,
+                    context=context,
+                    client=client,
+                    channel_id=context.channel_id,
+                    thread_ts=thread_ts,
+                    message_ts=message_ts,
+                    user_id=user_id,
+                ),
+                held=updated.agui_messages,
+                answers=build_agui_answers(updated),
+                thread_id=updated.agui_thread_id,
+                session_id=session_id,
+                user_id=runtime_user_id,
+                agent_manages_history=env.agent_manages_history,
+            )
         # Peek at the first event before opening a streaming reply: a resume
         # that cannot happen at all (the agent's session is gone, AGENT_ARN
         # moved elsewhere) fails right here, and gets a notice under the
@@ -751,6 +896,8 @@ async def respond_to_interrupt_action(
         except Exception:
             logger.exception("Failed to resume the agent (session: %s)", session_id)
         if first is None or isinstance(first, StreamError):
+            if isinstance(first, RunStopped):
+                notice_text = RUN_STOPPED_TEXT
             if isinstance(first, StreamError):
                 logger.error(
                     "The agent reported an error on resume (error: %s, session: %s)",
@@ -781,6 +928,7 @@ async def respond_to_interrupt_action(
             streamer=streamer,
             events=_with_first(first, events),
             session_id=session_id,
+            agui_thread_id=updated.agui_thread_id,
         )
     except AgentSilenceTimeout:
         logger.warning("The agent went quiet (session: %s)", session_id)
@@ -790,6 +938,15 @@ async def respond_to_interrupt_action(
             thread_ts=thread_ts,
             streamer=streamer,
             text=TIMEOUT_TEXT,
+        )
+    except RunStoppedError:
+        logger.warning("The agent stopped the run (session: %s)", session_id)
+        await report_reply_failure(
+            client,
+            channel_id=context.channel_id,
+            thread_ts=thread_ts,
+            streamer=streamer,
+            text=RUN_STOPPED_TEXT,
         )
     except Exception:
         logger.exception("Failed to reply (session: %s)", session_id)
@@ -802,6 +959,61 @@ async def respond_to_interrupt_action(
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+async def read_interrupted_conversation(
+    *,
+    env: Env,
+    context: BaseContext,
+    client: AsyncWebClient,
+    channel_id: str,
+    thread_ts: str,
+    message_ts: str,
+    user_id: str,
+) -> list[Message]:
+    """
+    Read the conversation as it stood when the agent asked its questions.
+
+    An AG-UI run carries the conversation when it resumes too. What people
+    have written since the questions were posted is not part of the turn
+    being resumed, so it is left for the next one.
+
+    Args:
+        env (Env): The validated configuration.
+        context (BaseContext): The Bolt context of the press.
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The channel of the thread.
+        thread_ts (str): The thread's timestamp.
+        message_ts (str): The timestamp of the message with the questions.
+        user_id (str): The presser's Slack user ID.
+
+    Returns:
+        list[Message]: The conversation; empty for an agent that keeps the
+            history itself, since it has seen all of it.
+    """
+    if env.agent_manages_history:
+        return []
+    replies = await get_replies(
+        client, {"thread_ts": thread_ts}, channel_id=channel_id, user_id=user_id
+    )
+    replies, file_blocks, display_names = await gather_conversation(
+        env=env,
+        client=client,
+        replies=[reply for reply in replies if float(reply["ts"]) < float(message_ts)],
+        bot_user_id=context.bot_user_id,
+        bot_token=context.bot_token,
+        bot_scopes=(
+            context.authorize_result.bot_scopes
+            if context.authorize_result is not None
+            else None
+        ),
+    )
+    return build_messages(
+        replies,
+        bot_user_id=context.bot_user_id,
+        file_blocks_by_id=file_blocks,
+        display_names=display_names,
+    )
 
 
 async def _with_first(

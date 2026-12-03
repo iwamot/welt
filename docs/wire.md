@@ -4,7 +4,7 @@ Welt talks to the agent in plain JSON: one request payload in, a stream of event
 
 To *use* Welt with an existing adapter, you do not need this page: the [feature pages](../README.md#features) cover Welt's behavior, and the adapter's own documentation covers the agent code.
 
-One exception: a [managed harness](harness.md) is invoked through AgentCore's typed `InvokeHarness` API, not this wire.
+Two exceptions: a [managed harness](harness.md) is invoked through AgentCore's typed `InvokeHarness` API, and an agent that speaks [AG-UI](ag-ui.md) is sent AG-UI, not this wire.
 
 ## Transport
 
@@ -16,7 +16,7 @@ The wire rides AgentCore's invoke surface, or the same HTTP surface served elsew
 | By URL (`AGENT_URL`) | `POST <AGENT_URL>/invocations`, `Accept: text/event-stream`, signed with SigV4 when `AGENT_SIGV4_SERVICE` and `AGENT_SIGV4_REGION` are set | SSE stream |
 | Local (none of `AGENT_ARN`, `AGENT_GATEWAY_URL` and `AGENT_URL` set) | `POST http://localhost:8080/invocations`, `Accept: text/event-stream` | SSE stream |
 
-A harness ARN in `AGENT_ARN` is neither: it selects `InvokeHarness`, the exception above.
+A harness ARN in `AGENT_ARN` is neither: it selects `InvokeHarness`, the first exception above.
 
 Local mode targets the surface the AgentCore SDK's local server provides — the session id travels in the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header. A request by URL carries the same header, so an agent built on the AgentCore SDK reads it the same way wherever it is served; it also carries `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`, and an `X-Amz-Content-SHA256` header with the payload hash, which Lambda Web Functions require of a signed request. The agent doesn't have to be up when Welt starts; each conversation opens a fresh connection, so the agent can start, stop, or be swapped at any time.
 
