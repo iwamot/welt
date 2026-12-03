@@ -63,24 +63,45 @@ def test_trailing_bot_replies_are_dropped():
     assert result == [{"role": "user", "content": [{"text": "@U0AAA: question"}]}]
 
 
-def test_leading_bot_replies_are_kept():
-    # What is left after the oldest replies are dropped can open on Welt's
-    # own reply, which the replies after it answer.
+OPENING = {
+    "user": "U0WELT",
+    "text": "**Open issues**",
+    "metadata": {"event_type": "cobito_opening", "event_payload": {}},
+}
+
+
+def test_the_opening_of_a_request_from_outside_slack_is_a_user_message():
+    # It starts a thread, or comes partway through one, and the request
+    # itself is there only while it is answered.
     replies = [
-        {"user": "U0WELT", "text": "old answer"},
-        {"user": "U0AAA", "text": "follow-up"},
-        {"user": "U0WELT", "text": "answer"},
+        OPENING,
+        {"user": "U0WELT", "text": "Two are open."},
+        {"user": "U0AAA", "text": "thanks"},
+        OPENING,
+        {"text": "Summarize the open issues."},
+    ]
+
+    assert _build(replies) == [
+        {"role": "user", "content": [{"text": "**Open issues**"}]},
+        {"role": "assistant", "content": [{"text": "Two are open."}]},
+        {"role": "user", "content": [{"text": "@U0AAA: thanks"}]},
+        {"role": "user", "content": [{"text": "**Open issues**"}]},
+        {"role": "user", "content": [{"text": "Summarize the open issues."}]},
+    ]
+
+
+def test_an_opening_is_not_where_an_agent_with_its_own_history_left_off():
+    replies = [
         {"user": "U0AAA", "text": "question"},
+        {"user": "U0WELT", "text": "answer"},
+        {"user": "U0AAA", "text": "among ourselves"},
+        OPENING,
+        {"text": "Summarize the open issues."},
     ]
 
-    result = _build(replies)
+    kept = keep_replies_after_last_bot_reply(replies, bot_user_id="U0WELT")
 
-    assert result == [
-        {"role": "assistant", "content": [{"text": "old answer"}]},
-        {"role": "user", "content": [{"text": "@U0AAA: follow-up"}]},
-        {"role": "assistant", "content": [{"text": "answer"}]},
-        {"role": "user", "content": [{"text": "@U0AAA: question"}]},
-    ]
+    assert kept == replies[2:]
 
 
 def test_a_mention_only_reply_is_the_mention_it_was():
