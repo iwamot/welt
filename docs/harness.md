@@ -62,6 +62,7 @@ Some things work differently from a runtime agent:
 
 - `FILE_INPUT_MODALITIES` is ignored, with a startup warning — a harness does not take file input.
 - No files come back either: a harness reply carries no [`file` events](wire.md#file), so a file a server-side tool produces does not reach the thread.
+- `AGENT_PROTOCOL=ag-ui` is ignored, with a startup warning.
 - `AGENT_MANAGES_HISTORY` is ignored, with a startup warning — Welt always sends a harness only the new messages.
 - [Interrupts](interrupts.md) are not available: a harness cannot stop mid-run to ask, so human-in-the-loop needs a runtime agent.
 - Inline functions — the tools a harness leaves for its caller to run — are not supported. Welt runs no client-side tools, so a reply that calls one fails with a notice. Server-side tools (MCP servers, gateways, the built-in browser, code interpreter, shell, and file operations) work as usual.

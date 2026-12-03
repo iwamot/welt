@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from cobito import Modality, parse_file_input_modalities
 
@@ -21,6 +22,8 @@ from app.agent_logic import (
     split_endpoint_arn,
 )
 from app.queue_logic import queue_region
+
+AgentProtocol = Literal["welt-io", "ag-ui"]
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,9 @@ class Env:
     # SigV4, from AGENT_SIGV4_SERVICE and AGENT_SIGV4_REGION; None sends the
     # requests unsigned.
     agent_sigv4: tuple[str, str] | None
+    # What Welt and the agent speak: "welt-io", Welt's own wire, which the
+    # welt-io adapters serve, or "ag-ui". A harness speaks neither.
+    agent_protocol: AgentProtocol
     # The Slack bot token (xoxb) for Web API calls. Transport credentials
     # (the Socket Mode xapp token, the HTTP signing secret) belong to the
     # entry points, which read them with `require_env`.
@@ -181,6 +187,13 @@ def load_env(environ: Mapping[str, str]) -> Env:
             "Ignoring AGENT_MANAGES_HISTORY: AGENT_ARN is a harness "
             "ARN, and the harness keeps the conversation history itself"
         )
+    agent_protocol = _get_agent_protocol(environ)
+    if harness and agent_protocol == "ag-ui":
+        agent_protocol = "welt-io"
+        boot_warnings.append(
+            "Ignoring AGENT_PROTOCOL: AGENT_ARN is a harness ARN, which is "
+            "invoked through InvokeHarness"
+        )
     if agent_url is None:
         for name, value in (
             ("AGENT_SIGV4_REGION", agent_sigv4_region),
@@ -211,6 +224,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
             if agent_sigv4_service is not None and agent_sigv4_region is not None
             else None
         ),
+        agent_protocol=agent_protocol,
         slack_bot_token=require_env(environ, "SLACK_BOT_TOKEN"),
         log_level=_get_log_level(environ, "LOG_LEVEL"),
         deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),
@@ -220,6 +234,18 @@ def load_env(environ: Mapping[str, str]) -> Env:
         sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
         boot_warnings=tuple(boot_warnings),
     )
+
+
+def _get_agent_protocol(environ: Mapping[str, str]) -> AgentProtocol:
+    match environ.get("AGENT_PROTOCOL") or "welt-io":
+        case "welt-io":
+            return "welt-io"
+        case "ag-ui":
+            return "ag-ui"
+        case other:
+            raise ValueError(
+                f"AGENT_PROTOCOL must be 'welt-io' or 'ag-ui', got {other!r}"
+            )
 
 
 def _get_queue_url(environ: Mapping[str, str], name: str) -> str | None:

@@ -6,12 +6,14 @@ from copy import deepcopy
 from itertools import product
 
 from cobito import (
+    CONVERSE_FORMATS,
     FileToFetch,
     compact_to_payload_budget,
     file_payload_bytes,
     reply_payload_bytes,
 )
 
+from app.agui_logic import build_run_input
 from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     FILE_BLOCK_OVERHEAD_BYTES,
@@ -153,6 +155,32 @@ def test_a_file_is_estimated_at_what_its_block_adds_to_the_payload():
             )
         assert len(allowance) == 1, (modality, allowance)
         assert min(allowance) >= len(", ")
+
+
+def test_a_file_fits_its_estimate_in_an_ag_ui_message_too():
+    for file_format, (modality, _) in CONVERSE_FORMATS.items():
+        for size in range(10):
+            data = base64.b64encode(bytes(size)).decode("ascii")
+            block = {
+                "image": build_image_block(image_format=file_format, data_base64=data),
+                "video": build_video_block(video_format=file_format, data_base64=data),
+                "document": build_document_block(
+                    document_format=file_format,
+                    name="a" * DOCUMENT_NAME_MAX_LENGTH,
+                    data_base64=data,
+                ),
+            }[modality]
+            body = build_run_input(
+                [{"role": "user", "content": [block]}],
+                thread_id="t",
+                run_id="r",
+                message_id_prefix="m",
+            )
+            [part] = body["messages"][0]["content"]
+            estimate = file_payload_bytes(
+                size, overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES
+            )
+            assert len(json.dumps(part)) + len(", ") <= estimate
 
 
 def _image_block(selection: FileToFetch, size: int) -> ContentBlock:

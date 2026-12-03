@@ -41,16 +41,23 @@ value is otherwise indistinguishable from the press of that option.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from slack_as_markdown import blocks_as_markdown
 
 from app.bolt_logic import INTERRUPT_ACTION_PREFIX
 from app.stream_logic import Interrupt
 
+logger = logging.getLogger(__name__)
+
 # The metadata event type marking a message as Welt's interrupt collector.
 METADATA_EVENT_TYPE = "welt_interrupt"
+
+# The most metadata Slack keeps on a message. Over it, the message posts
+# without any (measured on 2026-12-03).
+METADATA_MAX_BYTES = 4000
 
 # Slack rendering limits. A question body renders as a markdown block, and
 # the 12,000-character markdown cap is cumulative across one message, so a
@@ -67,7 +74,7 @@ _MAX_BLOCKS = 50
 _FALLBACK_TEXT_MAX = 40000
 _TEXT_OBJECT_MAX = 3000
 _BUTTON_LABEL_MAX = 75
-_MAX_OPTIONS = 25
+MAX_OPTIONS = 25
 
 # A button value must fit Slack's 2000-character cap together with the JSON
 # envelope that carries the interrupt id alongside the option value. The
@@ -237,7 +244,7 @@ def _parse_structured_reason(reason: object, text_limit: int) -> InterruptPrompt
             return None
         options = parsed_options
     buttons = tuple(decisions) + options
-    if len(buttons) > _MAX_OPTIONS:
+    if len(buttons) > MAX_OPTIONS:
         return None
     # Two buttons answering with one value leave the answer ambiguous, and
     # the reason that wrote both cannot have meant either.
@@ -298,7 +305,7 @@ def _parse_options(options: object) -> tuple[InterruptOption, ...] | None:
         tuple[InterruptOption, ...] | None: The options, or None when the
             shape is off.
     """
-    if not isinstance(options, list) or not 0 < len(options) <= _MAX_OPTIONS:
+    if not isinstance(options, list) or not 0 < len(options) <= MAX_OPTIONS:
         return None
     parsed: list[InterruptOption] = []
     for option in options:
@@ -577,26 +584,102 @@ class CollectionState:
 
     pending: tuple[str, ...]
     answers: Mapping[str, Answer]
+    # The AG-UI thread the questions were asked on, which is where the
+    # answers go; None for questions asked over Welt's own wire.
+    agui_thread_id: str | None = None
+    # The messages held from that run, to send back with the answers.
+    agui_messages: tuple[dict, ...] = ()
+    # The field a typed answer goes into, by the ID of the interrupt.
+    agui_answer_fields: Mapping[str, str] = field(default_factory=dict)
 
 
-def initial_collection_state(interrupts: Sequence[Interrupt]) -> CollectionState:
+def initial_collection_state(
+    interrupts: Sequence[Interrupt],
+    *,
+    agui_thread_id: str | None = None,
+    agui_messages: tuple[dict, ...] = (),
+) -> CollectionState:
     """
     Build the collection state for a freshly posted button message.
 
     Args:
         interrupts (Sequence[Interrupt]): The interrupts of one stop.
+        agui_thread_id (str | None): The AG-UI thread they were asked on;
+            None over Welt's own wire.
+        agui_messages (tuple[dict, ...]): The messages held from that run.
 
     Returns:
         CollectionState: The state — every interrupt pending, no answers yet.
     """
     return CollectionState(
-        pending=tuple(interrupt.id for interrupt in interrupts), answers={}
+        pending=tuple(interrupt.id for interrupt in interrupts),
+        answers={},
+        agui_thread_id=agui_thread_id,
+        agui_messages=agui_messages,
+        agui_answer_fields={
+            interrupt.id: interrupt.answer_field
+            for interrupt in interrupts
+            if interrupt.answer_field is not None
+        },
     )
+
+
+def has_open_question(
+    replies: Sequence[dict], *, bot_user_id: str | None, agui_thread_id: str
+) -> bool:
+    """
+    Tell whether an AG-UI thread waits for an answer in this Slack thread.
+
+    Args:
+        replies (Sequence[dict]): The thread's replies, with their metadata.
+        bot_user_id (str | None): Welt's own user ID.
+        agui_thread_id (str): The AG-UI thread.
+
+    Returns:
+        bool: True when a question Welt posted for that thread has no answer.
+    """
+    for reply in replies:
+        state = parse_collection_state(reply)
+        if (
+            state is not None
+            and reply.get("user") == bot_user_id
+            and state.agui_thread_id == agui_thread_id
+            and not is_fully_answered(state)
+        ):
+            return True
+    return False
+
+
+def build_agui_answers(state: CollectionState) -> dict[str, object]:
+    """
+    Build the payload each AG-UI question is resumed with.
+
+    Args:
+        state (CollectionState): The collection state, fully answered.
+
+    Returns:
+        dict[str, object]: The payload per interrupt id, in pending order. A
+            button's value is the payload itself, and a typed answer goes into
+            the field its question takes.
+    """
+    payloads: dict[str, object] = {}
+    for interrupt_id in state.pending:
+        answer = state.answers[interrupt_id]
+        answer_field = state.agui_answer_fields.get(interrupt_id)
+        typed_into_field = answer.source == "input" and answer_field is not None
+        payloads[interrupt_id] = (
+            {answer_field: answer.value} if typed_into_field else answer.value
+        )
+    return payloads
 
 
 def build_collection_metadata(state: CollectionState) -> dict:
     """
     Wrap a collection state as Slack message metadata.
+
+    Slack drops metadata over its size limit altogether, so the held
+    messages give way first: to the calls that still wait for a result, which
+    are what a resume cannot do without, and then to nothing.
 
     Args:
         state (CollectionState): The collection state to carry.
@@ -604,6 +687,69 @@ def build_collection_metadata(state: CollectionState) -> dict:
     Returns:
         dict: The `metadata` argument for chat.postMessage / chat.update.
     """
+    for messages in (state.agui_messages, open_calls(state.agui_messages)):
+        metadata = _collection_metadata(replace(state, agui_messages=messages))
+        if _metadata_bytes(metadata) <= METADATA_MAX_BYTES:
+            return metadata
+    if state.agui_messages:
+        logger.warning(
+            "The paused calls do not fit the message's metadata, so an agent "
+            "that keeps no paused run cannot resume"
+        )
+    return _collection_metadata(replace(state, agui_messages=()))
+
+
+def add_overflow_notice(blocks: list[dict], text: str) -> list[dict]:
+    """
+    Say under the questions that the paused run could not be kept.
+
+    Args:
+        blocks (list[dict]): The blocks of the button message.
+        text (str): The notice.
+
+    Returns:
+        list[dict]: The blocks with the notice, or as they are when the
+            questions fill the message.
+    """
+    if len(blocks) >= _MAX_BLOCKS:
+        return blocks
+    element = {"type": "plain_text", "text": text}
+    return [*blocks, {"type": "context", "elements": [element]}]
+
+
+def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
+    """
+    Keep only the tool calls that have no result, and the messages they are in.
+
+    Args:
+        messages (Sequence[dict]): AG-UI messages.
+
+    Returns:
+        tuple[dict, ...]: The assistant messages with such calls, holding
+            those calls alone.
+    """
+    answered = {
+        message["toolCallId"] for message in messages if message["role"] == "tool"
+    }
+    kept = []
+    for message in messages:
+        calls = [
+            call
+            for call in message.get("toolCalls") or []
+            if call["id"] not in answered
+        ]
+        if calls:
+            kept.append({"id": message["id"], "role": "assistant", "toolCalls": calls})
+    return tuple(kept)
+
+
+def _metadata_bytes(metadata: dict) -> int:
+    """Count metadata as Slack does: ASCII JSON, with slashes escaped too."""
+    encoded = json.dumps(metadata, separators=(",", ":"))
+    return len(encoded) + encoded.count("/")
+
+
+def _collection_metadata(state: CollectionState) -> dict:
     return {
         "event_type": METADATA_EVENT_TYPE,
         "event_payload": {
@@ -616,6 +762,21 @@ def build_collection_metadata(state: CollectionState) -> dict:
                 }
                 for interrupt_id, answer in state.answers.items()
             },
+            **(
+                {}
+                if state.agui_thread_id is None
+                else {"agui_thread_id": state.agui_thread_id}
+            ),
+            **(
+                {"agui_answer_fields": dict(state.agui_answer_fields)}
+                if state.agui_answer_fields
+                else {}
+            ),
+            **(
+                {"agui_messages": list(state.agui_messages)}
+                if state.agui_messages
+                else {}
+            ),
         },
     }
 
@@ -659,7 +820,13 @@ def parse_collection_state(message: object) -> CollectionState | None:
         return None
     if not isinstance(answers, dict):
         return None
-    return CollectionState(pending=pending_ids, answers=_parsed_answers(answers))
+    return CollectionState(
+        pending=pending_ids,
+        answers=_parsed_answers(answers),
+        agui_thread_id=state.get("agui_thread_id"),
+        agui_messages=tuple(state.get("agui_messages", ())),
+        agui_answer_fields=state.get("agui_answer_fields", {}),
+    )
 
 
 def _parsed_answers(answers: dict) -> dict[str, Answer]:
@@ -724,7 +891,7 @@ def record_answer(
         return None
     answers = dict(state.answers)
     answers[interrupt_id] = Answer(value=value, source=source, user=user_id)
-    return CollectionState(pending=state.pending, answers=answers)
+    return replace(state, answers=answers)
 
 
 def is_fully_answered(state: CollectionState) -> bool:

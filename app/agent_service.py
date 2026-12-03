@@ -6,7 +6,8 @@ harness ARN uses `invoke_harness`. A Gateway URL without an ARN uses signed
 HTTP to its target's `/invocations` path. With neither configured, plain
 HTTP reaches the AgentCore SDK's local `/invocations` endpoint.
 Runtime, Gateway, and local agents receive `messages` for a conversation
-turn or `interrupt_responses` to resume an interrupted run.
+turn or `interrupt_responses` to resume an interrupted run, or an AG-UI
+`RunAgentInput` for both where the agent speaks AG-UI.
 boto3 and http.client are synchronous, so the blocking invoke call and each
 blocking read of the response are pushed to a worker thread to keep the
 event loop free. A reply is not always read to its end — an error event, or
@@ -23,13 +24,15 @@ import asyncio
 import http.client
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from uuid import uuid4
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ReadTimeoutError
 
 from app.agent_logic import build_qualifier_kwargs, build_user_kwargs, is_harness_arn
+from app.agui_logic import AguiRunReader, build_run_input
 from app.converse_logic import Message, keep_messages_after_last_assistant
 from app.http_agent_service import HttpAgentClient
 from app.stream_logic import (
@@ -37,11 +40,14 @@ from app.stream_logic import (
     harness_final_stop_error,
     parse_harness_event,
     parse_sse_data_line,
-    parse_stream_event,
+    parse_stream_events,
     split_lines,
 )
 
 logger = logging.getLogger(__name__)
+
+# Reads one decoded event of the reply, in the dialect the agent speaks.
+ParseEvent = Callable[[dict], Sequence[RenderEvent]]
 
 
 class AgentSilenceTimeout(Exception):
@@ -165,6 +171,8 @@ def stream_agent_events(
     session_id: str,
     user_id: str | None,
     agent_manages_history: bool,
+    agui_thread_id: str | None = None,
+    last_is_posted: bool = True,
 ) -> AsyncIterator[RenderEvent]:
     """
     Invoke the agent and stream render events parsed from its reply.
@@ -183,6 +191,10 @@ def stream_agent_events(
             conversation history itself (`Env.agent_manages_history`). If
             so, only the messages it has not seen yet are sent — re-sending
             the whole thread would duplicate its stored history.
+        agui_thread_id (str | None): The AG-UI thread to run on, for an
+            agent that speaks AG-UI; None for Welt's own wire.
+        last_is_posted (bool): Whether the last message is in the thread, as
+            a queued request is not.
 
     Returns:
         AsyncIterator[RenderEvent]: Text deltas, tool-use indicators, and
@@ -190,31 +202,43 @@ def stream_agent_events(
     """
     if agent_manages_history:
         messages = keep_messages_after_last_assistant(messages)
-    if agent_arn is None and _http_client is not None:
-        events = _stream_http_events(
-            payload={"messages": messages}, session_id=session_id, user_id=user_id
+    if agent_arn is not None and is_harness_arn(agent_arn):
+        return _translate_silence(
+            _stream_harness_events(
+                harness_arn=agent_arn,
+                qualifier=agent_qualifier,
+                messages=messages,
+                session_id=session_id,
+                user_id=user_id,
+            )
         )
-    elif agent_arn is None:
-        events = _stream_local_events(
-            payload={"messages": messages}, session_id=session_id
-        )
-    elif is_harness_arn(agent_arn):
-        events = _stream_harness_events(
-            harness_arn=agent_arn,
-            qualifier=agent_qualifier,
-            messages=messages,
-            session_id=session_id,
-            user_id=user_id,
-        )
+    if agui_thread_id is None:
+        payload: dict = {"messages": messages}
+        parse: ParseEvent = parse_stream_events
     else:
-        events = _stream_runtime_events(
-            agent_arn=agent_arn,
-            qualifier=agent_qualifier,
-            payload={"messages": messages},
-            session_id=session_id,
-            user_id=user_id,
+        run_id = str(uuid4())
+        payload = build_run_input(
+            messages,
+            thread_id=agui_thread_id,
+            run_id=run_id,
+            # A thread that outlives the turn already holds messages, so
+            # these are named after the run instead.
+            message_id_prefix=run_id if agent_manages_history else agui_thread_id,
         )
-    return _translate_silence(events)
+        ids = [message["id"] for message in payload["messages"]]
+        # An agent that keeps the history keeps the paused calls in it.
+        parse = AguiRunReader(
+            None if agent_manages_history else (ids if last_is_posted else ids[:-1]),
+            sent_ids=ids,
+        )
+    return _stream_payload(
+        agent_arn=agent_arn,
+        agent_qualifier=agent_qualifier,
+        payload=payload,
+        session_id=session_id,
+        user_id=user_id,
+        parse=parse,
+    )
 
 
 def stream_agent_resume_events(
@@ -246,13 +270,93 @@ def stream_agent_resume_events(
     Returns:
         AsyncIterator[RenderEvent]: The resumed reply's render events.
     """
-    payload = {"interrupt_responses": interrupt_responses}
+    return _stream_payload(
+        agent_arn=agent_arn,
+        agent_qualifier=agent_qualifier,
+        payload={"interrupt_responses": interrupt_responses},
+        session_id=session_id,
+        user_id=user_id,
+        parse=parse_stream_events,
+    )
+
+
+def stream_agui_resume_events(
+    *,
+    agent_arn: str | None,
+    agent_qualifier: str | None,
+    messages: list[Message],
+    held: Sequence[dict],
+    answers: Mapping[str, object],
+    thread_id: str,
+    session_id: str,
+    user_id: str,
+    agent_manages_history: bool,
+) -> AsyncIterator[RenderEvent]:
+    """
+    Resume an interrupted AG-UI run with the collected answers.
+
+    AG-UI resumes with a new run on the same thread, which carries the
+    conversation as any run does.
+
+    Args:
+        agent_arn (str | None): As for `stream_agent_resume_events`.
+        agent_qualifier (str | None): As for `stream_agent_resume_events`.
+        messages (list[Message]): The conversation the interrupted run was
+            given, or none of it for an agent that keeps the history itself.
+        held (Sequence[dict]): The messages held from that run.
+        answers (Mapping[str, object]): The answer per interrupt id.
+        thread_id (str): The AG-UI thread the questions were asked on.
+        session_id (str): The runtimeSessionId the interrupted run used.
+        user_id (str): The runtimeUserId (the presser's verified identity).
+        agent_manages_history (bool): Whether the agent keeps the history.
+
+    Returns:
+        AsyncIterator[RenderEvent]: The resumed reply's render events.
+    """
+    payload = build_run_input(
+        messages,
+        thread_id=thread_id,
+        run_id=str(uuid4()),
+        message_id_prefix=thread_id,
+        held=held,
+        answers=answers,
+    )
+    from_thread = payload["messages"][: len(messages)]
+    return _stream_payload(
+        agent_arn=agent_arn,
+        agent_qualifier=agent_qualifier,
+        payload=payload,
+        session_id=session_id,
+        user_id=user_id,
+        # A run that stops again shows what was held before as well, and it
+        # is held again with the rest.
+        parse=AguiRunReader(
+            None
+            if agent_manages_history
+            else [message["id"] for message in from_thread],
+            sent_ids=[message["id"] for message in payload["messages"]],
+        ),
+    )
+
+
+def _stream_payload(
+    *,
+    agent_arn: str | None,
+    agent_qualifier: str | None,
+    payload: dict,
+    session_id: str,
+    user_id: str | None,
+    parse: ParseEvent,
+) -> AsyncIterator[RenderEvent]:
+    """Send a payload to wherever the agent is, and stream what it replies."""
     if agent_arn is None and _http_client is not None:
         events = _stream_http_events(
-            payload=payload, session_id=session_id, user_id=user_id
+            payload=payload, session_id=session_id, user_id=user_id, parse=parse
         )
     elif agent_arn is None:
-        events = _stream_local_events(payload=payload, session_id=session_id)
+        events = _stream_local_events(
+            payload=payload, session_id=session_id, parse=parse
+        )
     else:
         events = _stream_runtime_events(
             agent_arn=agent_arn,
@@ -260,6 +364,7 @@ def stream_agent_resume_events(
             payload=payload,
             session_id=session_id,
             user_id=user_id,
+            parse=parse,
         )
     return _translate_silence(events)
 
@@ -288,6 +393,7 @@ async def _stream_runtime_events(
     payload: dict,
     session_id: str,
     user_id: str | None,
+    parse: ParseEvent,
 ) -> AsyncIterator[RenderEvent]:
     payload_bytes = json.dumps(payload).encode("utf-8")
 
@@ -306,14 +412,14 @@ async def _stream_runtime_events(
     stream = response["response"]
     try:
         lines: Iterator[bytes] = stream.iter_lines()
-        async for render_event in _render_events_from_sse_lines(lines):
+        async for render_event in _render_events_from_sse_lines(lines, parse):
             yield render_event
     finally:
         stream.close()
 
 
 async def _stream_http_events(
-    *, payload: dict, session_id: str, user_id: str | None
+    *, payload: dict, session_id: str, user_id: str | None, parse: ParseEvent
 ) -> AsyncIterator[RenderEvent]:
     if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
@@ -321,14 +427,14 @@ async def _stream_http_events(
         _http_client.invoke, payload=payload, session_id=session_id, user_id=user_id
     )
     try:
-        async for event in _render_events_from_sse_lines(stream.iter_lines()):
+        async for event in _render_events_from_sse_lines(stream.iter_lines(), parse):
             yield event
     finally:
         stream.close()
 
 
 async def _stream_local_events(
-    *, payload: dict, session_id: str
+    *, payload: dict, session_id: str, parse: ParseEvent
 ) -> AsyncIterator[RenderEvent]:
     connection = http.client.HTTPConnection(
         LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
@@ -367,14 +473,16 @@ async def _stream_local_events(
         # that renders nothing opens no message, so the failure would reach
         # no one. read1 raises IncompleteRead there instead.
         chunks = iter(lambda: response.read1(_LOCAL_READ_SIZE), b"")
-        async for render_event in _render_events_from_sse_lines(split_lines(chunks)):
+        async for render_event in _render_events_from_sse_lines(
+            split_lines(chunks), parse
+        ):
             yield render_event
     finally:
         connection.close()
 
 
 async def _render_events_from_sse_lines(
-    lines: Iterator[bytes],
+    lines: Iterator[bytes], parse: ParseEvent
 ) -> AsyncIterator[RenderEvent]:
     async for line in _iterate_in_thread(lines):
         decoded_line = line.decode("utf-8")
@@ -386,8 +494,10 @@ async def _render_events_from_sse_lines(
             if decoded_line.strip():
                 logger.debug("Ignoring unparseable SSE line: %.200s", decoded_line)
             continue
-        render_event = parse_stream_event(event)
-        if render_event is not None:
+        for render_event in parse(event):
+            yield render_event
+    if isinstance(parse, AguiRunReader):
+        for render_event in parse.end():
             yield render_event
 
 

@@ -141,6 +141,8 @@ Frameworks differ in what they can carry — for example, files the model genera
 
 Other stacks can implement the contract directly.
 
+An agent that speaks [AG-UI](docs/ag-ui.md) needs no adapter.
+
 ## Configuration
 
 Optional environment variables, all with working defaults:
@@ -152,6 +154,7 @@ Optional environment variables, all with working defaults:
 | `AGENT_URL` | (unset) | The base URL of an agent served over HTTP outside AgentCore Runtime, such as on AWS Lambda. Welt POSTs conversation turns and interrupt responses to its `/invocations`. Cannot be combined with `AGENT_ARN` or `AGENT_GATEWAY_URL`. See [Invoking an Agent by URL](docs/agent-url.md). |
 | `AGENT_SIGV4_SERVICE` | (unset) | The service name to sign `AGENT_URL` requests for with SigV4, using Welt's AWS credentials. Set it with `AGENT_SIGV4_REGION`; leave both unset to send the requests unsigned. |
 | `AGENT_SIGV4_REGION` | (unset) | The region to sign `AGENT_URL` requests for. Set it with `AGENT_SIGV4_SERVICE`. |
+| `AGENT_PROTOCOL` | `welt-io` | What Welt and the agent speak: `welt-io`, the [wire](docs/wire.md) the welt-io adapters serve, or `ag-ui`. See [Agents That Speak AG-UI](docs/ag-ui.md). |
 | `AGENT_MANAGES_HISTORY` | `false` | What Welt sends per turn: the full thread history (`false`), or only the new messages (`true`). Set `true` only when your agent keeps its own history, which would otherwise hold each earlier turn twice. |
 | `SQS_QUEUE_URL` | (unset) | Socket Mode only: the URL of an Amazon SQS FIFO queue to take requests from outside Slack from. See [Requests from Outside Slack](docs/queue.md). On Lambda, deploy with `QueueArn` instead. |
 | `FILE_INPUT_MODALITIES` | (unset) | Comma-separated modalities to accept from Slack uploads; unset disables file input. See [Files](docs/files.md). |

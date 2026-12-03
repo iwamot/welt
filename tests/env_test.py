@@ -491,3 +491,26 @@ def test_a_queue_url_is_kept():
 def test_what_is_not_a_queue_url_stops_at_startup(value: str):
     with pytest.raises(ValueError, match="SQS_QUEUE_URL"):
         load_env({**_REQUIRED, "SQS_QUEUE_URL": value})
+
+
+def test_the_protocol_is_welt_io_unless_ag_ui_is_asked_for():
+    for value, protocol in (
+        ({}, "welt-io"),
+        ({"AGENT_PROTOCOL": ""}, "welt-io"),
+        ({"AGENT_PROTOCOL": "welt-io"}, "welt-io"),
+        ({"AGENT_PROTOCOL": "ag-ui"}, "ag-ui"),
+    ):
+        assert load_env({**_REQUIRED, **value}).agent_protocol == protocol
+
+
+def test_an_unknown_protocol_stops_at_startup():
+    with pytest.raises(ValueError, match="AGENT_PROTOCOL"):
+        load_env({**_REQUIRED, "AGENT_PROTOCOL": "AG-UI"})
+
+
+def test_a_harness_ignores_ag_ui_with_a_warning():
+    env = load_env({**_REQUIRED, "AGENT_ARN": _HARNESS_ARN, "AGENT_PROTOCOL": "ag-ui"})
+
+    assert env.agent_protocol == "welt-io"
+    [warning] = env.boot_warnings
+    assert warning.startswith("Ignoring AGENT_PROTOCOL:")
