@@ -76,6 +76,7 @@ from app.interrupt_logic import (
     build_interrupt_responses,
     fits_metadata,
     has_open_question,
+    has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
@@ -135,6 +136,11 @@ RUN_STOPPED_TEXT = ":warning: The agent stopped before it finished."
 PAUSED_RUN_TOO_LARGE_TEXT = (
     ":warning: This is too large for Welt to keep with the question, so some "
     "agents may not be able to carry on after the answer."
+)
+# For whoever answered, with the question left open and what they typed in it.
+ANSWER_TOO_LONG_TEXT = (
+    ":warning: There is no room to keep this answer while other questions are "
+    "open. Answer the others first, or shorten it."
 )
 # What stands in for a button message whose blocks read as nothing at all.
 # Every message Welt builds says more than this; it is here so that `text`
@@ -831,6 +837,21 @@ async def respond_to_interrupt_action(
                 "(interrupt: %s, session: %s)",
                 interrupt_id,
                 session_id,
+            )
+            return
+        # The last answer goes straight to the agent, so it needs no room.
+        if not is_fully_answered(updated) and not has_room_for_answers(updated):
+            logger.warning(
+                "An answer does not fit the message's metadata "
+                "(interrupt: %s, session: %s)",
+                interrupt_id,
+                session_id,
+            )
+            await client.chat_postEphemeral(
+                channel=context.channel_id,
+                thread_ts=thread_ts,
+                user=user_id,
+                text=ANSWER_TOO_LONG_TEXT,
             )
             return
         # One line per answer, not one per resume: a single stop can carry
