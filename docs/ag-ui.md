@@ -11,7 +11,7 @@ Welt has been tried with these integrations, running locally, up to approving a 
 | Strands Agents (Python) | [ag-ui-strands](https://pypi.org/project/ag-ui-strands/) 1.1.0 | |
 | Strands Agents (TypeScript) | [@ag-ui/aws-strands](https://www.npmjs.com/package/@ag-ui/aws-strands) 1.0.2 | |
 | LangGraph (Python) | [ag-ui-langgraph](https://pypi.org/project/ag-ui-langgraph/) 0.1.0 | Set `emit_interrupt_outcome=True`, and put `message` and `responseSchema` in the value given to `interrupt()`. |
-| OpenAI Agents SDK (Python) | [ag-ui-openai-agents](https://pypi.org/project/ag-ui-openai-agents/) 0.2.0 | An approval lasts 15 minutes unless its `ApprovalSigner` says otherwise. Set `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET` for one to outlive the process. |
+| OpenAI Agents SDK (Python) | [ag-ui-openai-agents](https://pypi.org/project/ag-ui-openai-agents/) 0.2.0 | An approval lasts 15 minutes unless its `ApprovalSigner` says otherwise. Set `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET` for one to outlive the process, and give the signer a shared `ConsumedTokens` for each to run only once, as the example does. |
 | Mastra | [@ag-ui/mastra](https://www.npmjs.com/package/@ag-ui/mastra) 2.1.0 | Serve the events over HTTP yourself, and give Mastra persistent storage. |
 
 ## The Agent
@@ -31,7 +31,7 @@ if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8080)
 ```
 
-To deploy it, see [Deploy AG-UI servers in AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html).
+[An example](https://github.com/iwamot/welt-io-strands/tree/main/examples/ag-ui) adds tools, approvals, and a file; there are ones for [Strands Agents in TypeScript](https://github.com/iwamot/welt-io-strands-ts/tree/main/examples/ag-ui), [LangGraph](https://github.com/iwamot/welt-io-langgraph/tree/main/examples/ag-ui), the [OpenAI Agents SDK](https://github.com/iwamot/welt-io-openai-agents/tree/main/examples/ag-ui), and [Mastra](https://github.com/iwamot/welt-io-mastra/tree/main/examples/ag-ui) too. To deploy it, see [Deploy AG-UI servers in AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html).
 
 ## What Welt Sends
 
@@ -62,32 +62,36 @@ The interrupt's `message` is the question, and a question about a tool call (`to
 
 In ag-ui-strands, `ToolBehavior(interrupt_on_call=True)` asks for approval before a tool runs, without the tool knowing. A tool that calls `tool_context.interrupt` itself gets its answer as `{"response": <answer>}`, and its `reason` arrives in `metadata.reason`, so it can word its own buttons.
 
-When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps only the calls still waiting, and past that none, and says so under the question.
+A run that waits for an answer is kept by the agent or by Welt, whichever the integration leaves it to:
 
-The other integrations hold the interrupted run themselves until it is answered. ag-ui-strands holds it in memory, so an answer that comes after the process has ended cannot resume it, and Welt says so under the question. With a session manager the run is kept outside the process, but ag-ui-strands then goes by the history it stored and not by the conversation Welt sends. Give each new thread that conversation through `thread_agent_kwargs`, and both hold:
+| Integration | Who keeps the run | For an answer to outlive the agent's process |
+|---|---|---|
+| ag-ui-strands, @ag-ui/aws-strands | The agent | A store, as [below](#keeping-a-run-in-the-agent) |
+| ag-ui-langgraph | The agent | A persistent checkpointer, as [below](#keeping-a-run-in-the-agent) |
+| @ag-ui/mastra | The agent | Persistent storage |
+| ag-ui-openai-agents | Welt | `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET`, and for what is too large for Slack, a [bucket](#large-approvals) |
 
-```python
-def earlier_messages(run):
-    # The last message is the prompt, and a resumed run goes by its session.
-    if run.resume:
-        return {}
-    return {
-        "messages": [
-            {"role": message.role, "content": [{"text": message.content}]}
-            for message in run.messages[:-1]
-        ]
-    }
+When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps the run in a [bucket](#large-approvals) if one is set, or else only the calls still waiting, and past that none, and says so under the question.
 
+### Keeping a Run in the Agent
 
-config = StrandsAgentConfig(
-    session_manager_provider=lambda run: S3SessionManager(
-        session_id=run.thread_id, bucket="<bucket>"
-    ),
-    thread_agent_kwargs=earlier_messages,
-)
+An integration that keeps the run itself keeps it in memory unless told otherwise, so an answer that comes after the process has ended cannot resume it. AgentCore Runtime ends an idle session, so give the agent a store if approvals may wait. The examples for Strands Agents ([Python](https://github.com/iwamot/welt-io-strands/tree/main/examples/ag-ui), [TypeScript](https://github.com/iwamot/welt-io-strands-ts/tree/main/examples/ag-ui)), [LangGraph](https://github.com/iwamot/welt-io-langgraph/tree/main/examples/ag-ui), and [Mastra](https://github.com/iwamot/welt-io-mastra/tree/main/examples/ag-ui) use their frameworks' own stores, and keep only the runs that stop for approval.
+
+In ag-ui-strands and @ag-ui/aws-strands, a session manager given through `session_manager_provider` (`sessionManagerProvider`) keeps the conversation too, and the integration then goes by that and not by what Welt sends. Use it with `AGENT_MANAGES_HISTORY`, or keep only the paused runs, as the examples do. The TypeScript `SessionManager` takes no capitals in its `sessionId`, and `threadId` has the Slack ids', so lowercase it.
+
+## Large Approvals
+
+Set `PAUSED_RUN_BUCKET` to an S3 bucket's name to have Welt keep there what does not fit the metadata, such as the call that sends a long email. Only an integration that keeps no paused run of its own needs it: ag-ui-openai-agents, of the ones above. Welt cannot tell the integrations apart, so with the setting it keeps a large run of any of them there.
+
+Make the bucket private, and let it remove the runs after a week, which is then how long an approval can wait:
+
+```sh
+aws s3 mb 's3://<bucket>' --region '<region>'
+aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-paused-runs","Filter":{"Prefix":"paused-runs/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
 ```
 
-This takes messages of text alone; files people attach to earlier messages need converting too. It was tried with `FileSessionManager`.
+The bucket then holds parts of conversations, apart from Slack's own retention and deletion. Welt's AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/paused-runs/*`; the [Lambda template](lambda.md) grants them when deployed with `PausedRunBucket`.
 
 ## Files the Agent Makes
 

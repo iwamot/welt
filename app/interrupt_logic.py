@@ -589,6 +589,8 @@ class CollectionState:
     agui_thread_id: str | None = None
     # The messages held from that run, to send back with the answers.
     agui_messages: tuple[dict, ...] = ()
+    # Where they are kept instead, when they do not fit the metadata.
+    agui_messages_key: str | None = None
     # The field a typed answer goes into, by the ID of the interrupt.
     agui_answer_fields: Mapping[str, str] = field(default_factory=dict)
 
@@ -717,6 +719,19 @@ def add_overflow_notice(blocks: list[dict], text: str) -> list[dict]:
     return [*blocks, {"type": "context", "elements": [element]}]
 
 
+def fits_metadata(state: CollectionState) -> bool:
+    """
+    Tell whether a message's metadata has room for all of a state.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when no held message has to give way.
+    """
+    return _metadata_bytes(_collection_metadata(state)) <= METADATA_MAX_BYTES
+
+
 def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
     """
     Keep only the tool calls that have no result, and the messages they are in.
@@ -766,6 +781,11 @@ def _collection_metadata(state: CollectionState) -> dict:
                 {}
                 if state.agui_thread_id is None
                 else {"agui_thread_id": state.agui_thread_id}
+            ),
+            **(
+                {}
+                if state.agui_messages_key is None
+                else {"agui_messages_key": state.agui_messages_key}
             ),
             **(
                 {"agui_answer_fields": dict(state.agui_answer_fields)}
@@ -825,6 +845,7 @@ def parse_collection_state(message: object) -> CollectionState | None:
         answers=_parsed_answers(answers),
         agui_thread_id=state.get("agui_thread_id"),
         agui_messages=tuple(state.get("agui_messages", ())),
+        agui_messages_key=state.get("agui_messages_key"),
         agui_answer_fields=state.get("agui_answer_fields", {}),
     )
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from itertools import product
 
 import pytest
@@ -22,6 +23,7 @@ from app.interrupt_logic import (
     build_interrupt_blocks,
     build_interrupt_responses,
     derive_interrupt_prompt,
+    fits_metadata,
     has_open_question,
     initial_collection_state,
     is_fully_answered,
@@ -593,6 +595,21 @@ def test_only_an_unanswered_question_of_the_thread_is_open():
             assert has_open_question(
                 replies, bot_user_id="UBOT", agui_thread_id=thread_id
             ) is (expected and matches)
+
+
+def test_a_state_says_where_its_messages_are_kept():
+    interrupts = [Interrupt(id="i-1", name="a", reason=None)]
+    small = initial_collection_state(
+        interrupts, agui_thread_id="t", agui_messages=({"id": "a", "role": "user"},)
+    )
+    large = replace(small, agui_messages=({**small.agui_messages[0], "c": "x" * 4000},))
+    stored = replace(small, agui_messages=(), agui_messages_key="paused-runs/1.json")
+
+    assert fits_metadata(small)
+    assert not fits_metadata(large)
+    assert parse_collection_state({"metadata": build_collection_metadata(stored)}) == (
+        stored
+    )
 
 
 def test_the_overflow_notice_goes_last_where_there_is_room():

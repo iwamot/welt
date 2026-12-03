@@ -508,6 +508,13 @@ def test_an_unknown_protocol_stops_at_startup():
         load_env({**_REQUIRED, "AGENT_PROTOCOL": "AG-UI"})
 
 
+def test_the_bucket_for_paused_runs_is_optional():
+    assert load_env(_REQUIRED).paused_run_bucket is None
+    assert load_env({**_REQUIRED, "PAUSED_RUN_BUCKET": ""}).paused_run_bucket is None
+    env = load_env({**_REQUIRED, "PAUSED_RUN_BUCKET": "runs"})
+    assert env.paused_run_bucket == "runs"
+
+
 def test_a_harness_ignores_ag_ui_with_a_warning():
     env = load_env({**_REQUIRED, "AGENT_ARN": _HARNESS_ARN, "AGENT_PROTOCOL": "ag-ui"})
 
