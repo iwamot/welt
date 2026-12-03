@@ -732,6 +732,22 @@ def fits_metadata(state: CollectionState) -> bool:
     return _metadata_bytes(_collection_metadata(state)) <= METADATA_MAX_BYTES
 
 
+def has_room_for_answers(state: CollectionState) -> bool:
+    """
+    Tell whether a message's metadata can carry the answers so far.
+
+    Slack drops metadata over its limit altogether, and the questions still
+    open with it. The held messages give way first, so they do not count.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when the answers survive until the next press.
+    """
+    return fits_metadata(replace(state, agui_messages=()))
+
+
 def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
     """
     Keep only the tool calls that have no result, and the messages they are in.

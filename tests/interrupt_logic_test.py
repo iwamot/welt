@@ -25,6 +25,7 @@ from app.interrupt_logic import (
     derive_interrupt_prompt,
     fits_metadata,
     has_open_question,
+    has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
@@ -610,6 +611,31 @@ def test_a_state_says_where_its_messages_are_kept():
     assert parse_collection_state({"metadata": build_collection_metadata(stored)}) == (
         stored
     )
+
+
+def test_answers_have_room_up_to_the_limit_whatever_else_is_held():
+    state = initial_collection_state(
+        [Interrupt(id="i-1", name="a", reason=None), Interrupt("i-2", "b", None)],
+        agui_thread_id="t",
+        agui_messages=({"id": "a", "role": "user", "content": "x" * 4000},),
+    )
+    for character, size in (("x", 1), ("/", 2), ("\u3042", 6)):
+        answered = [
+            record_answer(
+                state,
+                interrupt_id="i-1",
+                value=character * length,
+                source="input",
+                user_id="U1",
+            )
+            for length in (3000 // size, 4000 // size)
+        ]
+        kept, dropped = (answer for answer in answered if answer is not None)
+        assert has_room_for_answers(kept)
+        carried = parse_collection_state({"metadata": build_collection_metadata(kept)})
+        assert carried is not None
+        assert carried.answers == kept.answers
+        assert not has_room_for_answers(dropped)
 
 
 def test_the_overflow_notice_goes_last_where_there_is_room():
