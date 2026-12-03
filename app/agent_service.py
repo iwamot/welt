@@ -29,9 +29,18 @@ from uuid import uuid4
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ReadTimeoutError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
-from app.agent_logic import build_qualifier_kwargs, build_user_kwargs, is_harness_arn
+from app.agent_logic import (
+    build_qualifier_kwargs,
+    build_user_kwargs,
+    classify_refusal,
+    is_harness_arn,
+)
 from app.agui_logic import AguiRunReader, build_run_input
 from app.converse_logic import Message, keep_messages_after_last_assistant
 from app.http_agent_service import HttpAgentClient
@@ -52,6 +61,28 @@ ParseEvent = Callable[[dict], Sequence[RenderEvent]]
 
 class AgentSilenceTimeout(Exception):
     """The agent sent nothing for long enough that the read timeout fired."""
+
+
+class AgentBusy(Exception):
+    """The agent refused the invocation for now, after the retries."""
+
+
+class AgentUnreachable(Exception):
+    """Welt may not call the agent, or the agent is not there."""
+
+
+class LocalAgentError(Exception):
+    """The local agent answered with a status other than success."""
+
+    def __init__(self, status: int) -> None:
+        """
+        Keep the status.
+
+        Args:
+            status (int): The HTTP status.
+        """
+        super().__init__(f"The local agent answered {status}")
+        self.status = status
 
 
 _client = None
@@ -203,7 +234,7 @@ def stream_agent_events(
     if agent_manages_history:
         messages = keep_messages_after_last_assistant(messages)
     if agent_arn is not None and is_harness_arn(agent_arn):
-        return _translate_silence(
+        return _name_failures(
             _stream_harness_events(
                 harness_arn=agent_arn,
                 qualifier=agent_qualifier,
@@ -366,10 +397,10 @@ def _stream_payload(
             user_id=user_id,
             parse=parse,
         )
-    return _translate_silence(events)
+    return _name_failures(events)
 
 
-async def _translate_silence(
+async def _name_failures(
     events: AsyncIterator[RenderEvent],
 ) -> AsyncIterator[RenderEvent]:
     # A read timeout means the stream went quiet, which is not always a
@@ -384,6 +415,20 @@ async def _translate_silence(
             yield render_event
     except (ReadTimeoutError, TimeoutError) as error:
         raise AgentSilenceTimeout from error
+    except (EndpointConnectionError, ConnectionRefusedError) as error:
+        raise AgentUnreachable from error
+    except (ClientError, LocalAgentError) as error:
+        status = (
+            error.status
+            if isinstance(error, LocalAgentError)
+            else error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        )
+        match classify_refusal(status):
+            case "busy":
+                raise AgentBusy from error
+            case "unreachable":
+                raise AgentUnreachable from error
+        raise
 
 
 async def _stream_runtime_events(
@@ -462,7 +507,7 @@ async def _stream_local_events(
         # What went wrong is the local agent's own to report, on the console
         # it runs in, so the status is all this carries.
         if not 200 <= response.status < 300:
-            raise RuntimeError(f"The local agent answered {response.status}")
+            raise LocalAgentError(response.status)
         return response
 
     try:

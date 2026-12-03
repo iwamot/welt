@@ -10,6 +10,7 @@ carries the verified Slack identity. The request payload lives in
 from __future__ import annotations
 
 import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 # runtimeSessionId constraints, taken as the intersection of the two invoke
@@ -83,6 +84,29 @@ def parse_arn_region(arn: str) -> str | None:
     parts = arn.split(":", 5)
     if len(parts) == 6 and parts[3]:
         return parts[3]
+    return None
+
+
+def classify_refusal(status: int | None) -> Literal["busy", "unreachable"] | None:
+    """
+    Say why an agent refused an invocation, where its status settles that.
+
+    Neither kind comes from the conversation, so no shorter one avoids it.
+    Any other status may: a conversation too long to start on fails as a
+    server error, for one.
+
+    Args:
+        status (int | None): The HTTP status of the refusal, if it had one.
+
+    Returns:
+        Literal["busy", "unreachable"] | None: "busy" when a later try may
+            pass, "unreachable" when Welt may not call the agent or it is not
+            there, and None otherwise.
+    """
+    if status in (409, 429):
+        return "busy"
+    if status in (401, 403, 404):
+        return "unreachable"
     return None
 
 
