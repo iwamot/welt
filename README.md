@@ -156,6 +156,7 @@ Optional environment variables, all with working defaults:
 | `AGENT_SIGV4_REGION` | (unset) | The region to sign `AGENT_URL` requests for. Set it with `AGENT_SIGV4_SERVICE`. |
 | `AGENT_PROTOCOL` | `welt-io` | What Welt and the agent speak: `welt-io`, the [wire](docs/wire.md) the welt-io adapters serve, or `ag-ui`. See [Agents That Speak AG-UI](docs/ag-ui.md). |
 | `AGENT_MANAGES_HISTORY` | `false` | What Welt sends per turn: the full thread history (`false`), or only the new messages (`true`). Set `true` only when your agent keeps its own history, which would otherwise hold each earlier turn twice. |
+| `PAUSED_RUN_BUCKET` | (unset) | The name of an S3 bucket for AG-UI runs that wait for an answer and are too large for a Slack message. On Lambda, deploy with `PausedRunBucket` instead. See [Large Approvals](docs/ag-ui.md#large-approvals). |
 | `SQS_QUEUE_URL` | (unset) | Socket Mode only: the URL of an Amazon SQS FIFO queue to take requests from outside Slack from. See [Requests from Outside Slack](docs/queue.md). On Lambda, deploy with `QueueArn` instead. |
 | `FILE_INPUT_MODALITIES` | (unset) | Comma-separated modalities to accept from Slack uploads; unset disables file input. See [Files](docs/files.md). |
 | `LOG_LEVEL` | `INFO` | Logging level for Welt's own loggers, including those of cobito, the package that holds Welt's Slack side. |

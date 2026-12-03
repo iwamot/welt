@@ -63,6 +63,10 @@ Parameters:
     Type: String
     Default: ""
     Description: ARN of the Lambda Web Function at AgentUrl, for the function's invocation permission on its endpoints.
+  PausedRunBucket:
+    Type: String
+    Default: ""
+    Description: Name of an S3 bucket for paused AG-UI runs too large for a Slack message; leave empty for none. Give it a lifecycle rule that expires paused-runs/.
   QueueArn:
     Type: String
     Default: ""
@@ -114,6 +118,7 @@ Conditions:
   UseGateway: !Not [!Equals [!Ref AgentGatewayUrl, ""]]
   UseAgentArn: !Not [!Equals [!Ref AgentArn, ""]]
   UseWebFunction: !Not [!Equals [!Ref WebFunctionArn, ""]]
+  UsePausedRunBucket: !Not [!Equals [!Ref PausedRunBucket, ""]]
   UseQueue: !Not [!Equals [!Ref QueueArn, ""]]
 
 Resources:
@@ -159,6 +164,7 @@ Resources:
           AGENT_SIGV4_SERVICE: !Ref AgentSigv4Service
           AGENT_SIGV4_REGION: !Ref AgentSigv4Region
           AGENT_PROTOCOL: !Ref AgentProtocol
+          PAUSED_RUN_BUCKET: !Ref PausedRunBucket
       Policies:
         - Statement:
             # Bolt acks each event within Slack's 3-second window and
@@ -177,6 +183,14 @@ Resources:
               - Effect: Allow
                 Action: bedrock-agentcore:InvokeGateway
                 Resource: !Ref GatewayArn
+              - !Ref AWS::NoValue
+            - !If
+              - UsePausedRunBucket
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${PausedRunBucket}/paused-runs/*
               - !Ref AWS::NoValue
             - !If
               - UseQueue

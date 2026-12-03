@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from dataclasses import replace
 from uuid import uuid4
 
 from cobito import (
@@ -65,6 +66,7 @@ from app.converse_logic import (
 )
 from app.env import Env
 from app.interrupt_logic import (
+    CollectionState,
     add_overflow_notice,
     append_context_notice,
     build_agui_answers,
@@ -72,6 +74,7 @@ from app.interrupt_logic import (
     build_fallback_text,
     build_interrupt_blocks,
     build_interrupt_responses,
+    fits_metadata,
     has_open_question,
     initial_collection_state,
     is_fully_answered,
@@ -80,6 +83,7 @@ from app.interrupt_logic import (
     record_answer,
     replace_answered_blocks,
 )
+from app.paused_run_service import load_messages, store_messages
 from app.stream_logic import (
     FileOutput,
     FinalStreamError,
@@ -404,6 +408,7 @@ async def answer_in_thread(
                 )
             )
             await stream_reply_with_interrupt_prompt(
+                env=env,
                 client=client,
                 channel_id=channel_id,
                 thread_ts=reply_thread_ts,
@@ -537,6 +542,7 @@ async def fetch_file_blocks_for_selections(
 
 async def stream_reply_with_interrupt_prompt(
     *,
+    env: Env,
     client: AsyncWebClient,
     channel_id: str,
     thread_ts: str,
@@ -559,6 +565,7 @@ async def stream_reply_with_interrupt_prompt(
     from, so the correlation ID has one place it is assembled.
 
     Args:
+        env (Env): The validated configuration.
         client (AsyncWebClient): The Slack Web API client.
         channel_id (str): The ID of the channel being replied in.
         thread_ts (str): The thread timestamp being replied to.
@@ -589,12 +596,19 @@ async def stream_reply_with_interrupt_prompt(
         session_id,
     )
     blocks = build_interrupt_blocks(interrupts)
-    question_metadata = build_collection_metadata(
-        initial_collection_state(
-            interrupts, agui_thread_id=agui_thread_id, agui_messages=held
-        )
+    state = initial_collection_state(
+        interrupts, agui_thread_id=agui_thread_id, agui_messages=held
     )
-    if held and "agui_messages" not in question_metadata["event_payload"]:
+    if held and env.paused_run_bucket is not None and not fits_metadata(state):
+        try:
+            key = await store_messages(env.paused_run_bucket, held)
+            state = replace(state, agui_messages=(), agui_messages_key=key)
+        except Exception:
+            # What fits the metadata is kept all the same.
+            logger.exception("Failed to store a paused run (session: %s)", session_id)
+    question_metadata = build_collection_metadata(state)
+    kept = question_metadata["event_payload"].keys()
+    if held and not kept & {"agui_messages", "agui_messages_key"}:
         blocks = add_overflow_notice(blocks, PAUSED_RUN_TOO_LARGE_TEXT)
     await client.chat_postMessage(
         channel=channel_id,
@@ -862,24 +876,18 @@ async def respond_to_interrupt_action(
                 user_id=runtime_user_id,
             )
         else:
-            events = stream_agui_resume_events(
-                agent_arn=env.agent_arn,
-                agent_qualifier=env.agent_qualifier,
-                messages=await read_interrupted_conversation(
-                    env=env,
-                    context=context,
-                    client=client,
-                    channel_id=context.channel_id,
-                    thread_ts=thread_ts,
-                    message_ts=message_ts,
-                    user_id=user_id,
-                ),
-                held=updated.agui_messages,
-                answers=build_agui_answers(updated),
-                thread_id=updated.agui_thread_id,
+            events = resume_agui_run(
+                env=env,
+                context=context,
+                client=client,
+                channel_id=context.channel_id,
+                thread_ts=thread_ts,
+                message_ts=message_ts,
+                user_id=user_id,
+                state=updated,
+                agui_thread_id=updated.agui_thread_id,
                 session_id=session_id,
-                user_id=runtime_user_id,
-                agent_manages_history=env.agent_manages_history,
+                runtime_user_id=runtime_user_id,
             )
         # Peek at the first event before opening a streaming reply: a resume
         # that cannot happen at all (the agent's session is gone, AGENT_ARN
@@ -922,6 +930,7 @@ async def respond_to_interrupt_action(
             buffer_size=env.slack_stream_buffer_size,
         )
         await stream_reply_with_interrupt_prompt(
+            env=env,
             client=client,
             channel_id=context.channel_id,
             thread_ts=thread_ts,
@@ -959,6 +968,70 @@ async def respond_to_interrupt_action(
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+async def resume_agui_run(
+    *,
+    env: Env,
+    context: BaseContext,
+    client: AsyncWebClient,
+    channel_id: str,
+    thread_ts: str,
+    message_ts: str,
+    user_id: str,
+    state: CollectionState,
+    agui_thread_id: str,
+    session_id: str,
+    runtime_user_id: str,
+) -> AsyncIterator[RenderEvent]:
+    """
+    Gather what an interrupted AG-UI run is resumed with, and resume it.
+
+    A generator, so that what cannot be gathered, such as a paused run the
+    bucket has let go, fails the resume where its failures are reported.
+
+    Args:
+        env (Env): The validated configuration.
+        context (BaseContext): The Bolt context of the press.
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The channel of the thread.
+        thread_ts (str): The thread's timestamp.
+        message_ts (str): The timestamp of the message with the questions.
+        user_id (str): The presser's Slack user ID.
+        state (CollectionState): The collection state, fully answered.
+        agui_thread_id (str): The AG-UI thread the questions were asked on.
+        session_id (str): The AgentCore session ID for this conversation.
+        runtime_user_id (str): The presser's runtimeUserId.
+
+    Yields:
+        RenderEvent: The resumed reply's render events.
+    """
+    held = state.agui_messages
+    if state.agui_messages_key is not None:
+        if env.paused_run_bucket is None:
+            raise RuntimeError("The paused run is in a bucket that is no longer set")
+        held = await load_messages(env.paused_run_bucket, state.agui_messages_key)
+    messages = await read_interrupted_conversation(
+        env=env,
+        context=context,
+        client=client,
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        message_ts=message_ts,
+        user_id=user_id,
+    )
+    async for event in stream_agui_resume_events(
+        agent_arn=env.agent_arn,
+        agent_qualifier=env.agent_qualifier,
+        messages=messages,
+        held=held,
+        answers=build_agui_answers(state),
+        thread_id=agui_thread_id,
+        session_id=session_id,
+        user_id=runtime_user_id,
+        agent_manages_history=env.agent_manages_history,
+    ):
+        yield event
 
 
 async def read_interrupted_conversation(
