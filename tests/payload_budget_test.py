@@ -263,11 +263,15 @@ def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
                         > budget
                     )
                 elif len(kept_replies) < len(replies):
-                    restored_reply = replies[len(replies) - len(kept_replies) - 1]
+                    # Welt's replies go along with the person's before them.
+                    dropped = replies[: len(replies) - len(kept_replies)]
+                    people = [i for i, r in enumerate(dropped) if r["user"] != "UBOT"]
+                    restored_replies = dropped[people[-1] if people else 0 :]
                     assert (
                         estimate
-                        + reply_payload_bytes(
-                            restored_reply, bot_user_id="UBOT", display_names={}
+                        + sum(
+                            reply_payload_bytes(r, bot_user_id="UBOT", display_names={})
+                            for r in restored_replies
                         )
                         > budget
                     ), case

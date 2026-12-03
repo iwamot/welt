@@ -27,6 +27,7 @@ from cobito import (
     ReplyRenderer,
     RotatingChatStream,
     WaitingReaction,
+    add_request,
     apply_history_cut,
     collect_user_ids,
     compact_to_payload_budget,
@@ -200,10 +201,9 @@ async def answer_queued_request(
     Answer a request that reached Welt from outside Slack.
 
     cobito has posted the opening of the answer; this streams the reply into
-    its thread. The conversation is the thread as it stands, the opening
-    included, with the request after it as a message from nobody in
-    particular, sent on nobody's behalf. That message goes to the agent this
-    once and is not posted: what the thread keeps is the opening.
+    its thread. The conversation is the thread as it stands, with the prompt
+    after it as a message from nobody in particular, sent on nobody's behalf
+    (`cobito.add_request`). What the thread keeps is the opening.
 
     Args:
         env (Env): The validated configuration.
@@ -225,9 +225,7 @@ async def answer_queued_request(
             channel_id=request.channel,
             user_id=bot_user_id,
         )
-        # The request is nobody's, so it carries no user: it reaches the
-        # agent as its words alone.
-        return [*replies, {"text": request.text, "ts": replies[-1]["ts"]}]
+        return add_request(replies, request, bot_user_id=bot_user_id)
 
     await answer_in_thread(
         env=env,
@@ -384,6 +382,7 @@ async def answer_in_thread(
         await send_with_resend(
             replies,
             send,
+            bot_user_id=bot_user_id,
             event_type=HISTORY_EVENT_TYPE,
             resendable=lambda error: (
                 not env.agent_manages_history

@@ -115,12 +115,12 @@ def build_messages(
     Trailing bot replies (e.g. a stale loading message) are dropped, so the
     conversation ends on something a person said: models that take no
     assistant prefill, Claude Sonnet 4.6 among them, refuse a conversation
-    that ends on an assistant message. Leading ones are kept, since the
-    replies after them answer them. A model that refuses a conversation
-    opening on an assistant message (Nova) gets one when the resend drops
-    the oldest reply. Welt's replies that say nothing, or only whitespace,
-    are skipped so no blank content block is sent; the rest become
-    `assistant` messages.
+    that ends on an assistant message. What opens the answer to a request from
+    outside Slack is Welt's post but not its words
+    (`cobito.is_bot_reply`), so it becomes a `user` message with no name
+    in front; the rest of Welt's become `assistant` messages. A post of
+    Welt's that says nothing, or only whitespace, is skipped so no blank
+    content block is sent.
     Everyone else becomes a `user` message prefixed with their name so
     the model can attribute turns — always, even where the message says
     nothing (e.g. a mention-only call): the prefix keeps the text block
@@ -266,8 +266,10 @@ def _reply_to_message(
     display_names: Mapping[str, str],
 ) -> Message | None:
     text = build_reply_text(reply, bot_user_id=bot_user_id, display_names=display_names)
+    if not text.strip():
+        return None
     if is_bot_reply(reply, bot_user_id):
-        return {"role": "assistant", "content": [{"text": text}]} if text else None
+        return {"role": "assistant", "content": [{"text": text}]}
     document_blocks, media_blocks = _file_blocks_of(reply, file_blocks_by_id)
     text_block: TextBlock = {"text": text}
     return {
