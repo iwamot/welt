@@ -15,6 +15,7 @@ Welt has been tried with these integrations, up to approving a tool call and res
 | LangGraph (Python) | [ag-ui-langgraph](https://pypi.org/project/ag-ui-langgraph/) 0.1.0 | Set `emit_interrupt_outcome=True`, and put `message` and `responseSchema` in the value given to `interrupt()`. |
 | OpenAI Agents SDK (Python) | [ag-ui-openai-agents](https://pypi.org/project/ag-ui-openai-agents/) 0.2.0 | An approval lasts 15 minutes unless its `ApprovalSigner` says otherwise. Set `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET` for one to outlive the process, and give the signer a shared `ConsumedTokens` for each to run only once, as the sample does. |
 | Mastra | [@ag-ui/mastra](https://www.npmjs.com/package/@ag-ui/mastra) 2.1.0 | Serve the events over HTTP yourself, and give Mastra persistent storage. |
+| Google ADK (Python) | [ag-ui-adk](https://pypi.org/project/ag-ui-adk/) 0.15.1 | Set `emit_interrupt_outcome=True`. For a tool to ask for approval itself, build the agent with `ADKAgent.from_app()` and an `App` with `ResumabilityConfig(is_resumable=True)`. |
 
 [welt-samples](https://github.com/iwamot/welt-samples) has a sample agent for each, with tools, approvals and a file, and the steps to run it locally, along with what to set on AgentCore Runtime.
 
@@ -141,6 +142,8 @@ The interrupt's `message` is the question, and a question about a tool call (`to
 
 In ag-ui-strands, `ToolBehavior(interrupt_on_call=True)` asks for approval before a tool runs, without the tool knowing. A tool that calls `tool_context.interrupt` itself gets its answer as `{"response": <answer>}`, and its `reason` arrives in `metadata.reason`, so it can word its own buttons.
 
+In ag-ui-adk, a tool asks with `tool_context.request_confirmation()`, and a `hint` given to it is the question. ag-ui-adk asks through a call of its own, `adk_request_confirmation`, and Welt shows the name and arguments of the call the question is about, which comes in `metadata.adk`.
+
 A run that waits for an answer is kept by the agent or by Welt, whichever the integration leaves it to:
 
 | Integration | Who keeps the run | For an answer to outlive the agent's process |
@@ -148,6 +151,7 @@ A run that waits for an answer is kept by the agent or by Welt, whichever the in
 | ag-ui-strands, @ag-ui/aws-strands | The agent | A store, as [below](#keeping-a-run-in-the-agent) |
 | ag-ui-langgraph | The agent | A persistent checkpointer, as [below](#keeping-a-run-in-the-agent) |
 | @ag-ui/mastra | The agent | Persistent storage |
+| ag-ui-adk | The agent | A session service that stores sessions in a database, such as `DatabaseSessionService` |
 | ag-ui-openai-agents | Welt | `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET`, and for what is too large for Slack, a [bucket](#large-approvals) |
 
 When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps the run in a [bucket](#large-approvals) if one is set, or else only the calls still waiting, and past that none, and says so under the question.

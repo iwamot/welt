@@ -502,6 +502,58 @@ def test_an_approval_shows_what_the_call_is_made_with(arguments, shown):
             assert build_interrupt_blocks([asked])[0]["text"] == question + shown
 
 
+def test_an_adk_confirmation_shows_the_call_it_asks_about():
+    # ag-ui-adk asks through a call of its own, whose arguments are its
+    # bookkeeping; the call the question is about comes in the metadata.
+    for more, args, text in (
+        ({"message": "Sure?"}, {"path": "報告.csv"}, "Sure?\n\n- **path**: `報告.csv`"),
+        (
+            {},
+            {"path": "報告.csv"},
+            "Approve call to delete_file?\n\n- **path**: `報告.csv`",
+        ),
+        ({"message": "Sure?"}, {}, "Sure?"),
+    ):
+        asked_about = {"id": "c-1", "name": "delete_file", "args": args}
+        confirmation = {
+            "id": "c-2",
+            "function": {
+                "name": "adk_request_confirmation",
+                "arguments": json.dumps(
+                    {"originalFunctionCall": asked_about, "toolConfirmation": {}}
+                ),
+            },
+        }
+        reader = AguiRunReader([])
+        reader(
+            _snapshot({"id": "a-1", "role": "assistant", "toolCalls": [confirmation]})
+        )
+        [_, asked] = reader(
+            {
+                "type": "RUN_FINISHED",
+                "outcome": {
+                    "type": "interrupt",
+                    "interrupts": [
+                        {
+                            "id": "c-2",
+                            "reason": "confirmation",
+                            "toolCallId": "c-2",
+                            "metadata": {
+                                "adk": {
+                                    "originalFunctionCall": asked_about,
+                                    "toolConfirmation": {"confirmed": False},
+                                }
+                            },
+                            **more,
+                        }
+                    ],
+                },
+            }
+        )
+        assert isinstance(asked, Interrupt)
+        assert build_interrupt_blocks([asked])[0]["text"] == text
+
+
 def test_arguments_that_are_not_json_are_shown_as_they_came():
     call = {"id": "c-1", "function": {"name": "send", "arguments": "{broken"}}
     reader = AguiRunReader([])
