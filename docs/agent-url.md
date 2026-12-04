@@ -10,7 +10,7 @@ Welt sends the same AG-UI runs it sends a Runtime agent, as a `POST` to `<AGENT_
 
 ## Before You Start
 
-Wherever an agent runs outside AgentCore Runtime, nothing guarantees that the answers to an interrupt reach the environment that stopped for it. Lambda, for one, routes each request to whichever execution environment is free. An agent with approval tools therefore keeps an interrupted run outside its own memory, so that any environment can resume it, as [Keeping a Run in the Agent](ag-ui.md#keeping-a-run-in-the-agent) describes. The [Strands sample](https://github.com/iwamot/welt-samples/tree/main/strands-py) keeps each one in an S3 bucket, named in its `SESSION_BUCKET` environment variable.
+Wherever an agent runs outside AgentCore Runtime, nothing guarantees that the answers to an interrupt reach the environment that stopped for it. Lambda, for one, routes each request to whichever execution environment is free. An agent with approval tools therefore keeps an interrupted run outside its own memory, so that any environment can resume it, as [Keeping a Run in the Agent](ag-ui.md#keeping-a-run-in-the-agent) describes. The [Strands sample](https://github.com/iwamot/welt-samples/tree/main/strands-agents-py) keeps each one in an S3 bucket, named in its `SESSION_BUCKET` environment variable.
 
 ## Deploy the Agent
 
