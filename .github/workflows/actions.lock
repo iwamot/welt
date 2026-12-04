@@ -14,7 +14,7 @@ workflows:
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'iwamot/actions@bf746472fbbfd277778da3ee4efd38812efd7d60'
         - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
-        - 'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c'
+        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
     '.github/workflows/renovate.yml': []
     '.github/workflows/validate.yml': []
 dependencies:
@@ -88,8 +88,8 @@ dependencies:
         commit: 'sha1-881c63bd87e38389154debd8331404ce7ca8a3ab'
         owner_id: 71096353
         repo_id: 351211695
-    'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c':
-        ref: 'v2.23.0'
-        commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
+    'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab':
+        ref: 'v2.24.0'
+        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
         owner_id: 88700172
         repo_id: 422287306
