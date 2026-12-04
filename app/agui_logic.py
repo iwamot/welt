@@ -1,10 +1,9 @@
-"""Pure logic for talking to an agent over AG-UI instead of Welt's own wire.
+"""Pure logic for talking to an agent over AG-UI.
 
 AG-UI (https://docs.ag-ui.com) is the protocol agent frameworks already
 serve, so an agent that speaks it needs no Welt adapter. The conversation
 Welt builds becomes a `RunAgentInput`, and the events of the run become the
-same render events the other dialects are parsed into, so nothing past this
-module knows which one the agent spoke.
+render events the Slack side shows.
 
 What AG-UI leaves to the application is settled here: which thread a turn
 runs on (`build_thread_id`), how a question's `responseSchema` becomes
@@ -56,9 +55,7 @@ _QUESTION_MAX = 3900
 _HELD_ROLES = ("user", "assistant", "tool")
 
 
-def build_thread_id(
-    session_id: str, *, turn_id: str, agent_manages_history: bool
-) -> str:
+def build_thread_id(session_id: str, *, turn_id: str) -> str:
     """
     Choose the AG-UI thread a turn runs on.
 
@@ -69,18 +66,14 @@ def build_thread_id(
     question keeps the thread it was asked on in its message's metadata, so
     it can be answered however much later.
 
-    An agent that keeps the history itself knows the conversation by its
-    thread, so there the Slack thread's session is the AG-UI thread.
-
     Args:
         session_id (str): The runtimeSessionId (Slack thread key).
         turn_id (str): An ID unique to this turn.
-        agent_manages_history (bool): Whether the agent keeps the history.
 
     Returns:
         str: The `threadId`.
     """
-    return session_id if agent_manages_history else f"{session_id}-{turn_id}"
+    return f"{session_id}-{turn_id}"
 
 
 def build_run_input(
@@ -196,15 +189,14 @@ class AguiRunReader:
     """
 
     def __init__(
-        self, known_ids: Collection[str] | None, *, sent_ids: Collection[str] = ()
+        self, known_ids: Collection[str], *, sent_ids: Collection[str] = ()
     ) -> None:
         """
         Args:
             sent_ids (Collection[str]): The IDs of all the messages the run
                 was sent, which are not its reply.
-            known_ids (Collection[str] | None): The IDs of the messages the
-                thread will give again when the run resumes; None to hold
-                nothing, for an agent that keeps the history itself.
+            known_ids (Collection[str]): The IDs of the messages the thread
+                will give again when the run resumes.
         """
         self._known_ids = known_ids
         self._sent_ids = frozenset(sent_ids)
@@ -256,9 +248,7 @@ class AguiRunReader:
         if reply := self._unstreamed_reply():
             self._text_closed = True
             ahead.append(self._with_gap(TextDelta(text=reply), "unstreamed"))
-        if self._known_ids is not None and any(
-            isinstance(each, Interrupt) for each in rendered
-        ):
+        if any(isinstance(each, Interrupt) for each in rendered):
             added = tuple(
                 message
                 for message in self._conversation

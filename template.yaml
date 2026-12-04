@@ -31,34 +31,23 @@ Parameters:
   AgentArn:
     Type: String
     Default: ""
-    Description: ARN of the Runtime or harness; leave empty to use the Gateway URL alone.
-
-  AgentGatewayUrl:
-    Type: String
-    Default: ""
-    Description: Optional IAM-authenticated Gateway target base URL in the agent region.
-  GatewayArn:
-    Type: String
-    Default: ""
-    Description: ARN of that Gateway, for the function's invocation permission.
-
+    Description: ARN of the AgentCore Runtime agent; leave empty to use AgentUrl instead.
   AgentUrl:
     Type: String
     Default: ""
-    Description: Base URL of an agent served over HTTP outside AgentCore Runtime, used instead of AgentArn and AgentGatewayUrl.
+    Description: Base URL of an agent served over HTTP, such as an AgentCore Gateway target or a Lambda Web Function, used instead of AgentArn.
   AgentSigv4Service:
     Type: String
     Default: ""
-    Description: Service to sign AgentUrl requests for with SigV4 (lambda for a Lambda Web Function); leave empty to send them unsigned.
+    Description: Service to sign AgentUrl requests for with SigV4 (bedrock-agentcore for a Gateway, lambda for a Lambda Web Function); leave empty to send them unsigned.
   AgentSigv4Region:
     Type: String
     Default: ""
     Description: Region to sign AgentUrl requests for, with AgentSigv4Service.
-  AgentProtocol:
+  GatewayArn:
     Type: String
-    Default: welt-io
-    AllowedValues: [welt-io, ag-ui]
-    Description: What the agent speaks, Welt's own wire (welt-io) or AG-UI (ag-ui).
+    Default: ""
+    Description: ARN of the AgentCore Gateway at AgentUrl, for the function's invocation permission.
   WebFunctionArn:
     Type: String
     Default: ""
@@ -87,20 +76,8 @@ Rules:
       - Assert:
           Fn::Or:
             - Fn::Not: [Fn::Equals: [!Ref AgentArn, ""]]
-            - Fn::Not: [Fn::Equals: [!Ref AgentGatewayUrl, ""]]
             - Fn::Not: [Fn::Equals: [!Ref AgentUrl, ""]]
-        AssertDescription: Set AgentArn, AgentGatewayUrl, or AgentUrl.
-  GatewaySettings:
-    Assertions:
-      - Assert:
-          Fn::Or:
-            - Fn::And:
-                - Fn::Equals: [!Ref AgentGatewayUrl, ""]
-                - Fn::Equals: [!Ref GatewayArn, ""]
-            - Fn::And:
-                - Fn::Not: [Fn::Equals: [!Ref AgentGatewayUrl, ""]]
-                - Fn::Not: [Fn::Equals: [!Ref GatewayArn, ""]]
-        AssertDescription: Set AgentGatewayUrl and GatewayArn together.
+        AssertDescription: Set AgentArn or AgentUrl.
   Sigv4Settings:
     Assertions:
       - Assert:
@@ -115,7 +92,7 @@ Rules:
 
 Conditions:
   UseSlackSecret: !Not [!Equals [!Ref SlackSecretArn, ""]]
-  UseGateway: !Not [!Equals [!Ref AgentGatewayUrl, ""]]
+  UseGateway: !Not [!Equals [!Ref GatewayArn, ""]]
   UseAgentArn: !Not [!Equals [!Ref AgentArn, ""]]
   UseWebFunction: !Not [!Equals [!Ref WebFunctionArn, ""]]
   UsePausedRunBucket: !Not [!Equals [!Ref PausedRunBucket, ""]]
@@ -159,11 +136,9 @@ Resources:
           SLACK_BOT_TOKEN: !Ref SlackBotToken
           SLACK_SIGNING_SECRET: !Ref SlackSigningSecret
           AGENT_ARN: !Ref AgentArn
-          AGENT_GATEWAY_URL: !Ref AgentGatewayUrl
           AGENT_URL: !Ref AgentUrl
           AGENT_SIGV4_SERVICE: !Ref AgentSigv4Service
           AGENT_SIGV4_REGION: !Ref AgentSigv4Region
-          AGENT_PROTOCOL: !Ref AgentProtocol
           PAUSED_RUN_BUCKET: !Ref PausedRunBucket
       Policies:
         - Statement:
@@ -215,8 +190,7 @@ Resources:
                   - bedrock-agentcore:InvokeAgentRuntime
                   # Welt passes runtimeUserId, which needs the ForUser action.
                   - bedrock-agentcore:InvokeAgentRuntimeForUser
-                  - bedrock-agentcore:InvokeHarness
-                # Strip any endpoint suffix so the resource and all of its
+                # Strip any endpoint suffix so the Runtime and all of its
                 # endpoints receive the same permissions.
                 Resource:
                   - !Join

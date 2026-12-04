@@ -2,7 +2,7 @@
 
 As a resident process, Welt connects to Slack over Socket Mode: `main.py` holds the connection open, and Slack pushes events down it. Nothing has to be reachable from the internet, so there is no request URL to configure. The container image [`ghcr.io/iwamot/welt`](https://github.com/iwamot/welt/pkgs/container/welt) packages that process for hosting.
 
-The setup below assumes you already have an agent on AgentCore Runtime, a [managed harness](harness.md), or an agent served over HTTP elsewhere, such as on Lambda Web Functions, for Welt to invoke.
+The setup below assumes you already have an agent that speaks [AG-UI](ag-ui.md), on AgentCore Runtime or served over HTTP elsewhere, such as behind an AgentCore Gateway or on Lambda Web Functions, for Welt to invoke.
 
 ## Setup
 
@@ -23,11 +23,11 @@ The setup below assumes you already have an agent on AgentCore Runtime, a [manag
      ghcr.io/iwamot/welt:latest
    ```
 
-   Welt picks up AWS credentials the standard SDK way. The container cannot see your local profile, so pass them in as environment variables too, or let the hosting environment's IAM role provide them on AWS. Either identity needs `bedrock-agentcore:InvokeAgentRuntime`, and `bedrock-agentcore:InvokeAgentRuntimeForUser` because Welt sends the verified Slack user as the [`runtimeUserId`](wire.md#session-and-identity).
+   Welt picks up AWS credentials the standard SDK way. The container cannot see your local profile, so pass them in as environment variables too, or let the hosting environment's IAM role provide them on AWS. Either identity needs `bedrock-agentcore:InvokeAgentRuntime`, and `bedrock-agentcore:InvokeAgentRuntimeForUser` because Welt sends the verified Slack user as the [`runtimeUserId`](ag-ui.md#session-and-identity).
 
 ## Notes
 
-- To use a Gateway, replace `AGENT_ARN` in the container command with `AGENT_GATEWAY_URL`. Pass both to use the Runtime SDK through the Gateway. Grant the container's AWS identity `bedrock-agentcore:InvokeGateway` on that Gateway; [Gateway routing](gateway.md) covers its setup.
+- To invoke an agent by URL instead, such as through an [AgentCore Gateway](gateway.md), replace `AGENT_ARN` in the container command with `AGENT_URL`, `AGENT_SIGV4_SERVICE` and `AGENT_SIGV4_REGION`; [Invoking an Agent by URL](agent-url.md) covers the permissions.
 - To take [requests from outside Slack](queue.md) from an SQS queue, add `-e SQS_QUEUE_URL=<queue-url>` to the container command, and grant the container's AWS identity `sqs:ReceiveMessage`, `sqs:DeleteMessage`, and `sqs:ChangeMessageVisibility` on the queue.
 - [Configuration](../README.md#configuration) lists the optional environment variables.
 - Running from source works the same way: `uv run --env-file .env main.py`, as in the Quick Start, with `AGENT_ARN` added to the `.env` file.

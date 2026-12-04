@@ -52,18 +52,14 @@ async def main() -> None:
     logger.setLevel(env.log_level)
     for warning in env.boot_warnings:
         logger.warning(warning)
-    # An agent addressed by AGENT_URL needs no ARN; with no ARN, Gateway URL
-    # or AGENT_URL, there is no signing region and Welt runs in local mode.
+    # An agent addressed by AGENT_URL needs no ARN; with neither, there is no
+    # region and Welt runs in local mode.
     if env.agent_url is not None:
         init_url_client(url=env.agent_url, signing=env.agent_sigv4)
     elif env.agent_region is None:
         log_local_mode()
     else:
-        init_client(
-            region_name=env.agent_region,
-            gateway_url=env.agent_gateway_url,
-            gateway_only=env.agent_arn is None,
-        )
+        init_client(region_name=env.agent_region)
 
     app = create_bolt_app(env)
     handler = AsyncSocketModeHandler(app, slack_app_token)

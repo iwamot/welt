@@ -67,6 +67,6 @@ Resources:
 Outputs:
   GatewayArn:
     Value: !GetAtt Gateway.GatewayArn
-  AgentGatewayUrl:
-    Description: Base URL for Welt's AGENT_GATEWAY_URL.
+  AgentUrl:
+    Description: Base URL for Welt's AGENT_URL, signed for bedrock-agentcore.
     Value: !Sub https://${Gateway.GatewayIdentifier}.gateway.bedrock-agentcore.${AWS::Region}.${AWS::URLSuffix}/agent

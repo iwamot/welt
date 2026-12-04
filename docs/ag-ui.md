@@ -1,18 +1,22 @@
-# Agents That Speak AG-UI
+# The Agent Side
 
-Welt can talk to an agent over [AG-UI](https://docs.ag-ui.com) instead of its own [wire](wire.md). Agent frameworks have AG-UI integrations of their own, so such an agent needs no welt-io adapter.
+Welt talks to the agent over [AG-UI](https://docs.ag-ui.com). Agent frameworks have AG-UI integrations of their own, so the agent needs nothing made for Welt: it serves its framework's AG-UI endpoint, and Welt sends it the conversation.
 
-Set `AGENT_PROTOCOL` to `ag-ui`. Everything else about reaching the agent stays the same: `AGENT_ARN`, `AGENT_GATEWAY_URL`, `AGENT_URL`, or the local agent at `http://localhost:8080`. A [managed harness](harness.md) speaks neither protocol, so one ignores the setting.
+Welt sends the whole conversation on every turn, read back from the Slack thread. An agent therefore has to take the conversation from the run it is given. One that keeps its own conversation and goes by that instead is not supported.
 
-Welt has been tried with these integrations, running locally, up to approving a tool call and resuming:
+## Integrations
+
+Welt has been tried with these integrations, up to approving a tool call and resuming:
 
 | Framework | Integration | For it to work with Welt |
 |---|---|---|
 | Strands Agents (Python) | [ag-ui-strands](https://pypi.org/project/ag-ui-strands/) 1.1.0 | |
 | Strands Agents (TypeScript) | [@ag-ui/aws-strands](https://www.npmjs.com/package/@ag-ui/aws-strands) 1.0.2 | |
 | LangGraph (Python) | [ag-ui-langgraph](https://pypi.org/project/ag-ui-langgraph/) 0.1.0 | Set `emit_interrupt_outcome=True`, and put `message` and `responseSchema` in the value given to `interrupt()`. |
-| OpenAI Agents SDK (Python) | [ag-ui-openai-agents](https://pypi.org/project/ag-ui-openai-agents/) 0.2.0 | An approval lasts 15 minutes unless its `ApprovalSigner` says otherwise. Set `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET` for one to outlive the process, and give the signer a shared `ConsumedTokens` for each to run only once, as the example does. |
+| OpenAI Agents SDK (Python) | [ag-ui-openai-agents](https://pypi.org/project/ag-ui-openai-agents/) 0.2.0 | An approval lasts 15 minutes unless its `ApprovalSigner` says otherwise. Set `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET` for one to outlive the process, and give the signer a shared `ConsumedTokens` for each to run only once, as the sample does. |
 | Mastra | [@ag-ui/mastra](https://www.npmjs.com/package/@ag-ui/mastra) 2.1.0 | Serve the events over HTTP yourself, and give Mastra persistent storage. |
+
+[welt-samples](https://github.com/iwamot/welt-samples) has a sample agent for each, with tools, approvals and a file, and the steps to run it locally, along with what to set on AgentCore Runtime.
 
 ## The Agent
 
@@ -31,17 +35,92 @@ if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8080)
 ```
 
-[An example](https://github.com/iwamot/welt-io-strands/tree/main/examples/ag-ui) adds tools, approvals, and a file; there are ones for [Strands Agents in TypeScript](https://github.com/iwamot/welt-io-strands-ts/tree/main/examples/ag-ui), [LangGraph](https://github.com/iwamot/welt-io-langgraph/tree/main/examples/ag-ui), the [OpenAI Agents SDK](https://github.com/iwamot/welt-io-openai-agents/tree/main/examples/ag-ui), and [Mastra](https://github.com/iwamot/welt-io-mastra/tree/main/examples/ag-ui) too. To deploy it, see [Deploy AG-UI servers in AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html).
+To deploy it, see [Deploy AG-UI servers in AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html).
+
+## Where Welt Sends It
+
+| Setting | Request |
+|---|---|
+| `AGENT_ARN` | `InvokeAgentRuntime` on that AgentCore Runtime agent |
+| `AGENT_URL` | `POST <AGENT_URL>/invocations`, signed with SigV4 when `AGENT_SIGV4_SERVICE` and `AGENT_SIGV4_REGION` are set. See [Invoking an Agent by URL](agent-url.md). |
+| Neither | `POST http://localhost:8080/invocations`, for local development |
+
+Every request asks for `text/event-stream`, and the reply is AG-UI's SSE stream. A request by URL or to the local agent carries the session id in the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header, as AgentCore Runtime passes it on. A request by URL also carries the user in `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`, and an `X-Amz-Content-SHA256` header with the payload hash, which Lambda Web Functions require of a signed request.
+
+The agent doesn't have to be up when Welt starts; each turn opens a fresh connection, so the agent can start, stop, or be swapped at any time.
+
+## Session and Identity
+
+Welt keys each Slack thread to one AgentCore session and passes the verified caller identity:
+
+- **runtimeSessionId**: `slack_<team>_<channel>_<thread-ts>`, the timestamp's dot flattened to `-`, `_`-padded to AgentCore's 33-character minimum. One thread, in channels and DMs alike, is one session.
+- **runtimeUserId**: `slack:<team>:<user>`, the Slack user Welt has verified. The agent may trust it, for example as a Memory actor key, as long as only Welt's AWS identity can invoke it. Later turns in the thread carry whoever replied. A turn that answers a [request from outside Slack](queue.md) carries none, since nobody Slack verified asked for it, and neither does a turn to the local agent.
+
+The session id is also the correlation key across the boundary: it appears in Welt's own log lines, and AgentCore Observability carries it as the `session.id` attribute on the `InvokeAgentRuntime` span, so a Slack thread and the agent's trace join without a separate identifier.
 
 ## What Welt Sends
 
-Each turn is one run, and its `messages` are the whole conversation, as on Welt's own wire: each person's text starts with their name (`@iwamot: `), and Welt's earlier replies are `assistant` messages. Tell the agent about the names in its system prompt, as the [wire contract](wire.md#messages--a-conversation-turn) describes.
+Each turn is one run, `RunAgentInput` in AG-UI's terms:
 
-Files people attach become `image`, `video` and `document` parts. ag-ui-strands reads a video only where its MIME type ends in the format's name, such as MP4 and WebM, and leaves out the others, MOV among them.
+```json
+{
+  "threadId": "slack_T0123_C0123_1700000000-000100-1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+  "runId": "…",
+  "protocolVersion": "1.0",
+  "state": {},
+  "messages": [
+    {"id": "…-0", "role": "user", "content": "@iwamot: hello"}
+  ],
+  "tools": [],
+  "context": [],
+  "forwardedProps": {}
+}
+```
 
-`threadId` is new for every turn, because an AG-UI thread with an unanswered question takes nothing but the answer, and people may go on talking. An agent that stores something per thread, such as a LangGraph checkpointer on a database, gathers one record per turn, so let old ones expire. ag-ui-strands keeps an agent in memory for each thread, so a server that runs for long gathers those; on AgentCore Runtime they go with the session. With `AGENT_MANAGES_HISTORY`, `threadId` is the Slack thread's [session id](wire.md#session-and-identity) instead, so the agent finds the history it keeps, and a question has to be answered before the thread goes on: Welt asks for the answer instead of passing a new message to the agent.
+### Messages
 
-`state` is empty in every run: Welt does not carry what an agent keeps there from one run to the next, nor into the run that an answer resumes. To have tool results and state remembered, give the agent a store and set `AGENT_MANAGES_HISTORY`.
+`messages` is the whole conversation, oldest first.
+
+- **Roles**: Welt's own earlier replies are `assistant` messages; everything else is a `user` message. The last message is always a `user` one, the post Welt is answering, and so is the first. What Welt posted to open its answer to a [request from outside Slack](queue.md) is a `user` message too, since its words are the sender's.
+- **Names**: each `user` text starts with the speaker's name (`@iwamot: `), so the model can tell who said what in a thread with several people in it. A [request from outside Slack](queue.md) is the one exception: it is nobody's, so neither the request nor the post that opens its answer has a name in front. Whoever a message mentions is named the same way, Welt included: a thread whose parent called Welt runs on every reply, so the mention is what says which of them were addressed to it. Names come from the Slack profiles, and an app is named as the app (`@GitHub`); an ID that resolves to no name is written as the ID (`@U0123456`). An `assistant` message carries no name. Some models still start their own replies with a name, copying what they see on everyone else's messages, so say in the agent's system prompt that people's messages start with their name and that its replies should not.
+
+  Only a person's mention is read this way. What Slack writes for a user group (`<!subteam^S0123>`), for a broadcast (`<!here>`) and for a channel (`<#C0123>`) is left as it came.
+- **What a message says**: the Markdown of the message as the thread shows it, read back from its blocks: headings, tables, quotes and fenced code come back as they were written, and emoji as their characters. A message forwarded into the thread is read from the original's blocks, under its author and followed by a link to it. What hangs off a message as `attachments`, such as an app's whole notification or Slack's unfurling of a link somebody pasted, is read under it, and a message whose blocks and attachments carry no words at all is read from its text instead.
+
+  What the thread shows but does not say is named in brackets, so it does not read as something the sender wrote:
+
+  | | |
+  |---|---|
+  | `[file: chart.png]` | a file the message shows, whether or not its bytes are sent |
+  | `[file: Weekly report (sample.csv)]` | a file given a title of its own, which is what the thread shows over its name |
+  | `[task: Using search]` | what the reply did before answering, as the thread showed it; any status other than complete follows a dash (`— error` where it failed, `— in progress` where the reply ended before the tool came back). What a tool was given and what it returned is not sent |
+  | `[buttons: Publish \| Cancel]` | a question still waiting to be answered; answering removes the widgets |
+  | `[menu: Pick a branch]` | a menu still waiting to be picked from |
+  | `[image: https://…]` | a picture the message shows but does not carry |
+  | `[video: Release demo](https://…)` | a video the message embeds, linked where it says where it is, its description under it |
+  | `[input: Or say why not]` | a field still waiting to be typed in |
+  | `[context: “Publish” — answered by iwamot]` | the aside Slack draws small and grey under a message, such as a receipt or a notice |
+
+A message that carries files has a list of parts as its `content`: the text, then an `image`, `document` or `video` part for each file, whose `source` is `{"type": "data", "value": "<base64>", "mimeType": "…"}`. See [Files](files.md) for which files are sent.
+
+### Thread and State
+
+`threadId` is new for every turn, because an AG-UI thread with an unanswered question takes nothing but the answer, and people may go on talking. An agent that stores something per thread, such as a LangGraph checkpointer on a database, gathers one record per turn, so let old ones expire. ag-ui-strands keeps an agent in memory for each thread, so a server that runs for long gathers those; on AgentCore Runtime they go with the session.
+
+`state` is empty in every run: Welt does not carry what an agent keeps there from one run to the next, nor into the run that an answer resumes.
+
+## What Welt Renders
+
+| Event | Welt renders it as |
+|---|---|
+| `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_CHUNK` | A chunk of the streamed reply, as standard Markdown |
+| `TOOL_CALL_START`, `TOOL_CALL_CHUNK` | A "using tool" indicator |
+| `TOOL_CALL_RESULT` | Closes that tool's indicator |
+| `CUSTOM` named `welt.file` | A file uploaded into the thread, as [below](#files-the-agent-makes) |
+| `RUN_FINISHED` with an interrupt outcome | A question, as [below](#questions) |
+| `RUN_ERROR` | A reply failure notice |
+
+A reply that a `MESSAGES_SNAPSHOT` carries but no text event streamed is rendered from the snapshot. Welt ignores every other event.
 
 ## Questions
 
@@ -54,11 +133,11 @@ A run that ends with an interrupt becomes a question in the thread, and the answ
 | An `enum` of up to 25 values | A button per value |
 | A `oneOf` of up to 25 `{"const": <value>, "title": <label>}` | A button per value, worded by its `title` |
 | An object that takes one property, as `{"approved": boolean}` does | As that property is |
-| None | What `metadata.reason` asks for, read like any [reason](interrupts.md#how-a-question-renders), or Approve / Reject |
+| None | What `metadata.reason` asks for, read as a [reason](interrupts.md#how-a-question-renders), or Approve / Reject |
 
 An object that takes one property is one with a single required property, or a single property when none is required. Any other schema ends the reply with an error, since Welt has no widget for it.
 
-The interrupt's `message` is the question, and a question about a tool call (`toolCallId`) shows the call's arguments under it, long ones cut short. Without a message or a call, Welt shows the interrupt's `reason` and `metadata`.
+The interrupt's `message` is the question, and a question about a tool call (`toolCallId`) shows the call's arguments under it, long ones cut short. Without a message or a call, Welt shows the interrupt's `reason` and `metadata`. Keep an interrupt's `id` to 128 characters: Welt carries it inside the question's Slack widgets, whose values Slack caps in length.
 
 In ag-ui-strands, `ToolBehavior(interrupt_on_call=True)` asks for approval before a tool runs, without the tool knowing. A tool that calls `tool_context.interrupt` itself gets its answer as `{"response": <answer>}`, and its `reason` arrives in `metadata.reason`, so it can word its own buttons.
 
@@ -75,9 +154,9 @@ When a run stops, Welt keeps what the run added to the conversation, its tool ca
 
 ### Keeping a Run in the Agent
 
-An integration that keeps the run itself keeps it in memory unless told otherwise, so an answer that comes after the process has ended cannot resume it. AgentCore Runtime ends an idle session, so give the agent a store if approvals may wait. The examples for Strands Agents ([Python](https://github.com/iwamot/welt-io-strands/tree/main/examples/ag-ui), [TypeScript](https://github.com/iwamot/welt-io-strands-ts/tree/main/examples/ag-ui)), [LangGraph](https://github.com/iwamot/welt-io-langgraph/tree/main/examples/ag-ui), and [Mastra](https://github.com/iwamot/welt-io-mastra/tree/main/examples/ag-ui) use their frameworks' own stores, and keep only the runs that stop for approval.
+An integration that keeps the run itself keeps it in memory unless told otherwise, so an answer that comes after the process has ended cannot resume it. AgentCore Runtime ends an idle session, and an [agent served by URL](agent-url.md) may get the answer in another process, so give the agent a store if approvals may wait. The samples for Strands Agents, LangGraph and Mastra use their frameworks' own stores, and keep only the runs that stop for approval.
 
-In ag-ui-strands and @ag-ui/aws-strands, a session manager given through `session_manager_provider` (`sessionManagerProvider`) keeps the conversation too, and the integration then goes by that and not by what Welt sends. Use it with `AGENT_MANAGES_HISTORY`, or keep only the paused runs, as the examples do. The TypeScript `SessionManager` takes no capitals in its `sessionId`, and `threadId` has the Slack ids', so lowercase it.
+In ag-ui-strands and @ag-ui/aws-strands, a session manager given through `session_manager_provider` (`sessionManagerProvider`) keeps the conversation too, and the integration then goes by that and not by what Welt sends, so keep only the paused runs there, as the samples do. The TypeScript `SessionManager` takes no capitals in its `sessionId`, and `threadId` has the Slack ids', so lowercase it.
 
 ## Large Approvals
 
@@ -95,7 +174,7 @@ The bucket then holds parts of conversations, apart from Slack's own retention a
 
 ## Files the Agent Makes
 
-In AG-UI a tool's result may carry a file, but nothing says whether it is for the person or for the model, so Welt reads one from a `CUSTOM` event named `welt.file`, whose value is the [`file`](wire.md#file) of Welt's own wire:
+In AG-UI a tool's result may carry a file, but nothing says whether it is for the person or for the model, so Welt reads one from a `CUSTOM` event named `welt.file`. Its `name` is the upload filename, extension included, and `bytes` is the content in base64:
 
 ```json
 {
@@ -105,7 +184,7 @@ In AG-UI a tool's result may carry a file, but nothing says whether it is for th
 }
 ```
 
-In ag-ui-strands, a tool's `custom_result_handler` can send it:
+A file whose content decodes to no bytes is skipped with a warning in Welt's log, since Slack refuses an empty upload. In ag-ui-strands, a tool's `custom_result_handler` can send the event:
 
 ```python
 async def send_report(context):
@@ -119,4 +198,36 @@ async def send_report(context):
 config = StrandsAgentConfig(
     tool_behaviors={"make_report": ToolBehavior(custom_result_handler=send_report)}
 )
+```
+
+## Limits
+
+Inbound, Welt never embeds more files than this per conversation:
+
+| Modality | Files | Per-file size | Enforced by |
+|---|---|---|---|
+| `image` | 20 | 3,932,160 bytes | the model: Anthropic's is the strictest, capping the base64 form at 5 MiB. Converse checks neither the count nor the size, so the count is Welt's own stopping point |
+| `document` | 5 | 4,500,000 bytes | Converse, on both. `4.5 MB` here means 4,500,000, not 4.5 MiB |
+| `video` | 1 | 18,750,000 bytes | Nova, the only family that reads video, capping the base64 form at 25,000,000 |
+
+One request as a whole stays under **30,000,000 bytes**, text and encoded files together, clear of the 32,000,000 that Converse refuses. A thread over the budget is trimmed from its oldest end, an attachment at a time: the oldest message gives up its last attachment, then the rest of them backwards, then itself, and only then does the next-oldest message give up anything. An `assistant` message that would then come first goes too. The newest message is never dropped, and nothing is announced in the thread.
+
+The per-file ceilings were measured on 2026-08-26 through Converse, against `nova-lite` and `claude-haiku-4-5`. An agent that reaches its model through some other API meets that API's ceilings instead, and a model outside those families may be stricter.
+
+What no number here covers is how much of the conversation fits the model's context window. Fitting it is Welt's to do, since Welt builds the conversation it sends. A turn that fails before the agent has sent any event back, with a `RUN_ERROR` or the invocation itself refused, is sent again, first exactly as it was, so that a passing failure costs nothing, and then without its oldest messages: 1, then 2, 3, 5, 8 of them in all, and so on through the Fibonacci numbers, until as little as possible is left. An `assistant` message that would then come first is dropped as well. Where a shortened conversation went through, Welt records the oldest message it kept in the reply's message metadata (event type `welt_history`, payload `{"oldest_ts": "<ts>"}`), and later turns in the thread start from there. The retries go to the log. One turn can therefore reach the agent several times under the same session id, so an agent that acts before it sends its first event should do so idempotently. A failure after the agent has sent anything is not resent, since the agent may already have run tools.
+
+Outbound, a `welt.file` event travels as one streamed chunk, and AgentCore Runtime caps a response chunk at **10 MB**. With base64's 4/3 growth, the practical ceiling is roughly **7 MB** of raw file; for anything bigger, put the file somewhere else (for example S3) and reply with a link instead.
+
+## Checking an Agent by Hand
+
+Run the agent locally and point Welt at it by leaving `AGENT_ARN` and `AGENT_URL` unset. One Slack thread that streams text, calls a tool, uploads a file, and stops on a question reaches everything Welt renders.
+
+To see what the events carry, read the stream directly, without Welt in the way:
+
+```sh
+curl -N -H 'Content-Type: application/json' \
+  -H 'Accept: text/event-stream' \
+  -H 'x-amzn-bedrock-agentcore-runtime-session-id: manual-check-0000000000000000000000' \
+  -d '{"threadId":"manual-check","runId":"run-1","state":{},"messages":[{"id":"m-0","role":"user","content":"@iwamot: what time is it?"}],"tools":[],"context":[],"forwardedProps":{}}' \
+  http://localhost:8080/invocations
 ```
