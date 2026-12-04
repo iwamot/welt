@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Welt on AWS Lambda: the Slack Events API frontend for AI agents on
+  Welt on AWS Lambda: the Slack Events API frontend for AG-UI agents on
   AgentCore and Lambda Web Functions.
   Deploy with the AWS SAM CLI (see docs/lambda.md).
 
@@ -107,7 +107,7 @@ Resources:
       BuildMethod: makefile
     Properties:
       FunctionName: !Ref FunctionName
-      Description: A Slack frontend for AI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions.
+      Description: A Slack frontend for AG-UI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions.
       CodeUri: .
       Handler: lambda_function.lambda_handler
       # The Makefile reads the Python version from here, and Renovate raises it
