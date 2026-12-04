@@ -10,7 +10,7 @@ from copy import deepcopy
 from itertools import product
 
 import pytest
-from cobito import CONVERSE_FORMATS, TextDelta, ToolResult, ToolUse
+from cobito import CONVERSE_FORMATS, FileOutput, TextDelta, ToolResult, ToolUse
 
 from app.agui_logic import (
     AguiRunReader,
@@ -26,7 +26,6 @@ from app.converse_logic import (
 )
 from app.interrupt_logic import build_interrupt_blocks, parse_action_answer
 from app.stream_logic import (
-    FileOutput,
     FinalStreamError,
     HeldMessages,
     Interrupt,

@@ -86,7 +86,6 @@ from app.interrupt_logic import (
 )
 from app.paused_run_service import load_messages, store_messages
 from app.stream_logic import (
-    FileOutput,
     FinalStreamError,
     HeldMessages,
     Interrupt,
@@ -593,9 +592,6 @@ async def stream_reply_with_interrupt_prompt(
         None
     """
     interrupts, held = await stream_agent_reply_to_slack(
-        client=client,
-        channel_id=channel_id,
-        thread_ts=thread_ts,
         streamer=streamer,
         events=events,
         metadata=metadata,
@@ -634,9 +630,6 @@ async def stream_reply_with_interrupt_prompt(
 
 async def stream_agent_reply_to_slack(
     *,
-    client: AsyncWebClient,
-    channel_id: str,
-    thread_ts: str,
     streamer: RotatingChatStream,
     events: AsyncIterator[RenderEvent],
     metadata: dict | None = None,
@@ -644,12 +637,12 @@ async def stream_agent_reply_to_slack(
     """
     Render the agent's event stream into the streaming reply.
 
-    Text deltas, tool use, and tool results go to `cobito.ReplyRenderer`:
-    text is appended as Markdown, and each tool shows as a task, marked
-    complete (or error) when its tool result arrives — or when the next text
-    or tool does, for agents that do not send tool results. A generated file
-    is uploaded to the thread, where
-    it appears as its own message alongside the streamed reply. The message
+    Text deltas, tool use, tool results, and generated files go to
+    `cobito.ReplyRenderer`: text is appended as Markdown, and each tool shows
+    as a task, marked complete (or error) when its tool result arrives — or
+    when the next text or tool does, for agents that do not send tool
+    results. A generated file is uploaded to the thread, where it appears as
+    its own message alongside the streamed reply. The message
     is finalized with chat.stopStream; a run that rendered nothing (one that
     stopped on interrupts alone) leaves no streamed message at all. A reply
     that outgrows Slack's
@@ -659,9 +652,6 @@ async def stream_agent_reply_to_slack(
     finalized.
 
     Args:
-        client (AsyncWebClient): The Slack Web API client.
-        channel_id (str): The ID of the channel being replied in.
-        thread_ts (str): The thread timestamp being replied to.
         streamer (RotatingChatStream): The stream helper for this reply.
         events (AsyncIterator[RenderEvent]): Parsed agent stream events.
         metadata (dict | None): Message metadata for the finished reply.
@@ -688,14 +678,6 @@ async def stream_agent_reply_to_slack(
             continue
         if isinstance(event, HeldMessages):
             held = event.messages
-            continue
-        if isinstance(event, FileOutput):
-            await client.files_upload_v2(
-                channel=channel_id,
-                thread_ts=thread_ts,
-                filename=event.name,
-                file=event.data,
-            )
             continue
         await renderer.handle(event)
     await renderer.finish(metadata=metadata)

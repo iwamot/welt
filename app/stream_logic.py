@@ -14,17 +14,9 @@ import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
-from cobito import TextDelta, ToolResult, ToolUse
+from cobito import FileOutput, TextDelta, ToolResult, ToolUse
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class FileOutput:
-    """A file the agent generated, to upload to the thread."""
-
-    name: str
-    data: bytes
 
 
 @dataclass(frozen=True)
@@ -134,12 +126,8 @@ def parse_file_output(file: dict) -> FileOutput | None:
 
     Returns:
         FileOutput | None: The named file content, or None when the name or
-            the base64 payload is missing or malformed, and when the content
-            decodes to no bytes at all — Slack refuses an empty upload
-            (observed by hand in the Slack UI; the API documentation says
-            nothing about it), and `files_upload_v2` failing would cost the
-            whole reply, text and other files included. The warning is there
-            for the agent's author, who is the only one who can fix it.
+            the base64 payload is missing or malformed. An empty file is
+            left to `cobito.ReplyRenderer`, which skips it with a warning.
     """
     name = file.get("name")
     data = file.get("bytes")
@@ -148,8 +136,5 @@ def parse_file_output(file: dict) -> FileOutput | None:
     try:
         decoded = base64.b64decode(data, validate=True)
     except binascii.Error:
-        return None
-    if not decoded:
-        logger.warning(f"Skipped an empty file (name: {name})")
         return None
     return FileOutput(name=name, data=decoded)

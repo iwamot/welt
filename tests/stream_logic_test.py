@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import base64
-import logging
 from copy import deepcopy
 from itertools import pairwise, product
 
+from cobito import FileOutput
+
 from app.stream_logic import (
-    FileOutput,
     parse_file_output,
     parse_sse_data_line,
     split_lines,
@@ -70,12 +70,12 @@ def test_file_event_with_missing_or_malformed_bytes_is_ignored():
     assert parse_file_output({"name": "image.png", "bytes": "not base64!"}) is None
 
 
-def test_file_event_carrying_no_bytes_is_skipped_with_a_warning(caplog):
-    with caplog.at_level(logging.WARNING):
-        result = parse_file_output({"name": "empty.txt", "bytes": ""})
-
-    assert result is None
-    assert "empty.txt" in caplog.text
+def test_file_event_carrying_no_bytes_reaches_the_renderer_empty():
+    # cobito's ReplyRenderer skips it with a warning, since Slack refuses an
+    # empty upload.
+    assert parse_file_output({"name": "empty.txt", "bytes": ""}) == FileOutput(
+        name="empty.txt", data=b""
+    )
 
 
 def _cut(data: bytes, points: tuple[int, ...]) -> list[bytes]:
