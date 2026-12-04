@@ -41,6 +41,7 @@ def _selection(file_id: str) -> FileToFetch:
         modality="image",
         format="png",
         name=f"{file_id}.png",
+        editable=False,
     )
 
 

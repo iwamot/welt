@@ -56,6 +56,10 @@ Parameters:
     Type: String
     Default: ""
     Description: Name of an S3 bucket for paused AG-UI runs too large for a Slack message; leave empty for none. Give it a lifecycle rule that expires paused-runs/.
+  FileBucket:
+    Type: String
+    Default: ""
+    Description: Name of an S3 bucket to keep copies of Slack files in, so each is downloaded once; leave empty to download them every time. It may be the PausedRunBucket. Give it a lifecycle rule that expires slack-files/.
   QueueArn:
     Type: String
     Default: ""
@@ -96,6 +100,7 @@ Conditions:
   UseAgentArn: !Not [!Equals [!Ref AgentArn, ""]]
   UseWebFunction: !Not [!Equals [!Ref WebFunctionArn, ""]]
   UsePausedRunBucket: !Not [!Equals [!Ref PausedRunBucket, ""]]
+  UseFileBucket: !Not [!Equals [!Ref FileBucket, ""]]
   UseQueue: !Not [!Equals [!Ref QueueArn, ""]]
 
 Resources:
@@ -140,6 +145,7 @@ Resources:
           AGENT_SIGV4_SERVICE: !Ref AgentSigv4Service
           AGENT_SIGV4_REGION: !Ref AgentSigv4Region
           PAUSED_RUN_BUCKET: !Ref PausedRunBucket
+          FILE_BUCKET: !Ref FileBucket
       Policies:
         - Statement:
             # Bolt acks each event within Slack's 3-second window and
@@ -166,6 +172,25 @@ Resources:
                   - s3:PutObject
                   - s3:GetObject
                 Resource: !Sub arn:${AWS::Partition}:s3:::${PausedRunBucket}/paused-runs/*
+              - !Ref AWS::NoValue
+            - !If
+              - UseFileBucket
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${FileBucket}/slack-files/*
+              - !Ref AWS::NoValue
+            # Without it, S3 answers a file not kept yet with AccessDenied
+            # rather than NoSuchKey, and the function logs it as a failure.
+            - !If
+              - UseFileBucket
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${FileBucket}
+                Condition:
+                  StringLike:
+                    s3:prefix: slack-files/*
               - !Ref AWS::NoValue
             - !If
               - UseQueue
