@@ -19,7 +19,7 @@ dependencies = [
     # Bolt's AsyncApp imports aiohttp at module load (its async web server).
     "aiohttp==3.14.5",
     # invoke_agent_runtime (AgentCore Runtime) is called through boto3.
-    "boto3==1.44.17",
+    "boto3==1.44.18",
     # Streams the reply, marks the post being worked on, and drops the
     # oldest turns when a conversation is resent.
     "cobito==0.15.1",
