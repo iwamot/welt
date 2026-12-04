@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from itertools import product
 
 import pytest
@@ -13,7 +12,6 @@ from app.agent_logic import (
     classify_refusal,
     is_harness_arn,
     parse_arn_region,
-    parse_gateway_region,
     split_endpoint_arn,
 )
 
@@ -104,24 +102,25 @@ _RUNTIME_ARN = (
 
 
 def test_an_endpoint_arn_splits_into_the_resource_and_the_endpoint():
-    resources = (_HARNESS_ARN, _RUNTIME_ARN, "harness/short", "")
-    separators = ("/harness-endpoint/", "/runtime-endpoint/")
-    for resource, separator, endpoint in product(
-        resources, separators, ("DEFAULT", "prod_1", "")
-    ):
-        arn = f"{resource}{separator}{endpoint}"
+    resources = (_RUNTIME_ARN, "runtime/short", "")
+    for resource, endpoint in product(resources, ("DEFAULT", "prod_1", "")):
+        arn = f"{resource}/runtime-endpoint/{endpoint}"
         if endpoint:
             assert split_endpoint_arn(arn) == (resource, endpoint)
         else:
             # Naming no endpoint is not naming an empty one.
             assert split_endpoint_arn(arn) == (arn, None)
-        # The endpoint does not change which invoke API the resource takes.
-        assert is_harness_arn(arn) == is_harness_arn(resource)
-    for resource in resources:
+    for resource in (*resources, _HARNESS_ARN):
         assert split_endpoint_arn(resource) == (resource, None)
+    # A harness's endpoint is no Runtime endpoint.
+    harness_endpoint = f"{_HARNESS_ARN}/harness-endpoint/DEFAULT"
+    assert split_endpoint_arn(harness_endpoint) == (harness_endpoint, None)
+    # A harness ARN names a harness with or without its endpoint, so the
+    # boot refuses both.
+    assert is_harness_arn(harness_endpoint)
 
 
-def test_session_ids_fit_both_invoke_apis_and_keep_threads_apart():
+def test_session_ids_fit_invoke_agent_runtime_and_keep_threads_apart():
     keys = list(
         product(
             (None, "T0123456789", "T1", "E0ABCDEFGHIJ"),
@@ -134,38 +133,10 @@ def test_session_ids_fit_both_invoke_apis_and_keep_threads_apart():
         result = build_runtime_session_id(
             team_id=team_id, channel_id=channel_id, thread_ts=thread_ts
         )
-        assert re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-_]*", result), result
-        assert 33 <= len(result) <= 100, result
+        assert 33 <= len(result) <= 256, result
         results.add(result)
     # One thread is one conversation, and no two threads share one.
     assert len(results) == len(keys)
-
-
-@pytest.mark.parametrize(
-    ("url", "region"),
-    [
-        (
-            "https://my-gateway.gateway.bedrock-agentcore.ap-northeast-1.amazonaws.com/agent",
-            "ap-northeast-1",
-        ),
-        (
-            "https://my-gateway.gateway.bedrock-agentcore.cn-north-1.amazonaws.com.cn/agent/",
-            "cn-north-1",
-        ),
-        (
-            "http://my-gateway.gateway.bedrock-agentcore.us-west-2.amazonaws.com/agent",
-            None,
-        ),
-        ("https://example.com/agent", None),
-        ("https:///agent", None),
-        (
-            "https://my-gateway.gateway.bedrock-agentcore.us-west-2.amazonaws.com.example.com/agent",
-            None,
-        ),
-    ],
-)
-def test_gateway_signing_region_comes_from_its_aws_endpoint(url, region):
-    assert parse_gateway_region(url) == region
 
 
 def test_a_turn_on_nobodys_behalf_names_no_user():

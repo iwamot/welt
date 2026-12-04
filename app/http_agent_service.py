@@ -22,7 +22,7 @@ from botocore.retries.standard import (
 
 
 class HttpAgentClient:
-    """POST Welt's wire payload to an agent's URL.
+    """POST Welt's AG-UI run to an agent's URL.
 
     Credential refresh, SigV4, HTTP streaming, error parsing, and the standard
     retry policy come from botocore. Retries stop once the stream is returned,
@@ -50,7 +50,7 @@ class HttpAgentClient:
         self._url = url.rstrip("/") + "/invocations"
         self._http = URLLib3Session(timeout=60)
         # A Gateway forwards Runtime's HTTP response unchanged, and an agent
-        # served elsewhere speaks the same wire. The error shape and the
+        # served elsewhere answers the same way. The error shape and the
         # retryable session-conflict error come from the Runtime model.
         self._operation = session.get_service_model(
             "bedrock-agentcore"

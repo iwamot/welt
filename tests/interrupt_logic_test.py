@@ -21,10 +21,8 @@ from app.interrupt_logic import (
     build_collection_metadata,
     build_fallback_text,
     build_interrupt_blocks,
-    build_interrupt_responses,
     derive_interrupt_prompt,
     fits_metadata,
-    has_open_question,
     has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
@@ -507,18 +505,24 @@ def test_initial_state_and_metadata_wrap():
         Interrupt(id="i-2", name="b", reason=None),
     ]
 
-    state = initial_collection_state(interrupts)
+    state = initial_collection_state(interrupts, agui_thread_id="t")
 
-    assert state == CollectionState(pending=("i-1", "i-2"), answers={})
+    assert state == CollectionState(
+        pending=("i-1", "i-2"), answers={}, agui_thread_id="t"
+    )
     assert build_collection_metadata(state) == {
         "event_type": METADATA_EVENT_TYPE,
-        "event_payload": {"pending": ["i-1", "i-2"], "answers": {}},
+        "event_payload": {
+            "agui_thread_id": "t",
+            "pending": ["i-1", "i-2"],
+            "answers": {},
+        },
     }
 
 
 def test_the_ag_ui_thread_survives_the_message_and_the_answers():
     interrupts = [Interrupt(id="i-1", name="a", reason=None)]
-    for thread_id in (None, "thread-1"):
+    for thread_id in ("thread-1", "日本"):
         state = initial_collection_state(interrupts, agui_thread_id=thread_id)
         answered = record_answer(
             state, interrupt_id="i-1", value=True, source="option", user_id="U1"
@@ -564,38 +568,6 @@ def _call(call_id: str, token: str = "") -> dict:
         "function": {"name": "delete_file", "arguments": "{}"},
         "metadata": {"ag-ui": {"heldCall": token}},
     }
-
-
-def test_only_an_unanswered_question_of_the_thread_is_open():
-    interrupts = [Interrupt(id=i, name="a", reason=None) for i in ("i-1", "i-2")]
-    asked = initial_collection_state(interrupts, agui_thread_id="thread-1")
-    half = record_answer(
-        asked, interrupt_id="i-1", value=True, source="option", user_id="U1"
-    )
-    assert half is not None
-    full = record_answer(
-        half, interrupt_id="i-2", value=True, source="option", user_id="U1"
-    )
-    assert full is not None
-    over_the_wire = initial_collection_state(interrupts)
-
-    def reply(state: CollectionState, user: str = "UBOT") -> dict:
-        return {"user": user, "metadata": build_collection_metadata(state)}
-
-    for replies, expected in (
-        ([], False),
-        ([{"user": "U1", "text": "hi"}], False),
-        ([reply(asked)], True),
-        ([reply(half), {"user": "U1", "text": "hi"}], True),
-        ([reply(full)], False),
-        ([reply(full), reply(asked)], True),
-        ([reply(over_the_wire)], False),
-        ([reply(asked, user="UOTHER")], False),
-    ):
-        for thread_id, matches in (("thread-1", True), ("thread-2", False)):
-            assert has_open_question(
-                replies, bot_user_id="UBOT", agui_thread_id=thread_id
-            ) is (expected and matches)
 
 
 def test_a_state_says_where_its_messages_are_kept():
@@ -695,7 +667,9 @@ def test_held_messages_are_kept_as_far_as_the_metadata_has_room():
 
 def test_metadata_carries_only_json_types():
     state = CollectionState(
-        pending=("i-1",), answers={"i-1": Answer(value="y", source="option", user="U1")}
+        pending=("i-1",),
+        answers={"i-1": Answer(value="y", source="option", user="U1")},
+        agui_thread_id="t",
     )
 
     payload = build_collection_metadata(state)["event_payload"]
@@ -703,11 +677,12 @@ def test_metadata_carries_only_json_types():
     assert payload == {
         "pending": ["i-1"],
         "answers": {"i-1": {"value": "y", "source": "option", "user": "U1"}},
+        "agui_thread_id": "t",
     }
 
 
 def test_collection_state_rejects_foreign_or_broken_messages():
-    intact = {"pending": ["i-1"], "answers": {}}
+    intact = {"agui_thread_id": "t", "pending": ["i-1"], "answers": {}}
     broken = [
         "not a dict",
         {},
@@ -717,39 +692,61 @@ def test_collection_state_rejects_foreign_or_broken_messages():
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"answers": {}},
+                "event_payload": {"agui_thread_id": "t", "answers": {}},
             }
         },
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": [], "answers": {}},
+                "event_payload": {"agui_thread_id": "t", "pending": [], "answers": {}},
             }
         },
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": "i-1", "answers": {}},
+                "event_payload": {
+                    "agui_thread_id": "t",
+                    "pending": "i-1",
+                    "answers": {},
+                },
             }
         },
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": [1], "answers": {}},
+                "event_payload": {"agui_thread_id": "t", "pending": [1], "answers": {}},
             }
         },
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": [""], "answers": {}},
+                "event_payload": {
+                    "agui_thread_id": "t",
+                    "pending": [""],
+                    "answers": {},
+                },
             }
         },
         {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": ["i-1"], "answers": "x"},
+                "event_payload": {
+                    "agui_thread_id": "t",
+                    "pending": ["i-1"],
+                    "answers": "x",
+                },
             }
         },
+    ]
+    # A question an earlier release asked over the welt-io wire carries no
+    # AG-UI thread to answer on.
+    broken += [
+        {"metadata": {"event_type": METADATA_EVENT_TYPE, "event_payload": payload}}
+        for payload in (
+            {"pending": ["i-1"], "answers": {}},
+            {"agui_thread_id": "", "pending": ["i-1"], "answers": {}},
+            {"agui_thread_id": 1, "pending": ["i-1"], "answers": {}},
+        )
     ]
 
     for message in broken:
@@ -770,13 +767,19 @@ def test_a_mangled_answer_is_dropped_leaving_its_question_pending():
         message = {
             "metadata": {
                 "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"pending": ["i-1"], "answers": {"i-1": answer}},
+                "event_payload": {
+                    "agui_thread_id": "t",
+                    "pending": ["i-1"],
+                    "answers": {"i-1": answer},
+                },
             }
         }
 
         state = parse_collection_state(message)
 
-        assert state == CollectionState(pending=("i-1",), answers={}), answer
+        assert state == CollectionState(
+            pending=("i-1",), answers={}, agui_thread_id="t"
+        ), answer
         assert is_fully_answered(state) is False
 
 
@@ -785,6 +788,7 @@ def test_an_answer_under_a_non_string_id_is_dropped():
         "metadata": {
             "event_type": METADATA_EVENT_TYPE,
             "event_payload": {
+                "agui_thread_id": "t",
                 "pending": ["i-1"],
                 "answers": {1: {"value": "y", "source": "option", "user": "U1"}},
             },
@@ -792,13 +796,15 @@ def test_an_answer_under_a_non_string_id_is_dropped():
     }
 
     assert parse_collection_state(message) == CollectionState(
-        pending=("i-1",), answers={}
+        pending=("i-1",), answers={}, agui_thread_id="t"
     )
 
 
 def test_record_answer_overwrites_an_earlier_answer():
     state = CollectionState(
-        pending=("i-1",), answers={"i-1": Answer(value="y", source="option", user="U1")}
+        pending=("i-1",),
+        answers={"i-1": Answer(value="y", source="option", user="U1")},
+        agui_thread_id="t",
     )
 
     updated = record_answer(
@@ -814,7 +820,7 @@ def test_record_answer_overwrites_an_earlier_answer():
 
 
 def test_record_answer_rejects_an_unknown_interrupt():
-    state = CollectionState(pending=("i-1",), answers={})
+    state = CollectionState(pending=("i-1",), answers={}, agui_thread_id="t")
 
     assert (
         record_answer(
@@ -910,11 +916,11 @@ def test_every_answer_given_is_the_answer_the_agent_gets():
                     message = {
                         "blocks": blocks,
                         "metadata": build_collection_metadata(
-                            initial_collection_state(interrupts)
+                            initial_collection_state(interrupts, agui_thread_id="t")
                         ),
                     }
-                    expected: dict[str, dict] = {}
-                    recorded = initial_collection_state(interrupts)
+                    expected: dict[str, object] = {}
+                    recorded = initial_collection_state(interrupts, agui_thread_id="t")
                     for step, question in enumerate(order):
                         source, value = answer_sets[question][choices[question]]
                         action = _press(
@@ -938,7 +944,7 @@ def test_every_answer_given_is_the_answer_the_agent_gets():
                         )
                         assert state == before
                         assert updated is not None
-                        expected[iid] = {"value": value, "source": source}
+                        expected[iid] = value
 
                         replaced = replace_answered_blocks(
                             message["blocks"],
@@ -961,9 +967,9 @@ def test_every_answer_given_is_the_answer_the_agent_gets():
                     state = parse_collection_state(message)
                     assert state == recorded
                     assert state is not None
-                    responses = build_interrupt_responses(state)
-                    assert responses == expected
-                    assert list(responses) == list(ids[:count])
+                    answers = build_agui_answers(state)
+                    assert answers == expected
+                    assert list(answers) == list(ids[:count])
 
 
 def _press_ids(blocks: list) -> set[str]:

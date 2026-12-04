@@ -1,15 +1,8 @@
-"""Pure logic for building the Converse-shaped request payload.
+"""Pure logic for reading a Slack thread as a conversation.
 
-Welt sends Bedrock Converse-shaped messages (JSON-safe) to the agent, which
-feeds them to its framework. Image / document / video blocks carry base64 in
-the `bytes` slot (JSON cannot carry raw bytes), so the agent decodes them
-back to bytes before handing the messages on.
-
-When the agent keeps the conversation history itself — always the case for
-a managed harness (stored under the runtimeSessionId), opt-in for a Runtime
-agent via AGENT_MANAGES_HISTORY — Welt sends only the messages the agent has
-not seen yet (`keep_messages_after_last_assistant`) instead of the whole
-thread.
+Welt reads the thread into Bedrock Converse-shaped messages (JSON-safe),
+which `agui_logic` turns into the AG-UI request. Image / document / video
+blocks carry base64 in the `bytes` slot, as AG-UI's data sources do.
 """
 
 from __future__ import annotations
@@ -278,40 +271,6 @@ def _reply_to_message(
     }
 
 
-def _is_assistant_reply(reply: dict, bot_user_id: str | None) -> bool:
-    """Tell whether a reply is one of Welt's own, with something in it."""
-    return is_bot_reply(reply, bot_user_id) and bool(
-        build_reply_text(reply, bot_user_id=bot_user_id)
-    )
-
-
-def keep_replies_after_last_bot_reply(
-    replies: list[dict], *, bot_user_id: str | None
-) -> list[dict]:
-    """
-    Keep the replies that follow Welt's own last reply.
-
-    The reply-level twin of `keep_messages_after_last_assistant`, deciding
-    the same cut before the messages exist — and before the files they
-    carry have been downloaded. It reads a reply as one of Welt's through
-    the same test `build_messages` applies, so the two agree by
-    construction rather than by resemblance.
-
-    Args:
-        replies (list[dict]): Slack replies in chronological order.
-        bot_user_id (str | None): The bot's own user ID.
-
-    Returns:
-        list[dict]: The replies after the last of Welt's own, or all of
-            them when it has not replied in this thread yet.
-    """
-    kept = _drop_trailing_bot_replies(replies, bot_user_id)
-    for index in range(len(kept) - 1, -1, -1):
-        if _is_assistant_reply(kept[index], bot_user_id):
-            return kept[index + 1 :]
-    return kept
-
-
 def _file_blocks_of(
     reply: dict, file_blocks_by_id: dict[str, ContentBlock]
 ) -> tuple[list[ContentBlock], list[ContentBlock]]:
@@ -334,28 +293,6 @@ def _file_blocks_of(
         else:
             media_blocks.append(block)
     return document_blocks, media_blocks
-
-
-def keep_messages_after_last_assistant(messages: list[Message]) -> list[Message]:
-    """
-    Keep the messages that follow the conversation's last assistant reply.
-
-    An agent that manages its own history (a harness, or a Runtime agent
-    with AGENT_MANAGES_HISTORY) already holds the earlier turns, so
-    re-sending the whole thread would duplicate them. The messages after
-    Welt's own last reply are exactly the ones the agent has not seen yet
-    (the whole thread on the first invocation).
-
-    Args:
-        messages (list[Message]): The conversation as Converse-shaped messages.
-
-    Returns:
-        list[Message]: The trailing messages after the last assistant one.
-    """
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index]["role"] == "assistant":
-            return messages[index + 1 :]
-    return messages
 
 
 def build_file_block(selection: FileToFetch, data_base64: str) -> ContentBlock:

@@ -6,7 +6,8 @@ thread: per interrupt a body derived from its reason plus one button per
 option, with the collection state (which interrupts are pending, which are
 answered) kept in the message's own metadata so Welt stays stateless. A
 button press records an answer into that state; once every pending interrupt
-is answered, the recorded answers become the resume payload.
+is answered, the recorded answers resume the run on the AG-UI thread the
+questions were asked on.
 
 The reason contract: a reason shaped like `{"message": str, ...}` renders as
 its message with the widgets its remaining keys ask for. `approve` and
@@ -141,7 +142,7 @@ DEFAULT_OPTIONS = (
 
 # The same two buttons under the names a reason declares them by. A
 # reason asking for one takes this rendering unless it says otherwise,
-# which is what lets an adapter ask for approval without deciding how
+# which is what lets an agent ask for approval without deciding how
 # approval is worded.
 _DECISION_DEFAULTS = {
     "approve": DEFAULT_OPTIONS[0],
@@ -266,7 +267,7 @@ def _parse_decision(spec: object, default: InterruptOption) -> InterruptOption |
 
     The value it answers with is Welt's, not the reason's: these are the
     buttons an agent asks for when the decision is approval, so the answer
-    is the same `true` / `false` the default buttons send and no adapter
+    is the same `true` / `false` the default buttons send and no agent
     has to invent a vocabulary for it. What the reason may say is how the
     button looks, and saying nothing takes Welt's wording.
 
@@ -381,7 +382,7 @@ def _fenced_json(reason: object, text_limit: int) -> str:
 
     Args:
         reason (object): The interrupt's reason; guaranteed JSON-native,
-            since it was decoded from the JSON wire.
+            since it was decoded from the agent's JSON events.
         text_limit (int): The body's character budget, fence included.
 
     Returns:
@@ -585,8 +586,8 @@ class CollectionState:
     pending: tuple[str, ...]
     answers: Mapping[str, Answer]
     # The AG-UI thread the questions were asked on, which is where the
-    # answers go; None for questions asked over Welt's own wire.
-    agui_thread_id: str | None = None
+    # answers go.
+    agui_thread_id: str
     # The messages held from that run, to send back with the answers.
     agui_messages: tuple[dict, ...] = ()
     # Where they are kept instead, when they do not fit the metadata.
@@ -598,7 +599,7 @@ class CollectionState:
 def initial_collection_state(
     interrupts: Sequence[Interrupt],
     *,
-    agui_thread_id: str | None = None,
+    agui_thread_id: str,
     agui_messages: tuple[dict, ...] = (),
 ) -> CollectionState:
     """
@@ -606,8 +607,7 @@ def initial_collection_state(
 
     Args:
         interrupts (Sequence[Interrupt]): The interrupts of one stop.
-        agui_thread_id (str | None): The AG-UI thread they were asked on;
-            None over Welt's own wire.
+        agui_thread_id (str): The AG-UI thread they were asked on.
         agui_messages (tuple[dict, ...]): The messages held from that run.
 
     Returns:
@@ -624,32 +624,6 @@ def initial_collection_state(
             if interrupt.answer_field is not None
         },
     )
-
-
-def has_open_question(
-    replies: Sequence[dict], *, bot_user_id: str | None, agui_thread_id: str
-) -> bool:
-    """
-    Tell whether an AG-UI thread waits for an answer in this Slack thread.
-
-    Args:
-        replies (Sequence[dict]): The thread's replies, with their metadata.
-        bot_user_id (str | None): Welt's own user ID.
-        agui_thread_id (str): The AG-UI thread.
-
-    Returns:
-        bool: True when a question Welt posted for that thread has no answer.
-    """
-    for reply in replies:
-        state = parse_collection_state(reply)
-        if (
-            state is not None
-            and reply.get("user") == bot_user_id
-            and state.agui_thread_id == agui_thread_id
-            and not is_fully_answered(state)
-        ):
-            return True
-    return False
 
 
 def build_agui_answers(state: CollectionState) -> dict[str, object]:
@@ -793,11 +767,7 @@ def _collection_metadata(state: CollectionState) -> dict:
                 }
                 for interrupt_id, answer in state.answers.items()
             },
-            **(
-                {}
-                if state.agui_thread_id is None
-                else {"agui_thread_id": state.agui_thread_id}
-            ),
+            "agui_thread_id": state.agui_thread_id,
             **(
                 {}
                 if state.agui_messages_key is None
@@ -831,7 +801,9 @@ def parse_collection_state(message: object) -> CollectionState | None:
 
     Returns:
         CollectionState | None: The validated state, or None when the
-            message carries no intact welt_interrupt metadata.
+            message carries no intact welt_interrupt metadata. Questions
+            asked before Welt spoke AG-UI only name no AG-UI thread, and
+            have nowhere to send their answers, so they read as None too.
     """
     if not isinstance(message, dict):
         return None
@@ -845,7 +817,10 @@ def parse_collection_state(message: object) -> CollectionState | None:
         return None
     pending = state.get("pending")
     answers = state.get("answers")
+    agui_thread_id = state.get("agui_thread_id")
     if not isinstance(pending, list) or not pending:
+        return None
+    if not isinstance(agui_thread_id, str) or not agui_thread_id:
         return None
     pending_ids = tuple(
         interrupt_id
@@ -859,7 +834,7 @@ def parse_collection_state(message: object) -> CollectionState | None:
     return CollectionState(
         pending=pending_ids,
         answers=_parsed_answers(answers),
-        agui_thread_id=state.get("agui_thread_id"),
+        agui_thread_id=agui_thread_id,
         agui_messages=tuple(state.get("agui_messages", ())),
         agui_messages_key=state.get("agui_messages_key"),
         agui_answer_fields=state.get("agui_answer_fields", {}),
@@ -942,40 +917,6 @@ def is_fully_answered(state: CollectionState) -> bool:
         bool: True when the collected answers cover all pending ids.
     """
     return all(interrupt_id in state.answers for interrupt_id in state.pending)
-
-
-def build_interrupt_responses(state: CollectionState) -> dict:
-    """
-    Build the resume payload's `interrupt_responses` from a full state.
-
-    A mapping of interrupt id to the answer and the widget that produced
-    it — Welt's own vocabulary, deliberately framework-neutral; turning it
-    into a framework's resume input is the agent-side adapter's job.
-
-    The widget travels because only the listener that received the answer
-    can tell a press from typed text, and an adapter that has to guess
-    guesses from the value: a human who types what an option declared is
-    otherwise indistinguishable from one who pressed it.
-
-    Args:
-        state (CollectionState): The collection state, which
-            `is_fully_answered` must have accepted: the wire carries a
-            resume only once every question has an answer.
-
-    Returns:
-        dict: The answer per interrupt id, in pending order, each carrying
-            its `value` and its `source`.
-
-    Raises:
-        KeyError: If a pending interrupt has no answer yet.
-    """
-    return {
-        interrupt_id: {
-            "value": state.answers[interrupt_id].value,
-            "source": state.answers[interrupt_id].source,
-        }
-        for interrupt_id in state.pending
-    }
 
 
 # The per-widget block_id suffixes of build_interrupt_blocks, named after

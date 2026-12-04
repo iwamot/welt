@@ -17,8 +17,6 @@ from app.converse_logic import (
     build_image_block,
     build_messages,
     build_video_block,
-    keep_messages_after_last_assistant,
-    keep_replies_after_last_bot_reply,
     sanitize_document_name,
 )
 
@@ -88,20 +86,6 @@ def test_the_opening_of_a_request_from_outside_slack_is_a_user_message():
         {"role": "user", "content": [{"text": "**Open issues**"}]},
         {"role": "user", "content": [{"text": "Summarize the open issues."}]},
     ]
-
-
-def test_an_opening_is_not_where_an_agent_with_its_own_history_left_off():
-    replies = [
-        {"user": "U0AAA", "text": "question"},
-        {"user": "U0WELT", "text": "answer"},
-        {"user": "U0AAA", "text": "among ourselves"},
-        OPENING,
-        {"text": "Summarize the open issues."},
-    ]
-
-    kept = keep_replies_after_last_bot_reply(replies, bot_user_id="U0WELT")
-
-    assert kept == replies[2:]
 
 
 def test_a_mention_only_reply_is_the_mention_it_was():
@@ -938,66 +922,6 @@ def test_document_names_are_unique_without_changing_attachment_contents():
                     )
                 assert result == expected
                 assert (replies, blocks) == before
-
-
-# --- history cuts ------------------------------------------------------------
-
-
-def test_message_history_is_exactly_the_suffix_after_the_last_assistant():
-    for size in range(7):
-        for roles in product(("user", "assistant"), repeat=size):
-            messages: list[Message] = [
-                {
-                    "role": "assistant" if role == "assistant" else "user",
-                    "content": [{"text": f"message {i}"}],
-                }
-                for i, role in enumerate(roles)
-            ]
-            before = deepcopy(messages)
-            cut = max(
-                (i + 1 for i, role in enumerate(roles) if role == "assistant"),
-                default=0,
-            )
-            assert keep_messages_after_last_assistant(messages) == messages[cut:]
-            assert messages == before
-
-
-def test_reply_history_cut_preserves_unseen_turns_before_or_after_conversion():
-    # The tags say independently which replies count as an answer. Empty bot
-    # posts do not; a named file does, even without text or downloaded bytes.
-    kinds = (
-        ({"user": "U0AAA", "text": "first"}, False),
-        ({"user": "U0BBB", "text": "third"}, False),
-        ({"user": "U0WELT", "text": "answer"}, True),
-        ({"user": "U0WELT", "text": "   "}, False),
-        ({"user": "U0WELT", "text": "", "blocks": [{"type": "file"}]}, False),
-        (
-            {
-                "user": "U0WELT",
-                "text": "",
-                "files": [{"id": "F1", "name": "chart.png"}],
-            },
-            True,
-        ),
-    )
-    for size in range(5):
-        for middle in product(kinds, repeat=size):
-            # Real threads have a user's opener; keep a user's pending turn so
-            # trimming surrounding bot posts cannot mask the cut being tested.
-            tagged = (kinds[0], *middle, kinds[1])
-            replies = [
-                deepcopy(reply) | {"ts": str(i)} for i, (reply, _) in enumerate(tagged)
-            ]
-            before = deepcopy(replies)
-            cut = max(
-                (i + 1 for i, (_, answer) in enumerate(tagged) if answer), default=0
-            )
-            kept = keep_replies_after_last_bot_reply(replies, bot_user_id="U0WELT")
-            assert kept == replies[cut:], tagged
-            assert _build(kept) == keep_messages_after_last_assistant(
-                _build(replies)
-            ), tagged
-            assert replies == before
 
 
 # --- names ------------------------------------------------------------------

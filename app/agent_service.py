@@ -1,13 +1,10 @@
 """I/O for invoking the agent and streaming its reply.
 
 The invoke paths share one render-event surface. A Runtime ARN uses
-`invoke_agent_runtime`, optionally with a Gateway endpoint override; a
-harness ARN uses `invoke_harness`. A Gateway URL without an ARN uses signed
-HTTP to its target's `/invocations` path. With neither configured, plain
-HTTP reaches the AgentCore SDK's local `/invocations` endpoint.
-Runtime, Gateway, and local agents receive `messages` for a conversation
-turn or `interrupt_responses` to resume an interrupted run, or an AG-UI
-`RunAgentInput` for both where the agent speaks AG-UI.
+`invoke_agent_runtime`; AGENT_URL uses HTTP, signed or not, to its
+`/invocations` path. With neither configured, plain HTTP reaches the
+AgentCore SDK's local `/invocations` endpoint. Every path sends an AG-UI
+`RunAgentInput`, for a conversation turn and for a resumed run alike.
 boto3 and http.client are synchronous, so the blocking invoke call and each
 blocking read of the response are pushed to a worker thread to keep the
 event loop free. A reply is not always read to its end — an error event, or
@@ -24,7 +21,7 @@ import asyncio
 import http.client
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 import boto3
@@ -39,24 +36,13 @@ from app.agent_logic import (
     build_qualifier_kwargs,
     build_user_kwargs,
     classify_refusal,
-    is_harness_arn,
 )
 from app.agui_logic import AguiRunReader, build_run_input
-from app.converse_logic import Message, keep_messages_after_last_assistant
+from app.converse_logic import Message
 from app.http_agent_service import HttpAgentClient
-from app.stream_logic import (
-    RenderEvent,
-    harness_final_stop_error,
-    parse_harness_event,
-    parse_sse_data_line,
-    parse_stream_events,
-    split_lines,
-)
+from app.stream_logic import RenderEvent, parse_sse_data_line, split_lines
 
 logger = logging.getLogger(__name__)
-
-# Reads one decoded event of the reply, in the dialect the agent speaks.
-ParseEvent = Callable[[dict], Sequence[RenderEvent]]
 
 
 class AgentSilenceTimeout(Exception):
@@ -114,9 +100,7 @@ LOCAL_AGENT_TIMEOUT = 60
 _LOCAL_READ_SIZE = 65536
 
 
-def init_client(
-    *, region_name: str, gateway_url: str | None = None, gateway_only: bool = False
-) -> None:
+def init_client(*, region_name: str) -> None:
     """
     Create the shared bedrock-agentcore client.
 
@@ -126,30 +110,17 @@ def init_client(
     never races between worker threads.
 
     Args:
-        region_name (str): The signing region (`Env.agent_region`), derived
-            from the ARN or Gateway URL instead of ambient configuration.
-        gateway_url (str | None): IAM-authenticated Gateway target base URL,
-            or None to invoke Runtime directly.
-        gateway_only (bool): Whether no ARN is configured, selecting signed
-            HTTP instead of the Runtime SDK's endpoint-override mode.
+        region_name (str): The Runtime's region (`Env.agent_region`), taken
+            from the ARN instead of ambient configuration.
 
     Returns:
         None
     """
     global _client, _http_client
-    _client = None
     _http_client = None
-    if gateway_only and gateway_url is not None:
-        _http_client = HttpAgentClient(
-            url=gateway_url, signing=("bedrock-agentcore", region_name)
-        )
-    else:
-        _client = boto3.client(
-            "bedrock-agentcore",
-            region_name=region_name,
-            endpoint_url=gateway_url,
-            config=_CLIENT_CONFIG,
-        )
+    _client = boto3.client(
+        "bedrock-agentcore", region_name=region_name, config=_CLIENT_CONFIG
+    )
 
 
 def init_url_client(*, url: str, signing: tuple[str, str] | None) -> None:
@@ -180,7 +151,7 @@ def log_local_mode() -> None:
     """
     Announce local mode, once at startup.
 
-    Local mode's counterpart to `init_client`: with no ARN, Gateway URL or
+    Local mode's counterpart to `init_client`: with neither AGENT_ARN nor
     AGENT_URL configured, this log line names the local target. The agent
     may start, stop, or be swapped while Welt runs, and an unreachable one
     surfaces as a failed reply.
@@ -189,7 +160,7 @@ def log_local_mode() -> None:
         None
     """
     logger.info(
-        "AGENT_ARN, AGENT_GATEWAY_URL and AGENT_URL are not set — invoking the local agent at %s",
+        "AGENT_ARN and AGENT_URL are not set — invoking the local agent at %s",
         LOCAL_AGENT_URL,
     )
 
@@ -201,29 +172,22 @@ def stream_agent_events(
     messages: list[Message],
     session_id: str,
     user_id: str | None,
-    agent_manages_history: bool,
-    agui_thread_id: str | None = None,
+    thread_id: str,
     last_is_posted: bool = True,
 ) -> AsyncIterator[RenderEvent]:
     """
     Invoke the agent and stream render events parsed from its reply.
 
     Args:
-        agent_arn (str | None): The ARN of the AgentCore Runtime agent or
-            managed harness to invoke, or None for an agent addressed by URL
-            (a Gateway's or AGENT_URL) or for local mode.
-        agent_qualifier (str | None): The endpoint to invoke on that target
+        agent_arn (str | None): The ARN of the AgentCore Runtime agent to
+            invoke, or None for an agent at AGENT_URL or for local mode.
+        agent_qualifier (str | None): The endpoint to invoke on that Runtime
             (`Env.agent_qualifier`), or None for the DEFAULT endpoint.
         messages (list[Message]): The conversation, Converse-shaped.
         session_id (str): The runtimeSessionId (Slack thread/DM key).
         user_id (str | None): The runtimeUserId (verified Slack identity),
             or None for a turn on nobody's behalf.
-        agent_manages_history (bool): Whether the agent keeps the
-            conversation history itself (`Env.agent_manages_history`). If
-            so, only the messages it has not seen yet are sent — re-sending
-            the whole thread would duplicate its stored history.
-        agui_thread_id (str | None): The AG-UI thread to run on, for an
-            agent that speaks AG-UI; None for Welt's own wire.
+        thread_id (str): The AG-UI thread to run on (`build_thread_id`).
         last_is_posted (bool): Whether the last message is in the thread, as
             a queued request is not.
 
@@ -231,87 +195,24 @@ def stream_agent_events(
         AsyncIterator[RenderEvent]: Text deltas, tool-use indicators, and
             stream errors.
     """
-    if agent_manages_history:
-        messages = keep_messages_after_last_assistant(messages)
-    if agent_arn is not None and is_harness_arn(agent_arn):
-        return _name_failures(
-            _stream_harness_events(
-                harness_arn=agent_arn,
-                qualifier=agent_qualifier,
-                messages=messages,
-                session_id=session_id,
-                user_id=user_id,
-            )
-        )
-    if agui_thread_id is None:
-        payload: dict = {"messages": messages}
-        parse: ParseEvent = parse_stream_events
-    else:
-        run_id = str(uuid4())
-        payload = build_run_input(
-            messages,
-            thread_id=agui_thread_id,
-            run_id=run_id,
-            # A thread that outlives the turn already holds messages, so
-            # these are named after the run instead.
-            message_id_prefix=run_id if agent_manages_history else agui_thread_id,
-        )
-        ids = [message["id"] for message in payload["messages"]]
-        # An agent that keeps the history keeps the paused calls in it.
-        parse = AguiRunReader(
-            None if agent_manages_history else (ids if last_is_posted else ids[:-1]),
-            sent_ids=ids,
-        )
+    payload = build_run_input(
+        messages,
+        thread_id=thread_id,
+        run_id=str(uuid4()),
+        message_id_prefix=thread_id,
+    )
+    ids = [message["id"] for message in payload["messages"]]
     return _stream_payload(
         agent_arn=agent_arn,
         agent_qualifier=agent_qualifier,
         payload=payload,
         session_id=session_id,
         user_id=user_id,
-        parse=parse,
+        reader=AguiRunReader(ids if last_is_posted else ids[:-1], sent_ids=ids),
     )
 
 
 def stream_agent_resume_events(
-    *,
-    agent_arn: str | None,
-    agent_qualifier: str | None,
-    interrupt_responses: dict,
-    session_id: str,
-    user_id: str,
-) -> AsyncIterator[RenderEvent]:
-    """
-    Resume an interrupted run with the collected answers.
-
-    Never the harness path: interrupts only ever come from a runtime or
-    local agent, so this is only reached for one (a press on a button left
-    over from an earlier runtime target after AGENT_ARN moved to a harness
-    simply fails, surfacing through the usual reply-failure route).
-
-    Args:
-        agent_arn (str | None): The ARN of the AgentCore Runtime agent to
-            resume, or None for an agent addressed by URL or for local mode.
-        agent_qualifier (str | None): The endpoint the interrupted run was
-            invoked on, so the resume reaches the same agent version.
-        interrupt_responses (dict): The collected answers, one value per
-            interrupt id (`interrupt_logic.build_interrupt_responses`).
-        session_id (str): The runtimeSessionId the interrupted run used.
-        user_id (str): The runtimeUserId (the presser's verified identity).
-
-    Returns:
-        AsyncIterator[RenderEvent]: The resumed reply's render events.
-    """
-    return _stream_payload(
-        agent_arn=agent_arn,
-        agent_qualifier=agent_qualifier,
-        payload={"interrupt_responses": interrupt_responses},
-        session_id=session_id,
-        user_id=user_id,
-        parse=parse_stream_events,
-    )
-
-
-def stream_agui_resume_events(
     *,
     agent_arn: str | None,
     agent_qualifier: str | None,
@@ -321,25 +222,24 @@ def stream_agui_resume_events(
     thread_id: str,
     session_id: str,
     user_id: str,
-    agent_manages_history: bool,
 ) -> AsyncIterator[RenderEvent]:
     """
-    Resume an interrupted AG-UI run with the collected answers.
+    Resume an interrupted run with the collected answers.
 
     AG-UI resumes with a new run on the same thread, which carries the
     conversation as any run does.
 
     Args:
-        agent_arn (str | None): As for `stream_agent_resume_events`.
-        agent_qualifier (str | None): As for `stream_agent_resume_events`.
+        agent_arn (str | None): As for `stream_agent_events`.
+        agent_qualifier (str | None): The endpoint the interrupted run was
+            invoked on, so the resume reaches the same agent version.
         messages (list[Message]): The conversation the interrupted run was
-            given, or none of it for an agent that keeps the history itself.
+            given.
         held (Sequence[dict]): The messages held from that run.
         answers (Mapping[str, object]): The answer per interrupt id.
         thread_id (str): The AG-UI thread the questions were asked on.
         session_id (str): The runtimeSessionId the interrupted run used.
         user_id (str): The runtimeUserId (the presser's verified identity).
-        agent_manages_history (bool): Whether the agent keeps the history.
 
     Returns:
         AsyncIterator[RenderEvent]: The resumed reply's render events.
@@ -361,10 +261,8 @@ def stream_agui_resume_events(
         user_id=user_id,
         # A run that stops again shows what was held before as well, and it
         # is held again with the rest.
-        parse=AguiRunReader(
-            None
-            if agent_manages_history
-            else [message["id"] for message in from_thread],
+        reader=AguiRunReader(
+            [message["id"] for message in from_thread],
             sent_ids=[message["id"] for message in payload["messages"]],
         ),
     )
@@ -377,16 +275,16 @@ def _stream_payload(
     payload: dict,
     session_id: str,
     user_id: str | None,
-    parse: ParseEvent,
+    reader: AguiRunReader,
 ) -> AsyncIterator[RenderEvent]:
     """Send a payload to wherever the agent is, and stream what it replies."""
     if agent_arn is None and _http_client is not None:
         events = _stream_http_events(
-            payload=payload, session_id=session_id, user_id=user_id, parse=parse
+            payload=payload, session_id=session_id, user_id=user_id, reader=reader
         )
     elif agent_arn is None:
         events = _stream_local_events(
-            payload=payload, session_id=session_id, parse=parse
+            payload=payload, session_id=session_id, reader=reader
         )
     else:
         events = _stream_runtime_events(
@@ -395,7 +293,7 @@ def _stream_payload(
             payload=payload,
             session_id=session_id,
             user_id=user_id,
-            parse=parse,
+            reader=reader,
         )
     return _name_failures(events)
 
@@ -438,7 +336,7 @@ async def _stream_runtime_events(
     payload: dict,
     session_id: str,
     user_id: str | None,
-    parse: ParseEvent,
+    reader: AguiRunReader,
 ) -> AsyncIterator[RenderEvent]:
     payload_bytes = json.dumps(payload).encode("utf-8")
 
@@ -457,14 +355,14 @@ async def _stream_runtime_events(
     stream = response["response"]
     try:
         lines: Iterator[bytes] = stream.iter_lines()
-        async for render_event in _render_events_from_sse_lines(lines, parse):
+        async for render_event in _render_events_from_sse_lines(lines, reader):
             yield render_event
     finally:
         stream.close()
 
 
 async def _stream_http_events(
-    *, payload: dict, session_id: str, user_id: str | None, parse: ParseEvent
+    *, payload: dict, session_id: str, user_id: str | None, reader: AguiRunReader
 ) -> AsyncIterator[RenderEvent]:
     if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
@@ -472,14 +370,14 @@ async def _stream_http_events(
         _http_client.invoke, payload=payload, session_id=session_id, user_id=user_id
     )
     try:
-        async for event in _render_events_from_sse_lines(stream.iter_lines(), parse):
+        async for event in _render_events_from_sse_lines(stream.iter_lines(), reader):
             yield event
     finally:
         stream.close()
 
 
 async def _stream_local_events(
-    *, payload: dict, session_id: str, parse: ParseEvent
+    *, payload: dict, session_id: str, reader: AguiRunReader
 ) -> AsyncIterator[RenderEvent]:
     connection = http.client.HTTPConnection(
         LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
@@ -519,7 +417,7 @@ async def _stream_local_events(
         # no one. read1 raises IncompleteRead there instead.
         chunks = iter(lambda: response.read1(_LOCAL_READ_SIZE), b"")
         async for render_event in _render_events_from_sse_lines(
-            split_lines(chunks), parse
+            split_lines(chunks), reader
         ):
             yield render_event
     finally:
@@ -527,7 +425,7 @@ async def _stream_local_events(
 
 
 async def _render_events_from_sse_lines(
-    lines: Iterator[bytes], parse: ParseEvent
+    lines: Iterator[bytes], reader: AguiRunReader
 ) -> AsyncIterator[RenderEvent]:
     async for line in _iterate_in_thread(lines):
         decoded_line = line.decode("utf-8")
@@ -539,47 +437,10 @@ async def _render_events_from_sse_lines(
             if decoded_line.strip():
                 logger.debug("Ignoring unparseable SSE line: %.200s", decoded_line)
             continue
-        for render_event in parse(event):
+        for render_event in reader(event):
             yield render_event
-    if isinstance(parse, AguiRunReader):
-        for render_event in parse.end():
-            yield render_event
-
-
-async def _stream_harness_events(
-    *,
-    harness_arn: str,
-    qualifier: str | None,
-    messages: list[Message],
-    session_id: str,
-    user_id: str | None,
-) -> AsyncIterator[RenderEvent]:
-    def invoke() -> dict:
-        return _get_client().invoke_harness(
-            harnessArn=harness_arn,
-            runtimeSessionId=session_id,
-            messages=messages,
-            **build_user_kwargs(user_id),
-            **build_qualifier_kwargs(qualifier),
-        )
-
-    response = await asyncio.to_thread(invoke)
-    stream = response["stream"]
-    last_stop_reason: object = None
-    try:
-        events: Iterator[dict] = iter(stream)
-        async for event in _iterate_in_thread(events):
-            message_stop = event.get("messageStop")
-            if isinstance(message_stop, dict):
-                last_stop_reason = message_stop.get("stopReason")
-            render_event = parse_harness_event(event)
-            if render_event is not None:
-                yield render_event
-    finally:
-        stream.close()
-    stop_error = harness_final_stop_error(last_stop_reason)
-    if stop_error is not None:
-        yield stop_error
+    for render_event in reader.end():
+        yield render_event
 
 
 async def _iterate_in_thread[T](items: Iterator[T]) -> AsyncIterator[T]:

@@ -1,22 +1,17 @@
 """Pure logic for addressing the agent behind an AgentCore invoke call.
 
-This module decides *where* a conversation goes and *as whom*: which invoke
-API the configured ARN selects, the runtimeSessionId that keys the
+This module decides *where* a conversation goes and *as whom*: the Runtime
+and endpoint the configured ARN names, the runtimeSessionId that keys the
 conversation (one Slack thread = one session), and the runtimeUserId that
 carries the verified Slack identity. The request payload lives in
-`converse_logic`, the reply parsing in `stream_logic`.
+`agui_logic`, built from the conversation `converse_logic` reads.
 """
 
 from __future__ import annotations
 
-import re
 from typing import Literal
-from urllib.parse import urlsplit
 
-# runtimeSessionId constraints, taken as the intersection of the two invoke
-# APIs so one session ID format serves both: InvokeAgentRuntime allows 33-256
-# characters with no character-set restriction, InvokeHarness allows 33-100
-# characters matching [a-zA-Z0-9][a-zA-Z0-9-_]*.
+# InvokeAgentRuntime takes a runtimeSessionId of 33 to 256 characters.
 RUNTIME_SESSION_ID_MIN_LENGTH = 33
 
 
@@ -29,9 +24,8 @@ def build_runtime_session_id(
     The session key is the reply thread — one thread is one conversation, in
     channels and DMs alike — so an agent using AgentCore Memory continues the
     right conversation. The format is "slack_<team>_<channel>_<thread_ts>"
-    ("-" when the team is unknown, the timestamp's dot flattened to "-"),
-    staying inside the [a-zA-Z0-9-_] character set InvokeHarness allows.
-    Padded with "_" to the 33-character minimum both invoke APIs share, in
+    ("-" when the team is unknown, the timestamp's dot flattened to "-").
+    Padded with "_" to the 33-character minimum InvokeAgentRuntime takes, in
     case Slack IDs run shorter than usual.
 
     Args:
@@ -112,10 +106,10 @@ def classify_refusal(status: int | None) -> Literal["busy", "unreachable"] | Non
 
 def build_user_kwargs(user_id: str | None) -> dict[str, str]:
     """
-    Build the caller argument both invoke APIs take.
+    Build the caller argument InvokeAgentRuntime takes.
 
-    InvokeAgentRuntime and InvokeHarness each accept the caller as an
-    optional `runtimeUserId`, and neither accepts None for it: a turn on
+    InvokeAgentRuntime accepts the caller as an optional `runtimeUserId`,
+    and does not accept None for it: a turn on
     nobody's behalf, such as a request from outside Slack, leaves it out.
 
     Args:
@@ -129,10 +123,10 @@ def build_user_kwargs(user_id: str | None) -> dict[str, str]:
 
 def build_qualifier_kwargs(qualifier: str | None) -> dict[str, str]:
     """
-    Build the endpoint argument both invoke APIs take.
+    Build the endpoint argument InvokeAgentRuntime takes.
 
-    InvokeAgentRuntime and InvokeHarness each accept the target endpoint as
-    an optional `qualifier`, and neither accepts None for it: no endpoint
+    InvokeAgentRuntime accepts the target endpoint as an optional
+    `qualifier`, and does not accept None for it: no endpoint
     means leaving the argument out, which AgentCore resolves to the DEFAULT
     endpoint.
 
@@ -150,26 +144,23 @@ def split_endpoint_arn(arn: str) -> tuple[str, str | None]:
     """
     Split an endpoint ARN into the resource ARN and the endpoint name.
 
-    The console shows both resource kinds under two ARNs: their own
-    (`...:harness/<id>`, `...:runtime/<id>`) and their endpoint's
-    (`.../harness-endpoint/<name>`, `.../runtime-endpoint/<name>`).
-    Neither invoke API takes the endpoint ARN — InvokeHarness and
-    InvokeAgentRuntime name the endpoint through their `qualifier`
-    argument instead, and an endpoint ARN passed as the resource is
-    rejected as a resource that does not exist — so a configured endpoint
-    ARN is split into the two.
+    The console shows a Runtime under two ARNs: its own (`...:runtime/<id>`)
+    and its endpoint's (`.../runtime-endpoint/<name>`). InvokeAgentRuntime
+    does not take the endpoint ARN — it names the endpoint through its
+    `qualifier` argument instead, and rejects an endpoint ARN passed as the
+    resource as one that does not exist — so a configured endpoint ARN is
+    split into the two.
 
     Args:
-        arn (str): A harness or runtime ARN, with or without an endpoint.
+        arn (str): A Runtime ARN, with or without an endpoint.
 
     Returns:
         tuple[str, str | None]: The resource ARN and the endpoint name, or
             the ARN unchanged and None when it names no endpoint.
     """
-    for separator in ("/harness-endpoint/", "/runtime-endpoint/"):
-        resource_arn, sep, endpoint = arn.partition(separator)
-        if sep and endpoint:
-            return resource_arn, endpoint
+    resource_arn, separator, endpoint = arn.partition("/runtime-endpoint/")
+    if separator and endpoint:
+        return resource_arn, endpoint
     return arn, None
 
 
@@ -177,9 +168,8 @@ def is_harness_arn(arn: str) -> bool:
     """
     Check whether an AgentCore ARN points at a managed harness.
 
-    Welt accepts either resource kind in AGENT_ARN and picks the
-    invoke API by it: a harness ARN (resource "harness/...") goes through
-    `invoke_harness`, anything else through `invoke_agent_runtime`.
+    Welt invokes Runtime agents only, and refuses a harness ARN at startup
+    rather than send it a request it cannot take.
 
     Args:
         arn (str): The ARN configured as the agent target.
@@ -189,15 +179,3 @@ def is_harness_arn(arn: str) -> bool:
     """
     parts = arn.split(":", 5)
     return len(parts) == 6 and parts[5].startswith("harness/")
-
-
-def parse_gateway_region(url: str) -> str | None:
-    """Extract the signing region from an HTTPS AgentCore Gateway URL."""
-    parsed = urlsplit(url)
-    if parsed.scheme != "https":
-        return None
-    match = re.fullmatch(
-        r"[^.]+\.gateway\.bedrock-agentcore\.([^.]+)\.amazonaws\.com(?:\.cn)?",
-        parsed.hostname or "",
-    )
-    return match.group(1) if match else None

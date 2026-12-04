@@ -26,7 +26,7 @@ The message body is a JSON object:
 | Field | Required | Meaning |
 |---|---|---|
 | `channel` | yes | The channel to answer in. Welt needs to be in it. |
-| `prompt` | yes | What Welt is asked. The agent gets it as a message from nobody in particular: with no name in front, and no [`runtimeUserId`](wire.md#session-and-identity). |
+| `prompt` | yes | What Welt is asked. The agent gets it as a message from nobody in particular: with no name in front, and no [`runtimeUserId`](ag-ui.md#session-and-identity). |
 | `slack_message` | no | What the opening post reads, as Markdown. Without one, the prompt is posted. |
 | `thread_ts` | no | The thread to answer in. Without one, the answer starts a thread of its own at the top of the channel. |
 

@@ -14,14 +14,14 @@ The pieces line up like this:
 
 ```
 Slack ⇄ Welt ⇄ AgentCore Runtime or Lambda Web Functions
-                └── your agent, using an adapter for Welt's JSON wire
+                └── your agent, served by its framework's AG-UI integration
 ```
 
-Adapters exist for several agent frameworks, in Python, TypeScript, and Rust — see [Agent-Side Adapters](#agent-side-adapters). The Quick Start below runs welt-io-strands's example agent.
+Welt speaks [AG-UI](https://docs.ag-ui.com), so an agent built on Strands Agents, LangGraph, the OpenAI Agents SDK, Mastra, or another framework with an AG-UI integration needs nothing made for Welt — see [The Agent Side](docs/ag-ui.md).
 
 ## Quick Start
 
-The Quick Start runs everything on your machine — Welt in one terminal, the example agent in another. Nothing is deployed. You need a Slack workspace where you can install apps, [uv](https://docs.astral.sh/uv/), and AWS credentials with access to a Bedrock model, which the agent calls. Deployment comes after, once the conversation works — see [Deployment](#deployment).
+The Quick Start runs everything on your machine — Welt in one terminal, a sample agent in another. Nothing is deployed. You need a Slack workspace where you can install apps, and [uv](https://docs.astral.sh/uv/). Deployment comes after, once the conversation works — see [Deployment](#deployment).
 
 ### 1. Create a Slack App
 
@@ -44,7 +44,7 @@ SLACK_APP_TOKEN=xapp-1-...
 SLACK_BOT_TOKEN=xoxb-...
 ```
 
-With none of `AGENT_ARN`, `AGENT_GATEWAY_URL` and `AGENT_URL` set, Welt runs in local mode: it forwards conversations to the agent at `http://localhost:8080`.
+With neither `AGENT_ARN` nor `AGENT_URL` set, Welt runs in local mode: it forwards conversations to the agent at `http://localhost:8080`.
 
 ### 3. Run Welt
 
@@ -56,13 +56,13 @@ uv run --env-file .env main.py
 
 It connects to Slack and waits. In local mode Welt itself needs no AWS credentials — the agent process is the one calling AWS.
 
-### 4. Run the Example Agent
+### 4. Run a Sample Agent
 
-In another terminal and another directory (the example downloads its own `main.py`, which would overwrite Welt's), run [welt-io-strands's example agent](https://github.com/iwamot/welt-io-strands/tree/main/examples/agent) by following its README's **Run Locally** section; it serves on `http://localhost:8080`, where Welt is pointing. (The [other adapters'](#agent-side-adapters) example agents work just as well here.)
+In another terminal, start one of the [samples](https://github.com/iwamot/welt-samples) as its README says. It serves on `http://localhost:8080`, where Welt is pointing.
 
 ### 5. Say Hello!
 
-Invite the bot to a channel (`/invite @Welt`) and mention it, or send it a DM. Welt streams the agent's reply into the thread; the example agent's README suggests things to try.
+Invite the bot to a channel (`/invite @Welt`) and mention it, or send it a DM. Welt streams the agent's reply into the thread; the sample's README suggests things to try.
 
 To continue the conversation, reply in that thread. A post outside it starts a new conversation with no history, in a DM too. In a channel, replies need no mention when the thread's first post mentions the bot; otherwise, mention it in each post.
 
@@ -70,21 +70,18 @@ To continue the conversation, reply in that thread. A post outside it starts a n
 
 The Quick Start keeps everything on your machine. For real use, the agent goes to AgentCore or AWS Lambda, and Welt goes somewhere it keeps running.
 
-**The agent** is one of three things:
+**The agent** is your own, serving AG-UI, in one of two places:
 
-- Your own, on AgentCore Runtime. Build it on one of the [adapters](#agent-side-adapters), with its example agent as the reference — deploying that example as it is makes a fine start — and deploy it; each example's README has a **Deploy to AgentCore Runtime** section. `AGENT_ARN` is the agent runtime ARN.
-- A [managed harness](docs/harness.md), with no agent code at all. Follow the [AgentCore CLI setup](docs/harness.md#create-a-harness) to create one; `AGENT_ARN` is its ARN.
-- Your own, served over HTTP anywhere else — on AWS Lambda Web Functions, for one. `AGENT_URL` is its base URL; see [Invoking an Agent by URL](docs/agent-url.md).
+- On AgentCore Runtime. A [sample](https://github.com/iwamot/welt-samples) makes a fine start, deployed as it is; each sample's README says what to set there. `AGENT_ARN` is the agent runtime ARN.
+- Served over HTTP anywhere else — behind an [AgentCore Gateway](docs/gateway.md) or on AWS Lambda Web Functions, for two. `AGENT_URL` is its base URL; see [Invoking an Agent by URL](docs/agent-url.md).
 
-To invoke an agent on AgentCore directly, add `AGENT_ARN` to your `.env` file and restart Welt:
+To invoke an agent on AgentCore Runtime, add `AGENT_ARN` to your `.env` file and restart Welt:
 
 ```sh
 AGENT_ARN=arn:aws:bedrock-agentcore:...
 ```
 
-Welt now picks up your AWS credentials the standard SDK way, and that identity needs permission to invoke the target: `bedrock-agentcore:InvokeAgentRuntime` and `bedrock-agentcore:InvokeAgentRuntimeForUser` on a runtime agent (Welt sends the verified Slack user as the [`runtimeUserId`](docs/wire.md#session-and-identity)), or `bedrock-agentcore:InvokeHarness` on a harness.
-
-Routing a Runtime through an IAM-authenticated AgentCore Gateway is optional and uses `AGENT_GATEWAY_URL`; see [Routing a Runtime through AgentCore Gateway](docs/gateway.md).
+Welt now picks up your AWS credentials the standard SDK way, and that identity needs `bedrock-agentcore:InvokeAgentRuntime` and `bedrock-agentcore:InvokeAgentRuntimeForUser` on the agent, since Welt sends the verified Slack user as the [`runtimeUserId`](docs/ag-ui.md#session-and-identity).
 
 **Welt** then goes to one of two places, whichever the agent is:
 
@@ -94,11 +91,11 @@ Routing a Runtime through an IAM-authenticated AgentCore Gateway is optional and
 How long one reply can run is the shorter of two limits, one on each side:
 
 - **Welt**: on Lambda, the function's 15-minute [timeout](https://docs.aws.amazon.com/lambda/latest/dg/configuration-timeout.html), the most Lambda allows; as a resident process, none of its own.
-- **The agent**: on AgentCore Runtime, the 60-minute [streaming maximum duration](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html), which cannot be raised; a harness also stops at its own [`timeoutSeconds`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-operations.html) (one hour by default); an agent served by URL, whatever its host allows — a Lambda Web Function request at most 900 seconds.
+- **The agent**: on AgentCore Runtime, the 60-minute [streaming maximum duration](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html), which cannot be raised; an agent served by URL, whatever its host allows — a Lambda Web Function request at most 900 seconds.
 
 Separately, an agent that sends nothing for 60 seconds is treated as a stalled connection, wherever it runs.
 
-Welt has no user allowlist: anyone who can DM the bot, or post in a channel it is in, reaches the agent, and so does anything that can send to its [SQS queue](docs/queue.md), if one is set. The agent receives the verified Slack user as [`runtimeUserId`](docs/wire.md#session-and-identity), so per-user rules go there; a request from the queue carries none, since nobody Slack verified asked.
+Welt has no user allowlist: anyone who can DM the bot, or post in a channel it is in, reaches the agent, and so does anything that can send to its [SQS queue](docs/queue.md), if one is set. The agent receives the verified Slack user as [`runtimeUserId`](docs/ag-ui.md#session-and-identity), so per-user rules go there; a request from the queue carries none, since nobody Slack verified asked.
 
 ### Lambda release ZIP
 
@@ -121,27 +118,8 @@ See the [Lambda guide](docs/lambda.md) for deployment steps.
 
 - [Files](docs/files.md) — file input from Slack uploads, and uploading the files your agent generates back into the thread.
 - [Interrupts](docs/interrupts.md) — human-in-the-loop: a tool (or hook) that interrupts pauses the run and becomes buttons or a text field in the thread; the answer resumes it.
+- [The Agent Side](docs/ag-ui.md) — what Welt sends the agent over AG-UI, what it renders of the reply, and the integrations it has been tried with.
 - [Requests from Outside Slack](docs/queue.md) — a job, an alarm or another agent asks through an Amazon SQS queue, and Welt answers in a channel without anyone mentioning it.
-
-## Agent-Side Adapters
-
-The wire between Welt and the agent is plain JSON, and the [Wire Contract](docs/wire.md) is its full specification. Each adapter maps the wire to one framework's types and carries its own example agent:
-
-| Repository | Language | Framework | Package |
-| --- | --- | --- | --- |
-| [welt-io-strands](https://github.com/iwamot/welt-io-strands) | Python | Strands Agents | [welt-io-strands](https://pypi.org/project/welt-io-strands/) |
-| [welt-io-langgraph](https://github.com/iwamot/welt-io-langgraph) | Python | LangGraph | [welt-io-langgraph](https://pypi.org/project/welt-io-langgraph/) |
-| [welt-io-openai-agents](https://github.com/iwamot/welt-io-openai-agents) | Python | OpenAI Agents SDK | [welt-io-openai-agents](https://pypi.org/project/welt-io-openai-agents/) |
-| [welt-io-strands-ts](https://github.com/iwamot/welt-io-strands-ts) | TypeScript | Strands Agents | [@welt-io/strands](https://www.npmjs.com/package/@welt-io/strands) |
-| [welt-io-mastra](https://github.com/iwamot/welt-io-mastra) | TypeScript | Mastra | [@welt-io/mastra](https://www.npmjs.com/package/@welt-io/mastra) |
-| [welt-io-openai-agents-ts](https://github.com/iwamot/welt-io-openai-agents-ts) | TypeScript | OpenAI Agents SDK | [@welt-io/openai-agents](https://www.npmjs.com/package/@welt-io/openai-agents) |
-| [welt-io-strands-rs](https://github.com/iwamot/welt-io-strands-rs) | Rust | Strands Agents | [welt-io-strands](https://crates.io/crates/welt-io-strands) |
-
-Frameworks differ in what they can carry — for example, files the model generates itself, or custom questions and free-text answers — so check the limits in an adapter's README before choosing it.
-
-Other stacks can implement the contract directly.
-
-An agent that speaks [AG-UI](docs/ag-ui.md) needs no adapter.
 
 ## Configuration
 
@@ -149,13 +127,10 @@ Optional environment variables, all with working defaults:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AGENT_ARN` | (unset) | The AgentCore Runtime agent — or managed harness — to invoke, as its own ARN or as one of its endpoints' (`.../runtime-endpoint/<name>`, `.../harness-endpoint/<name>`); an endpoint ARN selects that endpoint, and an ARN naming none invokes the `DEFAULT` endpoint. With this, `AGENT_GATEWAY_URL` and `AGENT_URL` all unset, Welt invokes the local agent at `http://localhost:8080` for development. |
-| `AGENT_GATEWAY_URL` | (unset) | IAM-authenticated Gateway target base URL, such as `https://<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com/agent`. Set it alone to POST to the Gateway without a Runtime ARN; also set `AGENT_ARN` to use the SDK endpoint-override mode. Both modes carry conversation turns and interrupt responses. See [Gateway routing](docs/gateway.md). |
-| `AGENT_URL` | (unset) | The base URL of an agent served over HTTP outside AgentCore Runtime, such as on AWS Lambda. Welt POSTs conversation turns and interrupt responses to its `/invocations`. Cannot be combined with `AGENT_ARN` or `AGENT_GATEWAY_URL`. See [Invoking an Agent by URL](docs/agent-url.md). |
-| `AGENT_SIGV4_SERVICE` | (unset) | The service name to sign `AGENT_URL` requests for with SigV4, using Welt's AWS credentials. Set it with `AGENT_SIGV4_REGION`; leave both unset to send the requests unsigned. |
+| `AGENT_ARN` | (unset) | The AgentCore Runtime agent to invoke, as its own ARN or as one of its endpoints' (`.../runtime-endpoint/<name>`); an endpoint ARN selects that endpoint, and an ARN naming none invokes the `DEFAULT` endpoint. With this and `AGENT_URL` both unset, Welt invokes the local agent at `http://localhost:8080` for development. |
+| `AGENT_URL` | (unset) | The base URL of an agent served over HTTP outside AgentCore Runtime, such as behind an AgentCore Gateway or on AWS Lambda. Welt POSTs each run to its `/invocations`. Cannot be combined with `AGENT_ARN`. See [Invoking an Agent by URL](docs/agent-url.md). |
+| `AGENT_SIGV4_SERVICE` | (unset) | The service name to sign `AGENT_URL` requests for with SigV4, using Welt's AWS credentials: `bedrock-agentcore` for an AgentCore Gateway, `lambda` for a Lambda Web Function. Set it with `AGENT_SIGV4_REGION`; leave both unset to send the requests unsigned. |
 | `AGENT_SIGV4_REGION` | (unset) | The region to sign `AGENT_URL` requests for. Set it with `AGENT_SIGV4_SERVICE`. |
-| `AGENT_PROTOCOL` | `welt-io` | What Welt and the agent speak: `welt-io`, the [wire](docs/wire.md) the welt-io adapters serve, or `ag-ui`. See [Agents That Speak AG-UI](docs/ag-ui.md). |
-| `AGENT_MANAGES_HISTORY` | `false` | What Welt sends per turn: the full thread history (`false`), or only the new messages (`true`). Set `true` only when your agent keeps its own history, which would otherwise hold each earlier turn twice. |
 | `PAUSED_RUN_BUCKET` | (unset) | The name of an S3 bucket for AG-UI runs that wait for an answer and are too large for a Slack message. On Lambda, deploy with `PausedRunBucket` instead. See [Large Approvals](docs/ag-ui.md#large-approvals). |
 | `SQS_QUEUE_URL` | (unset) | Socket Mode only: the URL of an Amazon SQS FIFO queue to take requests from outside Slack from. See [Requests from Outside Slack](docs/queue.md). On Lambda, deploy with `QueueArn` instead. |
 | `FILE_INPUT_MODALITIES` | (unset) | Comma-separated modalities to accept from Slack uploads; unset disables file input. See [Files](docs/files.md). |

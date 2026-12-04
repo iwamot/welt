@@ -35,9 +35,6 @@ dev = [
     # botocore's login credential provider (`aws login` sessions) needs the
     # CRT; deployed runtimes authenticate with an IAM role instead.
     "awscrt==0.38.2",
-    # Checks the payloads Welt builds against schema/request-payload.schema.json,
-    # so the published contract cannot drift from what Welt sends.
-    "jsonschema==4.26.0",
     "pip-licenses==6.0.0",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
@@ -93,7 +90,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]
-source = ["main", "lambda_function", "wire_check", "app"]
+source = ["main", "lambda_function", "app"]
 branch = true
 
 [tool.coverage.report]

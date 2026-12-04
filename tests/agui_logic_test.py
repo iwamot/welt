@@ -35,15 +35,12 @@ from app.stream_logic import (
 )
 
 
-def test_turns_share_a_thread_only_when_the_agent_keeps_the_history():
-    for manages_history in (True, False):
-        threads = {
-            build_thread_id(
-                session, turn_id=turn, agent_manages_history=manages_history
-            )
-            for session, turn in product(("s-1", "s-2"), ("t-1", "t-2"))
-        }
-        assert len(threads) == (2 if manages_history else 4)
+def test_every_turn_runs_on_a_thread_of_its_own():
+    threads = {
+        build_thread_id(session, turn_id=turn)
+        for session, turn in product(("s-1", "s-2"), ("t-1", "t-2"))
+    }
+    assert len(threads) == 4
 
 
 def test_a_run_carries_the_conversation_in_order():
@@ -384,29 +381,20 @@ def test_held_messages_go_back_after_the_conversation():
     assert body["messages"] == [_ASKED, _CALLED]
 
 
-def test_an_agent_that_keeps_the_history_has_nothing_held_for_it():
-    reader = AguiRunReader(None)
-
-    reader(_snapshot(_ASKED, _CALLED))
-
-    assert [type(each) for each in reader(_STOP)] == [Interrupt]
-
-
 def test_a_reply_is_rendered_once_whether_or_not_it_was_streamed():
     reply = {"id": "a-9", "role": "assistant", "content": "Done."}
     thought = {"id": "r-9", "role": "reasoning", "content": "hmm"}
     finish = {"type": "RUN_FINISHED"}
     streamed = {"type": "TEXT_MESSAGE_CONTENT", "delta": "Done."}
-    for known_ids in (["m-0"], None):
-        for events in (
-            [_snapshot(_ASKED, reply), finish],
-            [_snapshot(_ASKED), _snapshot(_ASKED, reply, thought), finish],
-            [streamed, _snapshot(_ASKED, reply), finish],
-            [streamed, finish],
-        ):
-            reader = AguiRunReader(known_ids)
-            rendered = [each for event in events for each in reader(event)]
-            assert rendered == [TextDelta(text="Done.")]
+    for events in (
+        [_snapshot(_ASKED, reply), finish],
+        [_snapshot(_ASKED), _snapshot(_ASKED, reply, thought), finish],
+        [streamed, _snapshot(_ASKED, reply), finish],
+        [streamed, finish],
+    ):
+        reader = AguiRunReader(["m-0"])
+        rendered = [each for event in events for each in reader(event)]
+        assert rendered == [TextDelta(text="Done.")]
 
 
 def test_a_run_that_said_nothing_renders_nothing():
