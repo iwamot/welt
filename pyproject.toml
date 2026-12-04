@@ -5,7 +5,7 @@
 [project]
 name = "welt"
 version = "0.0.0"
-description = "A Slack frontend for AI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions."
+description = "A Slack frontend for AG-UI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions."
 # Floor matches the oldest AL2023-based AWS Lambda Python runtime (python3.12),
 # so the Lambda entry point runs on every current-generation managed runtime.
 requires-python = ">=3.12"

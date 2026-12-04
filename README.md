@@ -2,7 +2,7 @@
 
 [![ghcr.io](https://img.shields.io/github/v/release/iwamot/welt?logo=docker&label=ghcr.io)](https://github.com/iwamot/welt/pkgs/container/welt)
 
-**A Slack frontend for AI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions.**
+**A Slack frontend for AG-UI agents on Amazon Bedrock AgentCore and AWS Lambda Web Functions.**
 
 ![Welt in a Slack thread: a request is sent, the agent streams a reply, pauses on an approval question with Approve/Cancel buttons and a text field, and proceeds once approved](docs/images/interrupt-demo.gif)
 
