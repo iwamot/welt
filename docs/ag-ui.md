@@ -174,7 +174,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
   --lifecycle-configuration '{"Rules":[{"ID":"expire-paused-runs","Filter":{"Prefix":"paused-runs/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
 ```
 
-The bucket then holds parts of conversations, apart from Slack's own retention and deletion. Welt's AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/paused-runs/*`; the [Lambda template](lambda.md) grants them when deployed with `PausedRunBucket`.
+To use the bucket for [copies of Slack files](files.md#keeping-copies-in-s3) too, give both lifecycle rules in one call, as that page shows. The bucket then holds parts of conversations, apart from Slack's own retention and deletion. Welt's AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/paused-runs/*`; the [Lambda template](lambda.md) grants them when deployed with `PausedRunBucket`.
 
 ## Files the Agent Makes
 

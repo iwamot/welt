@@ -70,6 +70,9 @@ class Env:
     # The S3 bucket for paused AG-UI runs too large for a Slack message's
     # metadata; None keeps only what fits.
     paused_run_bucket: str | None
+    # The S3 bucket Welt keeps copies of Slack files in, so a file is
+    # downloaded once rather than on every reply; None downloads each time.
+    file_bucket: str | None
     # Warnings collected during validation: settings Welt ignores because
     # nothing reads them in this configuration. The entry points log
     # these once logging is configured (load_env runs before that, because
@@ -176,6 +179,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
         file_input_modalities=file_input_modalities,
         sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
         paused_run_bucket=environ.get("PAUSED_RUN_BUCKET") or None,
+        file_bucket=environ.get("FILE_BUCKET") or None,
         boot_warnings=tuple(boot_warnings),
     )
 

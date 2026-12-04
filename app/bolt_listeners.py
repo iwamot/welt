@@ -23,6 +23,7 @@ from cobito import (
     TIMEOUT_TEXT,
     Arrival,
     DisplayNames,
+    FileCache,
     FileToFetch,
     ParentMentions,
     QueuedRequest,
@@ -65,6 +66,7 @@ from app.converse_logic import (
     build_messages,
 )
 from app.env import Env
+from app.file_cache_service import open_file_cache
 from app.interrupt_logic import (
     CollectionState,
     add_overflow_notice,
@@ -341,6 +343,7 @@ async def answer_in_thread(
     )
     streamer = None
     waiting = None
+    file_cache = open_file_cache(env.file_bucket, team_id)
     try:
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
@@ -348,6 +351,7 @@ async def answer_in_thread(
         replies, file_blocks, display_names = await gather_conversation(
             env=env,
             client=client,
+            file_cache=file_cache,
             replies=thread,
             bot_user_id=bot_user_id,
             bot_token=bot_token,
@@ -462,12 +466,15 @@ async def answer_in_thread(
     finally:
         if waiting is not None:
             await waiting.clear()
+        if file_cache is not None:
+            await file_cache.settle()
 
 
 async def gather_conversation(
     *,
     env: Env,
     client: AsyncWebClient,
+    file_cache: FileCache | None,
     replies: list[dict],
     bot_user_id: str | None,
     bot_token: str | None,
@@ -479,6 +486,8 @@ async def gather_conversation(
     Args:
         env (Env): The validated configuration.
         client (AsyncWebClient): The Slack Web API client.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
         replies (list[dict]): The thread's replies, in chronological order.
         bot_user_id (str | None): Welt's own user ID.
         bot_token (str | None): The bot token, for downloading files.
@@ -512,12 +521,16 @@ async def gather_conversation(
         display_names=display_names,
         file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
     )
-    file_blocks = await fetch_file_blocks_for_selections(bot_token, selections)
+    file_blocks = await fetch_file_blocks_for_selections(
+        bot_token, selections, file_cache
+    )
     return replies, file_blocks, display_names
 
 
 async def fetch_file_blocks_for_selections(
-    bot_token: str | None, selections: list[FileToFetch]
+    bot_token: str | None,
+    selections: list[FileToFetch],
+    file_cache: FileCache | None,
 ) -> dict[str, ContentBlock]:
     """
     Download the selected files.
@@ -525,6 +538,8 @@ async def fetch_file_blocks_for_selections(
     Args:
         bot_token (str | None): The bot token.
         selections (list[FileToFetch]): The files that survived the trim.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
 
     Returns:
         dict[str, ContentBlock]: Content blocks keyed by Slack file ID.
@@ -533,7 +548,9 @@ async def fetch_file_blocks_for_selections(
         return {}
     if bot_token is None:
         raise ValueError("bot_token cannot be None")
-    return await fetch_files(selections, bot_token=bot_token, build=build_file_block)
+    return await fetch_files(
+        selections, bot_token=bot_token, build=build_file_block, cache=file_cache
+    )
 
 
 async def stream_reply_with_interrupt_prompt(
@@ -766,6 +783,7 @@ async def respond_to_interrupt_action(
     )
     streamer = None
     waiting = None
+    file_cache = open_file_cache(env.file_bucket, context.team_id)
     try:
         action_id = payload.get("action_id")
         if not isinstance(action_id, str):
@@ -882,6 +900,7 @@ async def respond_to_interrupt_action(
             env=env,
             context=context,
             client=client,
+            file_cache=file_cache,
             channel_id=context.channel_id,
             thread_ts=thread_ts,
             message_ts=message_ts,
@@ -972,6 +991,8 @@ async def respond_to_interrupt_action(
     finally:
         if waiting is not None:
             await waiting.clear()
+        if file_cache is not None:
+            await file_cache.settle()
 
 
 async def resume_run(
@@ -979,6 +1000,7 @@ async def resume_run(
     env: Env,
     context: BaseContext,
     client: AsyncWebClient,
+    file_cache: FileCache | None,
     channel_id: str,
     thread_ts: str,
     message_ts: str,
@@ -997,6 +1019,8 @@ async def resume_run(
         env (Env): The validated configuration.
         context (BaseContext): The Bolt context of the press.
         client (AsyncWebClient): The Slack Web API client.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
         channel_id (str): The channel of the thread.
         thread_ts (str): The thread's timestamp.
         message_ts (str): The timestamp of the message with the questions.
@@ -1017,6 +1041,7 @@ async def resume_run(
         env=env,
         context=context,
         client=client,
+        file_cache=file_cache,
         channel_id=channel_id,
         thread_ts=thread_ts,
         message_ts=message_ts,
@@ -1040,6 +1065,7 @@ async def read_interrupted_conversation(
     env: Env,
     context: BaseContext,
     client: AsyncWebClient,
+    file_cache: FileCache | None,
     channel_id: str,
     thread_ts: str,
     message_ts: str,
@@ -1056,6 +1082,8 @@ async def read_interrupted_conversation(
         env (Env): The validated configuration.
         context (BaseContext): The Bolt context of the press.
         client (AsyncWebClient): The Slack Web API client.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
         channel_id (str): The channel of the thread.
         thread_ts (str): The thread's timestamp.
         message_ts (str): The timestamp of the message with the questions.
@@ -1070,6 +1098,7 @@ async def read_interrupted_conversation(
     replies, file_blocks, display_names = await gather_conversation(
         env=env,
         client=client,
+        file_cache=file_cache,
         replies=[reply for reply in replies if float(reply["ts"]) < float(message_ts)],
         bot_user_id=context.bot_user_id,
         bot_token=context.bot_token,

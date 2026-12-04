@@ -303,6 +303,12 @@ def test_the_bucket_for_paused_runs_is_optional():
     assert env.paused_run_bucket == "runs"
 
 
+def test_the_bucket_for_files_is_optional():
+    assert load_env(_REQUIRED).file_bucket is None
+    assert load_env({**_REQUIRED, "FILE_BUCKET": ""}).file_bucket is None
+    assert load_env({**_REQUIRED, "FILE_BUCKET": "files"}).file_bucket == "files"
+
+
 _GATEWAY_URL = "https://my-gateway-abcdefghij.gateway.bedrock-agentcore.us-west-2.amazonaws.com/agent"
 
 

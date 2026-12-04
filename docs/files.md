@@ -16,6 +16,29 @@ Welt downloads the files attached to the thread and embeds them into the convers
 
 A file's name reaches the agent either way: one whose bytes are not embedded — a modality not allowed here, a file over its ceiling, or one trimmed by the payload budget — is still named in the conversation text, as `[file: chart.png]`.
 
+### Keeping copies in S3
+
+Welt sends the agent the whole thread on every reply, so it downloads a thread's files again each time. Set `FILE_BUCKET` to an S3 bucket's name to have Welt keep a copy of each file there and download it only once. Files whose content can change without a new file ID, such as snippets, still come from Slack every time. A file deleted in Slack leaves the thread, so its copy is no longer sent.
+
+Make the bucket private, and let it remove the copies after a week:
+
+```sh
+aws s3 mb 's3://<bucket>' --region '<region>'
+aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-slack-files","Filter":{"Prefix":"slack-files/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+```
+
+The same bucket can also be the `PAUSED_RUN_BUCKET` for [large approvals](ag-ui.md#large-approvals). `put-bucket-lifecycle-configuration` replaces all of a bucket's rules, so give both rules in one call:
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-paused-runs","Filter":{"Prefix":"paused-runs/"},"Status":"Enabled","Expiration":{"Days":7}},{"ID":"expire-slack-files","Filter":{"Prefix":"slack-files/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+```
+
+The bucket then holds copies of the files, apart from Slack's own retention and deletion. Welt keeps them under `slack-files/<team ID>/<file ID>/<file name>`. Its AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/slack-files/*`, and `s3:ListBucket` on `arn:aws:s3:::<bucket>` for the prefix `slack-files/`, without which S3 answers a file not kept yet with an error that Welt logs. The [Lambda template](lambda.md) grants them when deployed with `FileBucket`.
+
+A copy that cannot be read or kept is logged and costs only a download from Slack; it never fails or delays a reply.
+
 ## Output: agent files to the thread
 
 A generated file arrives as one [`welt.file` event](ag-ui.md#files-the-agent-makes) on the reply stream, and Welt uploads it into the thread, where it appears alongside the streamed reply.
