@@ -413,8 +413,10 @@ def _word_question(interrupt: dict, calls: Mapping[str, dict]) -> str:
 
     @ag-ui/mastra holds the call back and sends no message for a tool marked
     `requireApproval`, as of 2.1.0, but says in the metadata which call it
-    is; that case can go once it sends them. Any other question without a
-    message shows its metadata as it came.
+    is; that case can go once it sends them. ag-ui-adk asks through a call
+    of ADK's own, `adk_request_confirmation`, whose arguments are its
+    bookkeeping, and gives the call it asks about in `metadata.adk`. Any
+    other question without a message shows its metadata as it came.
 
     Args:
         interrupt (dict): One entry of the outcome's `interrupts`.
@@ -424,13 +426,19 @@ def _word_question(interrupt: dict, calls: Mapping[str, dict]) -> str:
         str: The question, as Markdown.
     """
     message = interrupt.get("message")
+    metadata = interrupt.get("metadata") or {}
+    asked_about = (metadata.get("adk") or {}).get("originalFunctionCall")
+    if asked_about is not None:
+        return _with_arguments(
+            message or f"Approve call to {asked_about['name']}?",
+            json.dumps(asked_about.get("args")),
+        )
     call = calls.get(interrupt.get("toolCallId") or "")
     if call is not None:
         function = call["function"]
         return _with_arguments(
             message or f"Approve call to {function['name']}?", function["arguments"]
         )
-    metadata = interrupt.get("metadata") or {}
     held_back = metadata.get("mastra") or {}
     if held_back.get("type") == "mastra_tool_approval":
         return _with_arguments(
