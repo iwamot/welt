@@ -23,16 +23,20 @@ from app.interrupt_logic import (
     build_interrupt_blocks,
     derive_interrupt_prompt,
     fits_metadata,
+    form_needs_time_zone,
     has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
+    read_form_answer,
     record_answer,
     replace_answered_blocks,
+    replace_answered_form,
+    show_form_answer_problems,
 )
-from app.stream_logic import Interrupt
+from app.stream_logic import CANCELLED, Interrupt
 
 # --- derive_interrupt_prompt: the structured shape ---------------------------
 
@@ -1417,3 +1421,273 @@ def test_fallback_text_is_clipped_to_what_slack_takes():
 
     assert len(text) == 40_000
     assert text.endswith("…")
+
+
+# --- questions asked as a form -----------------------------------------------
+
+_FORM = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "title": "Name"},
+        "size": {"type": "number", "title": "Size"},
+        "ok": {"type": "boolean", "title": "OK"},
+    },
+    "required": ["name", "size"],
+}
+
+
+def _form_question(interrupt_id: str, schema: dict = _FORM) -> Interrupt:
+    return Interrupt(
+        id=interrupt_id, name="q", reason={"message": "Fill in"}, form_schema=schema
+    )
+
+
+def _form_buttons(blocks: list, question: int) -> dict[str, dict]:
+    """The Send and Cancel buttons of a question's form, by label."""
+    [actions] = [
+        block
+        for block in blocks
+        if block.get("block_id") == f"welt_interrupt_f_{question}.actions"
+    ]
+    return {element["text"]["text"]: element for element in actions["elements"]}
+
+
+def _form_state(question: int, typed: dict) -> dict:
+    """The `state` of a press, holding what was entered in a form."""
+    elements = {
+        "name": lambda value: {"type": "plain_text_input", "value": value},
+        "size": lambda value: {"type": "plain_text_input", "value": value},
+        "ok": lambda value: {
+            "type": "radio_buttons",
+            "selected_option": {"value": value},
+        },
+    }
+    order = list(_FORM["properties"])
+    return {
+        "values": {
+            f"welt_interrupt_f_{question}.{order.index(name)}": {
+                "welt_form_field": elements[name](value)
+            }
+            for name, value in typed.items()
+        }
+    }
+
+
+# What can be entered in the form, and what the agent then gets: the
+# fields that were filled, typed as the schema asks.
+_FORM_ANSWERS: list[tuple[str, dict | None, object]] = [
+    (
+        "form",
+        {"name": "日本", "size": "3", "ok": "true"},
+        {"name": "日本", "size": 3, "ok": True},
+    ),
+    ("form", {"name": "a/b", "size": "1.5"}, {"name": "a/b", "size": 1.5}),
+    ("cancel", None, CANCELLED),
+]
+
+
+def test_every_form_answer_given_is_the_answer_the_agent_gets():
+    questions = [_form_question("i-1"), Interrupt(id="i-2", name="q", reason="Go?")]
+    for (source, typed, sent), button, order in product(
+        _FORM_ANSWERS, (0, 1), ((0, 1), (1, 0))
+    ):
+        message = {
+            "blocks": build_interrupt_blocks(questions),
+            "metadata": build_collection_metadata(
+                initial_collection_state(questions, agui_thread_id="t")
+            ),
+        }
+        for question in order:
+            metadata = json.loads(json.dumps(message["metadata"]))
+            state = parse_collection_state({"metadata": metadata})
+            assert state is not None
+            if question == 1:
+                action = _press(message["blocks"], 1, button, None)
+                parsed = parse_action_answer(action)
+                assert parsed is not None
+                _, value, widget = parsed
+                updated = record_answer(
+                    state, interrupt_id="i-2", value=value, source=widget, user_id="U"
+                )
+                assert updated is not None
+                blocks = replace_answered_blocks(
+                    message["blocks"],
+                    action_id=action["action_id"],
+                    presser_name="iwamot",
+                    answer=value,
+                )
+            else:
+                label = "Send" if source == "form" else "Cancel"
+                action = _form_buttons(message["blocks"], 0)[label]
+                assert parse_action_answer(action) == ("i-1", None, source)
+                value = None
+                if source == "form":
+                    value = read_form_answer(
+                        state,
+                        interrupt_id="i-1",
+                        press_state=_form_state(0, typed or {}),
+                        time_zone=None,
+                    )
+                    assert value == sent
+                updated = record_answer(
+                    state, interrupt_id="i-1", value=value, source=source, user_id="U"
+                )
+                assert updated is not None
+                blocks = replace_answered_form(
+                    message["blocks"],
+                    state,
+                    interrupt_id="i-1",
+                    presser_name="iwamot",
+                    answer=value,
+                )
+                # The form's fields and buttons are gone, so it is not
+                # answered twice; the other question's buttons remain.
+                assert not any(
+                    str(block.get("block_id", "")).startswith("welt_interrupt_f_0.")
+                    and block["type"] != "context"
+                    for block in blocks
+                )
+            assert blocks is not None
+            message = {
+                "blocks": blocks,
+                "metadata": build_collection_metadata(updated),
+            }
+        state = parse_collection_state(json.loads(json.dumps(message)))
+        assert state is not None
+        assert is_fully_answered(state)
+        assert build_agui_answers(state) == {
+            "i-1": sent,
+            "i-2": [True, False][button],
+        }
+
+
+def test_a_form_asks_each_field_under_send_and_cancel():
+    blocks = build_interrupt_blocks([_form_question("i-1")])
+
+    assert blocks[0] == {"type": "markdown", "text": "Fill in"}
+    assert [block["type"] for block in blocks[1:]] == [
+        "input",
+        "input",
+        "input",
+        "actions",
+    ]
+    assert {block["element"]["action_id"] for block in blocks[1:4]} == {
+        "welt_form_field"
+    }
+    buttons = _form_buttons(blocks, 0)
+    assert list(buttons) == ["Send", "Cancel"]
+    assert buttons["Send"]["style"] == "primary"
+    assert "style" not in buttons["Cancel"]
+
+
+def test_a_form_slack_cannot_show_is_refused():
+    with pytest.raises(ValueError):
+        build_interrupt_blocks([_form_question("i-1", {"type": "object"})])
+
+
+def test_a_form_missing_a_required_field_is_not_sent():
+    questions = [_form_question("i-1")]
+    state = initial_collection_state(questions, agui_thread_id="t")
+    blocks = build_interrupt_blocks(questions)
+
+    problems = read_form_answer(
+        state,
+        interrupt_id="i-1",
+        press_state=_form_state(0, {"size": "x"}),
+        time_zone=None,
+    )
+
+    assert isinstance(problems, list)
+    assert len(problems) == 2
+    shown = show_form_answer_problems(
+        blocks, state, interrupt_id="i-1", problems=problems
+    )
+    # The problems go under the buttons, and the form stays to be fixed.
+    assert shown[:-1] == blocks
+    assert shown[-1]["type"] == "context"
+    assert all(problem in shown[-1]["elements"][0]["text"] for problem in problems)
+
+
+def test_a_question_not_asked_as_a_form_has_no_form_to_read():
+    questions = [_form_question("i-1"), Interrupt(id="i-2", name="q", reason="Go?")]
+    state = initial_collection_state(questions, agui_thread_id="t")
+    blocks = build_interrupt_blocks(questions)
+
+    for interrupt_id in ("i-2", "i-3"):
+        assert (
+            read_form_answer(
+                state, interrupt_id=interrupt_id, press_state={}, time_zone=None
+            )
+            is None
+        )
+        assert not form_needs_time_zone(state, interrupt_id)
+        assert (
+            show_form_answer_problems(
+                blocks, state, interrupt_id=interrupt_id, problems=["x"]
+            )
+            == blocks
+        )
+        assert (
+            replace_answered_form(
+                blocks, state, interrupt_id=interrupt_id, presser_name="a", answer={}
+            )
+            == blocks
+        )
+
+
+def test_a_form_with_a_date_time_needs_the_pressers_time_zone():
+    timed = {
+        "type": "object",
+        "properties": {"at": {"type": "string", "format": "date-time"}},
+    }
+    questions = [_form_question("i-1"), _form_question("i-2", timed)]
+    state = initial_collection_state(questions, agui_thread_id="t")
+
+    assert not form_needs_time_zone(state, "i-1")
+    assert form_needs_time_zone(state, "i-2")
+
+
+@pytest.mark.parametrize(
+    "answer, receipt",
+    [
+        (
+            {"name": "Ann", "size": 2},
+            "*Name*: Ann\n*Size*: 2\n— answered by A &lt;b&gt;",
+        ),
+        ({}, "Sent with no fields filled — answered by A &lt;b&gt;"),
+        (None, "Cancelled by A &lt;b&gt;"),
+    ],
+)
+def test_a_form_becomes_a_receipt_saying_who_answered(answer: object, receipt: str):
+    questions = [_form_question("i-1")]
+    state = initial_collection_state(questions, agui_thread_id="t")
+
+    blocks = replace_answered_form(
+        build_interrupt_blocks(questions),
+        state,
+        interrupt_id="i-1",
+        presser_name="A <b>",
+        answer=answer,
+    )
+
+    assert blocks[1:] == [
+        {
+            "type": "context",
+            "block_id": "welt_interrupt_f_0.receipt",
+            "elements": [{"type": "mrkdwn", "text": receipt}],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 1, "not json", "[]", '{"iid": ""}', '{"iid": 1}', '{"v": true}'],
+)
+def test_a_form_button_without_its_question_is_not_an_answer(value: object):
+    for label in ("send", "cancel"):
+        action = {
+            "type": "button",
+            "action_id": f"welt_interrupt_form_{label}_0",
+            "value": value,
+        }
+        assert parse_action_answer(action) is None

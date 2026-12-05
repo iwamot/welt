@@ -18,7 +18,7 @@ from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import TypeGuard
 
-from cobito import CONVERSE_FORMATS, TextDelta, ToolResult, ToolUse
+from cobito import CONVERSE_FORMATS, TextDelta, ToolResult, ToolUse, parse_form
 
 from app.converse_logic import (
     ContentBlock,
@@ -31,6 +31,7 @@ from app.converse_logic import (
 )
 from app.interrupt_logic import MAX_OPTIONS
 from app.stream_logic import (
+    Cancelled,
     FinalStreamError,
     HeldMessages,
     Interrupt,
@@ -97,7 +98,8 @@ def build_run_input(
         held (Sequence[dict]): The messages held from the run being resumed
             (`HeldMessages`), which go after the conversation.
         answers (Mapping[str, object] | None): The answers to the open
-            questions by interrupt ID, for a run that resumes.
+            questions by interrupt ID, for a run that resumes; `CANCELLED`
+            for a question that was cancelled instead.
 
     Returns:
         dict: The request body.
@@ -118,7 +120,9 @@ def build_run_input(
     }
     if answers is not None:
         body["resume"] = [
-            {"interruptId": interrupt_id, "status": "resolved", "payload": answer}
+            {"interruptId": interrupt_id, "status": "cancelled"}
+            if isinstance(answer, Cancelled)
+            else {"interruptId": interrupt_id, "status": "resolved", "payload": answer}
             for interrupt_id, answer in answers.items()
         ]
     return body
@@ -363,7 +367,9 @@ def _parse_interrupt(
     Turn an AG-UI interrupt into a question Welt renders.
 
     The widgets are chosen so that the value an answer submits is the
-    `payload` the agent asked for, which then goes back unchanged.
+    `payload` the agent asked for, which then goes back unchanged. A schema
+    that one press or one text cannot answer, such as an object with two
+    required fields, is asked as a form instead.
 
     Without a `responseSchema`, the question is whatever the agent's own
     code gave as its reason, read by Welt's reason contract, so an agent can
@@ -375,9 +381,9 @@ def _parse_interrupt(
         calls (Mapping[str, dict]): The conversation's tool calls by ID.
 
     Returns:
-        Interrupt | StreamError: The question, or an error when no widget
-            can produce the answer it asks for. Asking it anyway would
-            resume the agent with an answer it did not ask for.
+        Interrupt | StreamError: The question, or an error when neither the
+            widgets nor a form can produce the answer it asks for. Asking it
+            anyway would resume the agent with an answer it did not ask for.
     """
     interrupt_id = interrupt["id"]
     name = interrupt["reason"]
@@ -390,8 +396,20 @@ def _parse_interrupt(
         )
     chosen = _widgets_for_schema(schema)
     if chosen is None:
-        return FinalStreamError(
-            message=f"the agent asked for an answer Welt cannot collect ({schema})"
+        # What one press or one text cannot answer is asked as a form.
+        form = parse_form(schema)
+        if isinstance(form, str):
+            return FinalStreamError(
+                message=(
+                    f"the agent asked for an answer Welt cannot collect, "
+                    f"since {form} ({schema})"
+                )
+            )
+        return Interrupt(
+            id=interrupt_id,
+            name=name,
+            reason={"message": message},
+            form_schema=schema,
         )
     widgets, answer_field = chosen
     return Interrupt(
