@@ -46,6 +46,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
+from cobito import METADATA_MAX_BYTES, metadata_bytes
 from slack_as_markdown import blocks_as_markdown
 
 from app.bolt_logic import INTERRUPT_ACTION_PREFIX
@@ -55,10 +56,6 @@ logger = logging.getLogger(__name__)
 
 # The metadata event type marking a message as Welt's interrupt collector.
 METADATA_EVENT_TYPE = "welt_interrupt"
-
-# The most metadata Slack keeps on a message. Over it, the message posts
-# without any (measured on 2026-12-03).
-METADATA_MAX_BYTES = 4000
 
 # Slack rendering limits. A question body renders as a markdown block, and
 # the 12,000-character markdown cap is cumulative across one message, so a
@@ -665,7 +662,7 @@ def build_collection_metadata(state: CollectionState) -> dict:
     """
     for messages in (state.agui_messages, open_calls(state.agui_messages)):
         metadata = _collection_metadata(replace(state, agui_messages=messages))
-        if _metadata_bytes(metadata) <= METADATA_MAX_BYTES:
+        if metadata_bytes(metadata) <= METADATA_MAX_BYTES:
             return metadata
     if state.agui_messages:
         logger.warning(
@@ -703,7 +700,7 @@ def fits_metadata(state: CollectionState) -> bool:
     Returns:
         bool: True when no held message has to give way.
     """
-    return _metadata_bytes(_collection_metadata(state)) <= METADATA_MAX_BYTES
+    return metadata_bytes(_collection_metadata(state)) <= METADATA_MAX_BYTES
 
 
 def has_room_for_answers(state: CollectionState) -> bool:
@@ -746,12 +743,6 @@ def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
         if calls:
             kept.append({"id": message["id"], "role": "assistant", "toolCalls": calls})
     return tuple(kept)
-
-
-def _metadata_bytes(metadata: dict) -> int:
-    """Count metadata as Slack does: ASCII JSON, with slashes escaped too."""
-    encoded = json.dumps(metadata, separators=(",", ":"))
-    return len(encoded) + encoded.count("/")
 
 
 def _collection_metadata(state: CollectionState) -> dict:

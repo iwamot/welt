@@ -3,22 +3,17 @@
 Welt keeps no state of its own, so what an AG-UI run stopped on travels in the
 metadata of its question's message (see `interrupt_logic`). Slack keeps little
 there, and a long email or a source file to approve is more. With
-PAUSED_RUN_BUCKET set, such a run goes to that S3 bucket and the metadata says
-where. Welt deletes nothing: the bucket's lifecycle rule does, which is what
-removes the runs nobody answers too.
+PAUSED_RUN_BUCKET set, such a run goes to that S3 bucket through cobito's
+`S3PausedRuns`, and the metadata says where.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
 from functools import cache
-from uuid import uuid4
+from typing import cast
 
 import boto3
-
-# The one prefix Welt reads and writes, for its permissions to name.
-KEY_PREFIX = "paused-runs/"
+from cobito import S3PausedRuns
 
 
 @cache
@@ -37,15 +32,7 @@ async def store_messages(bucket: str, messages: tuple[dict, ...]) -> str:
     Returns:
         str: The key they are kept under.
     """
-    key = f"{KEY_PREFIX}{uuid4()}.json"
-    await asyncio.to_thread(
-        _client().put_object,
-        Bucket=bucket,
-        Key=key,
-        Body=json.dumps(messages).encode("utf-8"),
-        ContentType="application/json",
-    )
-    return key
+    return await S3PausedRuns(_client(), bucket=bucket).store(list(messages))
 
 
 async def load_messages(bucket: str, key: str) -> tuple[dict, ...]:
@@ -59,8 +46,5 @@ async def load_messages(bucket: str, key: str) -> tuple[dict, ...]:
     Returns:
         tuple[dict, ...]: The messages.
     """
-
-    def get() -> bytes:
-        return _client().get_object(Bucket=bucket, Key=key)["Body"].read()
-
-    return tuple(json.loads(await asyncio.to_thread(get)))
+    run = await S3PausedRuns(_client(), bucket=bucket).load(key)
+    return tuple(cast("list[dict]", run))
