@@ -29,6 +29,18 @@ class Interrupt:
     # The field a typed answer goes into, for an AG-UI question that takes an
     # object; None sends it as it was typed.
     answer_field: str | None = field(default=None, repr=False)
+    # The `responseSchema` of an AG-UI question asked as a form, one input
+    # per field under Send and Cancel; None for a question asked with
+    # buttons or a text field.
+    form_schema: dict | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """The answer to a question that was cancelled instead of answered."""
+
+
+CANCELLED = Cancelled()
 
 
 @dataclass(frozen=True)

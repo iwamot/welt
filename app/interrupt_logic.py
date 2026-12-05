@@ -37,6 +37,13 @@ An answer also carries the widget that produced it — `option` or `input`
 — since the two are told apart here, at the listener that received the
 press, and nowhere downstream: a typed answer that reads like an option's
 value is otherwise indistinguishable from the press of that option.
+
+An AG-UI question whose `responseSchema` no press or text can answer is
+asked as a form (cobito's), one input per field under Send and Cancel. Its
+schema rides in the metadata, since the form is read with it when Send is
+pressed; until then, anyone can review and change any field. Send answers
+with the fields (`form`), and Cancel closes the question unanswered
+(`cancel`), which the agent hears as a cancelled resume.
 """
 
 from __future__ import annotations
@@ -46,11 +53,22 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
-from cobito import METADATA_MAX_BYTES, metadata_bytes
+from cobito import (
+    METADATA_MAX_BYTES,
+    Form,
+    FormButton,
+    build_form_blocks,
+    describe_answer,
+    metadata_bytes,
+    parse_form,
+    read_form,
+    replace_form_blocks,
+    show_form_problems,
+)
 from slack_as_markdown import blocks_as_markdown
 
-from app.bolt_logic import INTERRUPT_ACTION_PREFIX
-from app.stream_logic import Interrupt
+from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PREFIX
+from app.stream_logic import CANCELLED, Interrupt
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +111,11 @@ _INPUT_LABEL_MAX = 2000
 # marker, and the interrupt id (a text answer cannot carry the id in its
 # value the way a button does — the value is whatever the human typed).
 _INPUT_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "input_"
+
+# The action_ids of a form's two buttons, the question's index after them.
+# Their value carries the interrupt id; the answer is in the press's state.
+_FORM_SEND_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_send_"
+_FORM_CANCEL_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_cancel_"
 
 
 @dataclass(frozen=True)
@@ -422,6 +445,9 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
             interrupt.reason, text_limit=_MARKDOWN_TEXT_MAX // len(interrupts)
         )
         blocks.append({"type": "markdown", "text": prompt.text})
+        if interrupt.form_schema is not None:
+            blocks.extend(_form_blocks(interrupt, index))
+            continue
         # One question can render several widget blocks (buttons plus a
         # free-text alternative). Slack rejects duplicate block_ids within
         # a message, so each widget gets its own id; the shared group stem
@@ -481,13 +507,51 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
     return blocks
 
 
+def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
+    """Build the fields of a question asked as a form, under Send and Cancel."""
+    form = _form(interrupt.form_schema)
+    if form is None:
+        raise ValueError(f"interrupt {interrupt.id} has no form Slack can show")
+    value = json.dumps({"iid": interrupt.id}, ensure_ascii=False)
+    return build_form_blocks(
+        form,
+        form_id=_form_id(index),
+        field_action_id=FORM_FIELD_ACTION_ID,
+        buttons=[
+            FormButton(
+                action_id=f"{_FORM_SEND_ACTION_ID_PREFIX}{index}",
+                label="Send",
+                value=value,
+                style="primary",
+            ),
+            FormButton(
+                action_id=f"{_FORM_CANCEL_ACTION_ID_PREFIX}{index}",
+                label="Cancel",
+                value=value,
+            ),
+        ],
+    )
+
+
+def _form(schema: object) -> Form | None:
+    form = parse_form(schema)
+    return None if isinstance(form, str) else form
+
+
+def _form_id(index: int) -> str:
+    """Name the form of the question at this index in its stop."""
+    return f"{INTERRUPT_ACTION_PREFIX}f_{index}"
+
+
 def parse_action_answer(action: object) -> tuple[str, object, str] | None:
     """
     Decode one pressed action into its interrupt id and answer.
 
     Both answering widgets arrive as block_actions: a button press carries
     Welt's envelope in the action's `value`, a submitted text field carries
-    the interrupt id in its action_id and the typed text as its `value`.
+    the interrupt id in its action_id and the typed text as its `value`. A
+    form's Send and Cancel carry the interrupt id alone, since the answer
+    of a form is read from the press's state (`read_form_answer`).
 
     Args:
         action (object): The pressed action from the block_actions payload.
@@ -495,14 +559,21 @@ def parse_action_answer(action: object) -> tuple[str, object, str] | None:
     Returns:
         tuple[str, object, str] | None: The interrupt id, the answer — the
             option's declared value for a button, the typed text for a
-            field — and the widget it came from, or None when the action is
-            not one of Welt's answering widgets (or the submitted text is
-            empty — nothing to answer with).
+            field, None for a form's buttons — and the widget it came from,
+            or None when the action is not one of Welt's answering widgets
+            (or the submitted text is empty — nothing to answer with).
     """
     if not isinstance(action, dict):
         return None
+    action_id = action.get("action_id")
+    for prefix, source in (
+        (_FORM_SEND_ACTION_ID_PREFIX, "form"),
+        (_FORM_CANCEL_ACTION_ID_PREFIX, "cancel"),
+    ):
+        if isinstance(action_id, str) and action_id.startswith(prefix):
+            interrupt_id = _form_button_interrupt(action.get("value"))
+            return None if interrupt_id is None else (interrupt_id, None, source)
     if action.get("type") == "plain_text_input":
-        action_id = action.get("action_id")
         if not isinstance(action_id, str):
             return None
         if not action_id.startswith(_INPUT_ACTION_ID_PREFIX):
@@ -517,6 +588,18 @@ def parse_action_answer(action: object) -> tuple[str, object, str] | None:
         return None
     interrupt_id, choice = pressed
     return interrupt_id, choice, "option"
+
+
+def _form_button_interrupt(value: object) -> str | None:
+    """Read the interrupt id a form's button carries, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    interrupt_id = decoded.get("iid") if isinstance(decoded, dict) else None
+    return interrupt_id if isinstance(interrupt_id, str) and interrupt_id else None
 
 
 def parse_button_value(value: object) -> tuple[str, object] | None:
@@ -556,9 +639,10 @@ def parse_button_value(value: object) -> tuple[str, object] | None:
 
 
 # The widgets an answer can come from, named after the reason keys that
-# declare them. The default buttons are the options Welt supplies for a
-# reason that declared none, so their answers are `option` answers too.
-ANSWER_SOURCES = ("option", "input")
+# declare them, then a form's two buttons. The default buttons are the
+# options Welt supplies for a reason that declared none, so their answers
+# are `option` answers too.
+ANSWER_SOURCES = ("option", "input", "form", "cancel")
 
 
 @dataclass(frozen=True)
@@ -591,6 +675,9 @@ class CollectionState:
     agui_messages_key: str | None = None
     # The field a typed answer goes into, by the ID of the interrupt.
     agui_answer_fields: Mapping[str, str] = field(default_factory=dict)
+    # The schema of each question asked as a form, by the ID of the
+    # interrupt, to read its answer with.
+    agui_forms: Mapping[str, dict] = field(default_factory=dict)
 
 
 def initial_collection_state(
@@ -620,6 +707,11 @@ def initial_collection_state(
             for interrupt in interrupts
             if interrupt.answer_field is not None
         },
+        agui_forms={
+            interrupt.id: interrupt.form_schema
+            for interrupt in interrupts
+            if interrupt.form_schema is not None
+        },
     )
 
 
@@ -632,12 +724,16 @@ def build_agui_answers(state: CollectionState) -> dict[str, object]:
 
     Returns:
         dict[str, object]: The payload per interrupt id, in pending order. A
-            button's value is the payload itself, and a typed answer goes into
-            the field its question takes.
+            button's value is the payload itself, a typed answer goes into
+            the field its question takes, and a form's answer is its fields;
+            a cancelled question has `CANCELLED` instead.
     """
     payloads: dict[str, object] = {}
     for interrupt_id in state.pending:
         answer = state.answers[interrupt_id]
+        if answer.source == "cancel":
+            payloads[interrupt_id] = CANCELLED
+            continue
         answer_field = state.agui_answer_fields.get(interrupt_id)
         typed_into_field = answer.source == "input" and answer_field is not None
         payloads[interrupt_id] = (
@@ -769,6 +865,7 @@ def _collection_metadata(state: CollectionState) -> dict:
                 if state.agui_answer_fields
                 else {}
             ),
+            **({"agui_forms": dict(state.agui_forms)} if state.agui_forms else {}),
             **(
                 {"agui_messages": list(state.agui_messages)}
                 if state.agui_messages
@@ -829,6 +926,7 @@ def parse_collection_state(message: object) -> CollectionState | None:
         agui_messages=tuple(state.get("agui_messages", ())),
         agui_messages_key=state.get("agui_messages_key"),
         agui_answer_fields=state.get("agui_answer_fields", {}),
+        agui_forms=state.get("agui_forms", {}),
     )
 
 
@@ -908,6 +1006,134 @@ def is_fully_answered(state: CollectionState) -> bool:
         bool: True when the collected answers cover all pending ids.
     """
     return all(interrupt_id in state.answers for interrupt_id in state.pending)
+
+
+def _asked_form(state: CollectionState, interrupt_id: str) -> tuple[str, Form] | None:
+    """Find the form a question was asked with, and its form_id."""
+    if interrupt_id not in state.pending:
+        return None
+    form = _form(state.agui_forms.get(interrupt_id))
+    if form is None:
+        return None
+    return _form_id(state.pending.index(interrupt_id)), form
+
+
+def form_needs_time_zone(state: CollectionState, interrupt_id: str) -> bool:
+    """
+    Tell whether a form's answer depends on the presser's time zone.
+
+    Args:
+        state (CollectionState): The collection state.
+        interrupt_id (str): The question asked as a form.
+
+    Returns:
+        bool: True when the form has a date-time field, which Slack shows
+            in the viewer's own time zone.
+    """
+    asked = _asked_form(state, interrupt_id)
+    return asked is not None and any(
+        form_field.kind == "date_time" for form_field in asked[1].fields
+    )
+
+
+def read_form_answer(
+    state: CollectionState,
+    *,
+    interrupt_id: str,
+    press_state: object,
+    time_zone: str | None,
+) -> dict | list[str] | None:
+    """
+    Read the answer of a question asked as a form, when Send is pressed.
+
+    Args:
+        state (CollectionState): The collection state.
+        interrupt_id (str): The question whose Send was pressed.
+        press_state (object): The press's `state`, which holds every
+            field's current value.
+        time_zone (str | None): The presser's time zone, for date-times.
+
+    Returns:
+        dict | list[str] | None: The fields that were filled; the problems
+            that keep the answer from being sent, one sentence each; or
+            None when the question was not asked as a form.
+    """
+    asked = _asked_form(state, interrupt_id)
+    if asked is None:
+        return None
+    form_id, form = asked
+    return read_form(form, form_id=form_id, state=press_state, time_zone=time_zone)
+
+
+def show_form_answer_problems(
+    blocks: list[dict],
+    state: CollectionState,
+    *,
+    interrupt_id: str,
+    problems: Sequence[str],
+) -> list[dict]:
+    """
+    Show under a form why its answer was not sent.
+
+    Args:
+        blocks (list[dict]): The message's blocks.
+        state (CollectionState): The collection state.
+        interrupt_id (str): The question asked as a form.
+        problems (Sequence[str]): What `read_form_answer` found.
+
+    Returns:
+        list[dict]: The blocks with the problems under the form's buttons.
+    """
+    asked = _asked_form(state, interrupt_id)
+    if asked is None:
+        return blocks
+    return show_form_problems(blocks, form_id=asked[0], problems=problems)
+
+
+def replace_answered_form(
+    blocks: list[dict],
+    state: CollectionState,
+    *,
+    interrupt_id: str,
+    presser_name: str,
+    answer: object,
+) -> list[dict]:
+    """
+    Replace a form with what was sent, once Send or Cancel is pressed.
+
+    Like a button's receipt, the line says who answered, and the form's
+    fields and buttons are gone, so the question is not answered twice.
+
+    Args:
+        blocks (list[dict]): The message's blocks.
+        state (CollectionState): The collection state.
+        interrupt_id (str): The question asked as a form.
+        presser_name (str): The answerer's display name.
+        answer (object): The fields sent, or None for Cancel.
+
+    Returns:
+        list[dict]: The blocks, the form's own replaced by its receipt.
+    """
+    asked = _asked_form(state, interrupt_id)
+    if asked is None:
+        return blocks
+    form_id, form = asked
+    name = _escape_mrkdwn(presser_name)
+    if not isinstance(answer, dict):
+        receipt = f"Cancelled by {name}"
+    else:
+        described = describe_answer(form, answer)
+        receipt = (
+            f"{described}\n— answered by {name}"
+            if described
+            else (f"Sent with no fields filled — answered by {name}")
+        )
+    return replace_form_blocks(blocks, form_id=form_id, receipt=receipt)
+
+
+def _escape_mrkdwn(text: str) -> str:
+    """Escape what mrkdwn would read as markup: a name is shown as written."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 # The per-widget block_id suffixes of build_interrupt_blocks, named after

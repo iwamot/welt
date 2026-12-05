@@ -21,7 +21,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from app import bolt_listeners
 from app.agent_service import init_client, init_url_client, log_local_mode
-from app.bolt_logic import INTERRUPT_ACTION_PATTERN
+from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize
 from app.env import Env, load_env, require_env
 from app.queue_logic import queue_region, scopes_from_header
@@ -160,6 +160,7 @@ def create_bolt_app(env: Env) -> AsyncApp:
     app.action(INTERRUPT_ACTION_PATTERN)(
         ack=just_ack, lazy=[respond_to_interrupt_action]
     )
+    app.action(FORM_FIELD_ACTION_ID)(just_ack)
     return app
 
 

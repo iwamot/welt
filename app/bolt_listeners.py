@@ -76,13 +76,17 @@ from app.interrupt_logic import (
     build_fallback_text,
     build_interrupt_blocks,
     fits_metadata,
+    form_needs_time_zone,
     has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
     parse_action_answer,
     parse_collection_state,
+    read_form_answer,
     record_answer,
     replace_answered_blocks,
+    replace_answered_form,
+    show_form_answer_problems,
 )
 from app.paused_run_service import load_messages, store_messages
 from app.stream_logic import (
@@ -149,6 +153,10 @@ ANSWER_TOO_LONG_TEXT = (
 # Every message Welt builds says more than this; it is here so that `text`
 # is never empty.
 INTERRUPT_PROMPT_TEXT = "The agent needs your decision to continue."
+FORM_TOO_LARGE_TEXT = (
+    ":warning: The agent asked with a form too large for Slack to keep with "
+    "the question, so it cannot be answered here."
+)
 
 
 def _refusal_text(error: AgentBusy | AgentUnreachable) -> str:
@@ -615,6 +623,15 @@ async def stream_reply_with_interrupt_prompt(
         except Exception:
             # What fits the metadata is kept all the same.
             logger.exception("Failed to store a paused run (session: %s)", session_id)
+    if state.agui_forms and not has_room_for_answers(state):
+        # Slack would drop the metadata, and the form's schema with it.
+        logger.warning(
+            "A form does not fit the question's metadata (session: %s)", session_id
+        )
+        await client.chat_postMessage(
+            channel=channel_id, thread_ts=thread_ts, text=FORM_TOO_LARGE_TEXT
+        )
+        return
     question_metadata = build_collection_metadata(state)
     kept = question_metadata["event_payload"].keys()
     if held and not kept & {"agui_messages", "agui_messages_key"}:
@@ -814,6 +831,38 @@ async def respond_to_interrupt_action(
                 session_id,
             )
             return
+        if source == "form":
+            time_zone = None
+            if form_needs_time_zone(state, interrupt_id):
+                user = (await client.users_info(user=user_id))["user"]
+                time_zone = user.get("tz")
+            read = read_form_answer(
+                state,
+                interrupt_id=interrupt_id,
+                press_state=body.get("state"),
+                time_zone=time_zone,
+            )
+            if read is None:
+                logger.warning(
+                    "Ignoring a Send for a question not asked as a form "
+                    "(interrupt: %s, session: %s)",
+                    interrupt_id,
+                    session_id,
+                )
+                return
+            if isinstance(read, list):
+                shown = show_form_answer_problems(
+                    original_blocks, state, interrupt_id=interrupt_id, problems=read
+                )
+                await client.chat_update(
+                    channel=context.channel_id,
+                    ts=message_ts,
+                    text=build_fallback_text(shown, default=INTERRUPT_PROMPT_TEXT),
+                    blocks=shown,
+                    metadata=build_collection_metadata(state),
+                )
+                return
+            choice = read
         updated = record_answer(
             state,
             interrupt_id=interrupt_id,
@@ -856,12 +905,21 @@ async def respond_to_interrupt_action(
         )
 
         presser_name = await fetch_display_name(client=client, user_id=user_id)
-        replaced_blocks = replace_answered_blocks(
-            original_blocks,
-            action_id=action_id,
-            presser_name=presser_name,
-            answer=choice,
-        )
+        if source in ("form", "cancel"):
+            replaced_blocks = replace_answered_form(
+                original_blocks,
+                state,
+                interrupt_id=interrupt_id,
+                presser_name=presser_name,
+                answer=choice,
+            )
+        else:
+            replaced_blocks = replace_answered_blocks(
+                original_blocks,
+                action_id=action_id,
+                presser_name=presser_name,
+                answer=choice,
+            )
         shown_blocks = (
             replaced_blocks if replaced_blocks is not None else original_blocks
         )

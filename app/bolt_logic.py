@@ -13,6 +13,12 @@ from slack_bolt.request.payload_utils import is_event
 INTERRUPT_ACTION_PREFIX = "welt_interrupt_"
 INTERRUPT_ACTION_PATTERN = re.compile("^" + re.escape(INTERRUPT_ACTION_PREFIX))
 
+# The action_id of every field of a form Welt asks. Slack sends an action
+# when some fields change, which only needs acknowledging: the form is read
+# when Send is pressed. It is outside the prefix above, so the change of a
+# field never reaches the listener that answers.
+FORM_FIELD_ACTION_ID = "welt_form_field"
+
 
 def should_skip_event(body: dict, payload: dict) -> bool:
     """

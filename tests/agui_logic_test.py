@@ -26,6 +26,7 @@ from app.converse_logic import (
 )
 from app.interrupt_logic import build_interrupt_blocks, parse_action_answer
 from app.stream_logic import (
+    CANCELLED,
     FinalStreamError,
     HeldMessages,
     Interrupt,
@@ -80,6 +81,19 @@ def test_a_resuming_run_answers_every_question():
         {"interruptId": "i-1", "status": "resolved", "payload": {"approved": False}},
         {"interruptId": "i-2", "status": "resolved", "payload": "blue"},
         {"interruptId": "i-3", "status": "resolved", "payload": None},
+    ]
+
+
+def test_a_cancelled_question_is_resumed_as_cancelled():
+    answers = {"i-1": CANCELLED, "i-2": {"name": "Ann"}}
+
+    body = build_run_input(
+        [], thread_id="t", run_id="r", message_id_prefix="m", answers=answers
+    )
+
+    assert body["resume"] == [
+        {"interruptId": "i-1", "status": "cancelled"},
+        {"interruptId": "i-2", "status": "resolved", "payload": {"name": "Ann"}},
     ]
 
 
@@ -261,8 +275,24 @@ def test_a_question_offers_exactly_the_answers_its_schema_takes(schema, answers)
         {"oneOf": [{"const": "a"}, {"type": "string"}]},
         {"enum": list(range(26))},
         {"type": "object"},
-        {"type": "object", "properties": {"size": {"type": "number"}}},
         {"type": "object", "properties": {}, "required": ["name"]},
+        {"type": "object", "properties": {"a": {"type": "object"}}},
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "array"}},
+        },
+    ],
+)
+def test_a_question_neither_widgets_nor_a_form_can_answer_is_an_error(schema: dict):
+    [event] = _stopped_on({"id": "i-1", "reason": "x", "responseSchema": schema})
+
+    assert isinstance(event, FinalStreamError)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "properties": {"size": {"type": "number"}}},
         {
             "type": "object",
             "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
@@ -274,10 +304,14 @@ def test_a_question_offers_exactly_the_answers_its_schema_takes(schema, answers)
         },
     ],
 )
-def test_a_question_no_widget_can_answer_is_an_error(schema: dict):
-    [event] = _stopped_on({"id": "i-1", "reason": "x", "responseSchema": schema})
+def test_a_question_one_press_or_text_cannot_answer_is_asked_as_a_form(schema: dict):
+    [event] = _stopped_on(
+        {"id": "i-1", "reason": "x", "message": "Fill in", "responseSchema": schema}
+    )
 
-    assert isinstance(event, FinalStreamError)
+    assert event == Interrupt(
+        id="i-1", name="x", reason={"message": "Fill in"}, form_schema=schema
+    )
 
 
 @pytest.mark.parametrize(

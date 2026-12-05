@@ -134,6 +134,7 @@ A run that ends with an interrupt becomes a question in the thread, and the answ
 | An `enum` of up to 25 values | A button per value |
 | A `oneOf` of up to 25 `{"const": <value>, "title": <label>}` | A button per value, worded by its `title` |
 | An object that takes one property, as `{"approved": boolean}` does | As that property is |
+| Any other object of fields, as `{"name": string, "size": number}` is | A form, as [below](#forms) |
 | None | What `metadata.reason` asks for, read as a [reason](interrupts.md#how-a-question-renders), or Approve / Reject |
 
 An object that takes one property is one with a single required property, or a single property when none is required. Any other schema ends the reply with an error, since Welt has no widget for it.
@@ -155,6 +156,24 @@ A run that waits for an answer is kept by the agent or by Welt, whichever the in
 | ag-ui-openai-agents | Welt | `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET`, and for what is too large for Slack, a [bucket](#large-approvals) |
 
 When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps the run in a [bucket](#large-approvals) if one is set, or else only the calls still waiting, and past that none, and says so under the question.
+
+### Forms
+
+An object that no single button or text field can answer, such as one with two required properties, is asked as a form: one field per property, under Send and Cancel. Anyone in the thread can change the fields until they press.
+
+| Property | Field |
+|---|---|
+| A boolean | Yes / No |
+| A string with an `enum`, or a `oneOf` of `{"const", "title"}` | A select |
+| An array of such strings | A multi-select |
+| A string of `format` `date` or `date-time` | A date or date-time picker |
+| Any other string, a number, or an integer | A text input |
+
+A form takes up to 100 options in a select, and no nested objects; a schema it cannot show whole ends the reply with an error that says why. Send checks the fields against the schema and, until they pass, says under the form what to fix. A date-time is read in the presser's Slack time zone, since Slack shows the picker in the viewer's own, and written with its offset.
+
+Send resumes the run with the fields that were filled as the `payload`. Cancel resumes it with the question `cancelled`, which each integration hands the agent its own way: ag-ui-langgraph gives `interrupt()` the value `"__agui_cancelled__"`, @ag-ui/mastra declines the tool call, and ag-ui-adk passes `{"cancelled": true}`.
+
+The form's schema is kept with the question in the message's metadata, since Send reads the fields with it. A form too large to keep there is not asked, and Welt says so in the thread.
 
 ### Keeping a Run in the Agent
 
