@@ -22,7 +22,7 @@ dependencies = [
     "boto3==1.44.19",
     # Streams the reply, marks the post being worked on, and drops the
     # oldest turns when a conversation is resent.
-    "cobito==0.18.1",
+    "cobito==0.18.2",
     # Reads a thread's messages as the Markdown the agent receives.
     "slack-as-markdown==0.1.0",
 ]
