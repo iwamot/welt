@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import replace
 from itertools import product
@@ -38,337 +39,296 @@ from app.interrupt_logic import (
 )
 from app.stream_logic import CANCELLED, Interrupt
 
-# --- derive_interrupt_prompt: the structured shape ---------------------------
+# --- derive_interrupt_prompt ---------------------------------------------------
 
-
-def test_structured_reason_renders_message_and_options():
-    reason = {
-        "message": "Deploy to prod?",
-        "options": [
-            {"value": "approve", "label": "Deploy", "style": "primary"},
-            {"value": "reject", "label": "Cancel"},
-        ],
-    }
-
-    assert derive_interrupt_prompt(reason) == InterruptPrompt(
-        text="Deploy to prod?",
-        options=(
-            InterruptOption(value="approve", label="Deploy", style="primary"),
-            InterruptOption(value="reject", label="Cancel"),
-        ),
-    )
-
-
-def test_structured_option_label_defaults_to_its_value():
-    reason = {"message": "Sure?", "options": [{"value": "y"}]}
-
-    assert derive_interrupt_prompt(reason).options == (
-        InterruptOption(value="y", label="y", style=None),
-    )
-
-
-def test_structured_option_value_is_any_json_value():
-    reason = {
-        "message": "Sure?",
-        "options": [
+# Each key of a structured reason, written each way a reason might write it,
+# beside what it declares. A key a reason leaves out declares nothing.
+Opt = InterruptOption
+APPROVES = [
+    ({}, Opt(value=True, label="Approve", style="primary")),
+    (
+        {"label": "Deploy", "style": "danger"},
+        Opt(value=True, label="Deploy", style="danger"),
+    ),
+]
+REJECTS = [
+    ({}, Opt(value=False, label="Reject", style="danger")),
+    ({"label": "Cancel"}, Opt(value=False, label="Cancel", style="danger")),
+    ({"style": "primary"}, Opt(value=False, label="Reject", style="primary")),
+]
+OPTIONS = [
+    ([{"value": "y"}], (Opt(value="y", label="y"),)),
+    (
+        [{"value": "later", "label": "Ask me later"}],
+        (Opt(value="later", label="Ask me later"),),
+    ),
+    ([{"value": "n", "style": "danger"}], (Opt(value="n", label="n", style="danger"),)),
+    # A value is any JSON value, labelled by its JSON when it is not text.
+    (
+        [
             {"value": False, "label": "No"},
             {"value": 42},
-            {"value": {"decision": "hold"}, "label": "Hold"},
+            {"value": None},
+            {"value": {"decision": "hold"}, "label": "Hold", "style": "primary"},
         ],
-    }
+        (
+            Opt(value=False, label="No"),
+            Opt(value=42, label="42"),
+            Opt(value=None, label="null"),
+            Opt(value={"decision": "hold"}, label="Hold", style="primary"),
+        ),
+    ),
+    # Beside a named decision, these answer as it does only when they are the
+    # same boolean: 1 is not True.
+    ([{"value": True}], (Opt(value=True, label="true"),)),
+    ([{"value": False}], (Opt(value=False, label="false"),)),
+    ([{"value": 1}], (Opt(value=1, label="1"),)),
+    # A value is capped by its JSON: `"…"` spends two characters, `["…"]` four.
+    ([{"value": "v" * 1798}], (Opt(value="v" * 1798, label="v" * 1798),)),
+    (
+        [{"value": ["v" * 1796]}],
+        (Opt(value=["v" * 1796], label=json.dumps(["v" * 1796])),),
+    ),
+    # One actions block holds 25 buttons, named decisions among them.
+    ([{"value": "y"}] * 24, (Opt(value="y", label="y"),) * 24),
+    ([{"value": "y"}] * 25, (Opt(value="y", label="y"),) * 25),
+]
+INPUTS = [
+    ({}, InterruptInput(label="Answer", multiline=False)),
+    ({"label": "City"}, InterruptInput(label="City", multiline=False)),
+    ({"multiline": True}, InterruptInput(label="Answer", multiline=True)),
+]
+# What makes each key's shape off.
+BROKEN = {
+    "message": [42, "", None],
+    "approve": [
+        "yes",
+        {"value": True},
+        {"label": ""},
+        {"label": 42},
+        {"label": None},
+        {"style": "default"},
+        {"style": 42},
+        {"style": None},
+    ],
+    "options": [
+        "not a list",
+        [],
+        [{"value": "y"}] * 26,
+        ["not a dict"],
+        [{"value": "y", "emoji": True}],
+        [{"label": "Yes"}],
+        # An unlabelled empty string leaves the button with no label.
+        [{"value": ""}],
+        [{"value": "v" * 1799}],
+        [{"value": ["v" * 1797]}],
+        [{"value": "y", "label": 42}],
+        [{"value": "y", "label": ""}],
+        [{"value": "y", "label": None}],
+        [{"value": "y", "style": "default"}],
+        [{"value": "y", "style": 42}],
+        [{"value": "y", "style": None}],
+        [{"value": "y"}, "not a dict"],
+    ],
+    "input": [
+        "not a dict",
+        {"label": ""},
+        {"label": 42},
+        {"label": None},
+        {"multiline": "yes"},
+        {"multiline": None},
+        {"placeholder": "hm"},
+    ],
+}
+BROKEN["reject"] = BROKEN["approve"]
+MESSAGES = ["Sure?", "a <b> & c", "日本"]
+NOTHING = object()
 
-    assert derive_interrupt_prompt(reason).options == (
-        InterruptOption(value=False, label="No", style=None),
-        InterruptOption(value=42, label="42", style=None),
-        InterruptOption(value={"decision": "hold"}, label="Hold", style=None),
+
+# A key left out of a reason, beside the ways it may be written.
+WELL_FORMED: dict[str, list[tuple[object, object] | None]] = {
+    "options": [None, *OPTIONS],
+    "input": [None, *INPUTS],
+    "reject": [None, *REJECTS],
+    "approve": [None, *APPROVES],
+}
+
+
+def _written(keys: list[str]) -> Iterator[tuple[dict[str, object], dict[str, object]]]:
+    """
+    Every way to write the keys well-formed or leave them out, as the keys a
+    reason carries and what each declares. Keys are written in the reverse of
+    the order their buttons render in, so the order is not the reason's.
+    """
+    for picked in product(*(WELL_FORMED[key] for key in keys)):
+        written = {k: c for k, c in zip(keys, picked, strict=True) if c is not None}
+        yield (
+            {k: c[0] for k, c in written.items()},
+            {k: c[1] for k, c in written.items()},
+        )
+
+
+def _reasons() -> Iterator[tuple[dict[str, object], object, bool, dict[str, object]]]:
+    """
+    Every reason built from the keys above: the reason, its message, whether
+    it carries a key of no shape, and what each key declares, or NOTHING for
+    a key whose shape is off.
+    """
+    for message, extra in product([None, *MESSAGES], [False, True]):
+        for reason, declared in _written(list(WELL_FORMED)):
+            if message is not None:
+                reason["message"] = message
+            if extra:
+                reason["extra"] = True
+            yield reason, message, extra, declared
+    # One key's shape off, the rest well-formed.
+    for broken_key, broken in BROKEN.items():
+        rest = [key for key in WELL_FORMED if key != broken_key]
+        for value in broken:
+            for reason, declared in _written(rest):
+                reason[broken_key] = value
+                if broken_key == "message":
+                    yield reason, value, False, declared
+                else:
+                    reason["message"] = "Sure?"
+                    declared[broken_key] = NOTHING
+                    yield reason, "Sure?", False, declared
+
+
+def _expected(reason, message, extra, declared) -> InterruptPrompt:
+    """
+    The rendering the docstring of derive_interrupt_prompt gives a dict:
+    the structured shape when every key is well-formed, the buttons fit one
+    actions block and no button answers with a named decision's boolean, and
+    pretty-printed JSON with the default buttons otherwise.
+    """
+    well_formed = (
+        isinstance(message, str)
+        and message != ""
+        and not extra
+        and NOTHING not in declared.values()
     )
+    if not well_formed:
+        return InterruptPrompt(text=_fence(reason), options=DEFAULT_OPTIONS, input=None)
+    decisions = tuple(declared[k] for k in ("approve", "reject") if k in declared)
+    options = declared.get("options", ())
+    taken = [d.value for d in decisions]
+    collides = any(o.value is v for o in options for v in taken)
+    if len(decisions) + len(options) > 25 or collides:
+        return InterruptPrompt(text=_fence(reason), options=DEFAULT_OPTIONS, input=None)
+    buttons = decisions + options
+    text_field = declared.get("input")
+    if not buttons and text_field is None:
+        buttons = DEFAULT_OPTIONS
+    return InterruptPrompt(text=message, options=buttons, input=text_field)
 
 
-def test_structured_option_value_is_capped_by_its_json_length():
-    # `["…"]` spends four characters of the budget on top of the text.
-    fits = {"message": "Sure?", "options": [{"value": ["v" * 1796]}]}
-    over = {"message": "Sure?", "options": [{"value": ["v" * 1797]}]}
-
-    assert derive_interrupt_prompt(fits).options != DEFAULT_OPTIONS
-    assert derive_interrupt_prompt(over).options == DEFAULT_OPTIONS
+def _fence(reason: object) -> str:
+    return "```\n" + json.dumps(reason, ensure_ascii=False, indent=2) + "\n```"
 
 
-def test_structured_danger_style_is_kept():
-    reason = {"message": "Sure?", "options": [{"value": "n", "style": "danger"}]}
-
-    assert derive_interrupt_prompt(reason).options[0].style == "danger"
-
-
-def test_structured_message_is_kept_verbatim_and_clipped():
-    reason = {"message": "a <b> & c" + "x" * 12000, "options": [{"value": "y"}]}
-
-    text = derive_interrupt_prompt(reason).text
-
-    assert text.startswith("a <b> & c")
-    assert len(text) == 12000
-    assert text.endswith("…")
+def test_a_dict_renders_structured_exactly_when_every_key_is_well_formed():
+    count = 0
+    for reason, *meaning in _reasons():
+        given = deepcopy(reason)
+        prompt = derive_interrupt_prompt(reason)
+        assert prompt == _expected(reason, *meaning), reason
+        assert reason == given
+        count += 1
+    # The cases above are not empty by accident.
+    assert count > 1000
 
 
-# --- derive_interrupt_prompt: fallbacks --------------------------------------
-
-
-def test_string_reason_gets_default_buttons():
-    prompt = derive_interrupt_prompt(
-        'Tool "use_aws" requires human approval. Input: {"region": "us-east-1"}'
-    )
-
-    assert prompt.text == (
-        'Tool "use_aws" requires human approval. Input: {"region": "us-east-1"}'
-    )
-    assert prompt.options == DEFAULT_OPTIONS
-    assert prompt.input is None
-
-
-def test_message_only_reason_renders_as_its_message_with_default_buttons():
-    prompt = derive_interrupt_prompt({"message": "Deleting a file. OK?"})
-
-    assert prompt == InterruptPrompt(
-        text="Deleting a file. OK?", options=DEFAULT_OPTIONS
-    )
+def test_each_button_reads_back_as_the_value_it_answers_with():
+    for reason, *_ in _reasons():
+        prompt = derive_interrupt_prompt(reason)
+        blocks = build_interrupt_blocks([Interrupt(id="i-1", name="a", reason=reason)])
+        buttons = [
+            element
+            for block in blocks
+            if block["type"] == "actions"
+            for element in block["elements"]
+        ]
+        read = [parse_button_value(button["value"]) for button in buttons]
+        # Compared as JSON, so that True and 1 are told apart.
+        assert json.dumps(read) == json.dumps(
+            [["i-1", option.value] for option in prompt.options]
+        ), reason
 
 
 def test_default_buttons_answer_with_booleans():
     assert DEFAULT_OPTIONS == (
-        InterruptOption(value=True, label="Approve", style="primary"),
-        InterruptOption(value=False, label="Reject", style="danger"),
+        Opt(value=True, label="Approve", style="primary"),
+        Opt(value=False, label="Reject", style="danger"),
     )
 
 
-def test_a_reason_asking_only_for_text_keeps_the_field_alone():
-    prompt = derive_interrupt_prompt({"message": "Notes?", "input": {}})
-
-    assert prompt.options == ()
-
-
-def test_string_reason_is_kept_verbatim_and_clipped():
-    prompt = derive_interrupt_prompt("<ok> & " + "x" * 12000)
-
-    assert prompt.text.startswith("<ok> & ")
-    assert len(prompt.text) == 12000
-    assert prompt.text.endswith("…")
-
-
-def test_single_key_dict_reason_falls_back_to_a_code_block():
-    prompt = derive_interrupt_prompt({"reason": "Authorize get_patient_vitals"})
-
-    assert prompt.text == ('```\n{\n  "reason": "Authorize get_patient_vitals"\n}\n```')
-    assert prompt.options == DEFAULT_OPTIONS
+# Reasons that are not a dict, and dicts of other shapes.
+OTHER_REASONS = [
+    None,
+    True,
+    0,
+    1.5,
+    "",
+    [],
+    ["a", 1],
+    {},
+    {"reason": "Authorize get_patient_vitals"},
+    {"paths": ["/etc/passwd", "/etc/shadow"]},
+    {"cmd": "```rm```"},
+]
 
 
-def test_raw_data_dict_reason_falls_back_to_a_code_block():
-    prompt = derive_interrupt_prompt({"paths": ["/etc/passwd", "/etc/shadow"]})
-
-    assert prompt.text.startswith("```\n{\n")
-    assert '"/etc/passwd"' in prompt.text
-    assert prompt.options == DEFAULT_OPTIONS
-
-
-def test_none_reason_falls_back_to_a_code_block():
+def test_any_other_json_renders_as_pretty_printed_json_with_the_default_buttons():
+    for reason in OTHER_REASONS:
+        assert derive_interrupt_prompt(reason) == InterruptPrompt(
+            text=_fence(reason), options=DEFAULT_OPTIONS
+        ), reason
+    # Pretty-printed is two-space indents, one item a line.
+    assert derive_interrupt_prompt({"reason": "Authorize"}).text == (
+        '```\n{\n  "reason": "Authorize"\n}\n```'
+    )
     assert derive_interrupt_prompt(None).text == "```\nnull\n```"
-
-
-def test_empty_string_reason_falls_back_to_a_code_block():
     assert derive_interrupt_prompt("").text == '```\n""\n```'
 
 
-def test_code_block_fallback_is_kept_verbatim_and_clipped_inside_the_fence():
-    prompt = derive_interrupt_prompt({"cmd": "<rm> & " + "y" * 13000})
-
-    assert "<rm> &" in prompt.text
-    assert len(prompt.text) == 12000
-    assert prompt.text.endswith("…\n```")
-
-
-def test_almost_structured_reasons_fall_back():
-    base_option = {"value": "y", "label": "Yes"}
-    almost = [
-        {"message": "Sure?", "options": [base_option], "extra": True},
-        {"options": [base_option]},
-        {"message": 42, "options": [base_option]},
-        {"message": "", "options": [base_option]},
-        {"message": "Sure?", "options": "not a list"},
-        {"message": "Sure?", "options": []},
-        {"message": "Sure?", "options": [base_option] * 26},
-        {"message": "Sure?", "options": ["not a dict"]},
-        {"message": "Sure?", "options": [{"value": "y", "emoji": True}]},
-        {"message": "Sure?", "options": [{"label": "Yes"}]},
-        # An unlabelled empty string leaves the button with no label.
-        {"message": "Sure?", "options": [{"value": ""}]},
-        {"message": "Sure?", "options": [{"value": "v" * 1799}]},
-        {"message": "Sure?", "options": [{"value": "y", "label": 42}]},
-        {"message": "Sure?", "options": [{"value": "y", "label": ""}]},
-        {"message": "Sure?", "options": [{"value": "y", "style": "default"}]},
-        {"message": "Sure?", "options": [{"value": "y", "style": 42}]},
-        {"message": "Sure?", "options": [{"value": "y", "style": None}]},
-    ]
-
-    for reason in almost:
-        assert derive_interrupt_prompt(reason).options == DEFAULT_OPTIONS, reason
+def test_a_string_renders_as_itself_with_the_default_buttons():
+    for reason in [
+        'Tool "use_aws" requires human approval. Input: {"region": "us-east-1"}',
+        "<ok> & ",
+        "日本",
+        "```",
+        " ",
+    ]:
+        assert derive_interrupt_prompt(reason) == InterruptPrompt(
+            text=reason, options=DEFAULT_OPTIONS
+        ), reason
 
 
-def test_value_at_the_length_cap_still_matches_the_structured_shape():
-    reason = {"message": "Sure?", "options": [{"value": "v" * 1798}]}
-
-    assert derive_interrupt_prompt(reason).options != DEFAULT_OPTIONS
+def _clipped(text: str, limit: int) -> bool:
+    return len(text) == limit and text.endswith("…")
 
 
-def test_input_reason_renders_a_text_field():
-    reason = {"message": "Which city?", "input": {"label": "City"}}
-
-    assert derive_interrupt_prompt(reason) == InterruptPrompt(
-        text="Which city?",
-        input=InterruptInput(label="City", multiline=False),
-    )
-
-
-def test_input_reason_defaults_and_multiline():
-    prompt = derive_interrupt_prompt({"message": "Notes?", "input": {}})
-    assert prompt.input == InterruptInput(label="Answer", multiline=False)
-
-    multiline = derive_interrupt_prompt(
-        {"message": "Notes?", "input": {"multiline": True}}
-    )
-    assert multiline.input == InterruptInput(label="Answer", multiline=True)
-
-
-def test_mixed_reason_carries_both_buttons_and_field():
-    reason = {
-        "message": "Which city?",
-        "options": [{"value": "tokyo", "label": "Tokyo"}],
-        "input": {"label": "City"},
-    }
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert prompt.options == (InterruptOption(value="tokyo", label="Tokyo"),)
-    assert prompt.input == InterruptInput(label="City", multiline=False)
-
-
-def test_approve_and_reject_take_welts_own_wording_and_values():
-    reason = {"message": "Deploy?", "approve": {}, "reject": {}}
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert prompt.options == DEFAULT_OPTIONS
-    assert prompt.input is None
-
-
-def test_approve_and_reject_are_worded_by_the_reason_when_it_says_so():
-    reason = {
-        "message": "Deploy?",
-        "approve": {"label": "Deploy", "style": "danger"},
-        "reject": {"label": "Cancel"},
-    }
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert prompt.options == (
-        InterruptOption(value=True, label="Deploy", style="danger"),
-        InterruptOption(value=False, label="Cancel", style="danger"),
-    )
-
-
-def test_a_reason_keeps_only_the_decision_it_named():
-    prompt = derive_interrupt_prompt({"message": "Ready?", "approve": {}})
-
-    assert prompt.options == (
-        InterruptOption(value=True, label="Approve", style="primary"),
-    )
-
-
-def test_decisions_render_ahead_of_the_reasons_own_buttons():
-    reason = {
-        "message": "Deploy?",
-        "reject": {},
-        "options": [{"value": "later", "label": "Ask me later"}],
-        "approve": {},
-    }
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert [option.label for option in prompt.options] == [
-        "Approve",
-        "Reject",
-        "Ask me later",
-    ]
-
-
-def test_decisions_combine_with_a_field():
-    reason = {"message": "Deploy?", "approve": {}, "input": {"label": "Or say why"}}
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert prompt.options == (
-        InterruptOption(value=True, label="Approve", style="primary"),
-    )
-    assert prompt.input == InterruptInput(label="Or say why")
-
-
-def test_an_option_answering_as_a_named_decision_falls_back():
-    colliding = [
-        {"message": "Deploy?", "approve": {}, "options": [{"value": True}]},
-        {"message": "Deploy?", "reject": {}, "options": [{"value": False}]},
-    ]
-
-    for reason in colliding:
-        assert derive_interrupt_prompt(reason).options == DEFAULT_OPTIONS, reason
-
-
-def test_a_number_beside_a_named_decision_is_not_a_collision():
-    reason = {"message": "How many?", "approve": {}, "options": [{"value": 1}]}
-
-    prompt = derive_interrupt_prompt(reason)
-
-    assert [option.value for option in prompt.options] == [True, 1]
-
-
-def test_named_decisions_count_against_the_button_cap():
-    base_option = {"value": "y", "label": "Yes"}
-    reason = {
-        "message": "Sure?",
-        "approve": {},
-        "reject": {},
-        "options": [base_option] * 24,
-    }
-
-    assert derive_interrupt_prompt(reason).options == DEFAULT_OPTIONS
-
-
-def test_almost_decision_reasons_fall_back():
-    almost = [
-        {"message": "Deploy?", "approve": "yes"},
-        {"message": "Deploy?", "approve": {"value": True}},
-        {"message": "Deploy?", "approve": {"label": ""}},
-        {"message": "Deploy?", "approve": {"label": 42}},
-        {"message": "Deploy?", "approve": {"style": "default"}},
-        {"message": "Deploy?", "approve": {"style": 42}},
-        {"message": "Deploy?", "reject": {"style": None}},
-    ]
-
-    for reason in almost:
-        assert derive_interrupt_prompt(reason).options == DEFAULT_OPTIONS, reason
-
-
-def test_almost_input_reasons_fall_back():
-    almost = [
-        {"message": "Q?", "input": "not a dict"},
-        {"message": "Q?", "input": {"label": ""}},
-        {"message": "Q?", "input": {"label": 42}},
-        {"message": "Q?", "input": {"multiline": "yes"}},
-        {"message": "Q?", "input": {"placeholder": "hm"}},
-        {"message": "Q?", "input": {}, "options": "not a list"},
-        {"message": "Q?", "input": {}, "extra": True},
-    ]
-
-    for reason in almost:
-        prompt = derive_interrupt_prompt(reason)
-        assert prompt.input is None, reason
-        assert prompt.options == DEFAULT_OPTIONS, reason
+def test_a_body_past_its_budget_is_cut_to_it_with_an_ellipsis():
+    for limit in [20, 12000]:
+        for length in [limit - 1, limit, limit + 1, limit + 2]:
+            long = "<b>&" + "x" * (length - 4)
+            kw = {} if limit == 12000 else {"text_limit": limit}
+            for reason in [long, {"message": long, "options": [{"value": "y"}]}]:
+                text = derive_interrupt_prompt(reason, **kw).text
+                if length <= limit:
+                    assert text == long, (limit, length)
+                else:
+                    assert _clipped(text, limit), (limit, length)
+                    assert text[:-1] == long[: limit - 1]
+            # A fenced body is cut inside the fence, the fence kept whole.
+            reason = ["x" * (length - len(_fence([""])))]
+            text = derive_interrupt_prompt(reason, **kw).text
+            if length <= limit:
+                assert text == _fence(reason), (limit, length)
+            else:
+                assert len(text) == limit and text.endswith("…\n```")
+                assert text[: limit - 5] == _fence(reason)[: limit - 5]
 
 
 # --- build_interrupt_blocks ---------------------------------------------------
