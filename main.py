@@ -12,7 +12,13 @@ import os
 import signal
 
 import boto3
-from cobito import QueuedRequest, close_open_streams, poll_queue
+from cobito import (
+    QueuedRequest,
+    close_open_streams,
+    poll_queue,
+    queue_region,
+    scopes_from_header,
+)
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncAck, AsyncApp
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -24,7 +30,6 @@ from app.agent_service import init_client, init_url_client, log_local_mode
 from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PATTERN
 from app.bolt_middlewares import before_authorize
 from app.env import Env, load_env, require_env
-from app.queue_logic import queue_region, scopes_from_header
 
 logger = logging.getLogger(__name__)
 

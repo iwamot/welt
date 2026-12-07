@@ -18,7 +18,7 @@ import logging
 import os
 from collections.abc import Mapping
 
-from cobito import QueuedRequest, answer_queued_message
+from cobito import QueuedRequest, answer_queued_message, scopes_from_header
 from slack_bolt import Ack, App, BoltContext
 from slack_bolt.adapter.aws_lambda import SlackRequestHandler
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -36,7 +36,7 @@ from app.env import (
     load_env,
     require_env,
 )
-from app.queue_logic import is_sqs_event, scopes_from_header
+from app.queue_logic import is_sqs_event
 from app.secret_service import fetch_slack_secret
 
 logger = logging.getLogger(__name__)

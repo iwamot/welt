@@ -12,10 +12,9 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from cobito import Modality, parse_file_input_modalities
+from cobito import Modality, parse_file_input_modalities, queue_region
 
 from app.agent_logic import is_harness_arn, parse_arn_region, split_endpoint_arn
-from app.queue_logic import queue_region
 
 
 @dataclass(frozen=True)
@@ -209,8 +208,10 @@ def _get_queue_url(environ: Mapping[str, str], name: str) -> str | None:
     value = environ.get(name)
     if not value:
         return None
-    # Raises, naming the variable, when the value is not a queue URL.
-    queue_region(value)
+    try:
+        queue_region(value)
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from None
     return value
 
 
