@@ -243,10 +243,12 @@ class AguiRunReader:
         }
         # Agents at work side by side interleave their messages, and a break at
         # every switch would only scatter them, so one comes only after a
-        # message has ended. A chunk ends it by opening the next.
-        if event.get("type") == "TEXT_MESSAGE_END":
+        # message has ended. A chunk ends it by opening the next. A
+        # sub-agent's text is not the reply, so it ends none of it.
+        of_reply = event.get("subagentRunId") is None
+        if of_reply and event.get("type") == "TEXT_MESSAGE_END":
             self._text_closed = True
-        elif event.get("type") == "TEXT_MESSAGE_CHUNK" and self._text_id:
+        elif of_reply and event.get("type") == "TEXT_MESSAGE_CHUNK" and self._text_id:
             self._text_closed |= event.get("messageId", self._text_id) != self._text_id
         rendered = [
             self._with_gap(each, event.get("messageId"))
@@ -333,6 +335,12 @@ def parse_agui_event(
             renders as nothing.
     """
     match event.get("type"):
+        case "TEXT_MESSAGE_CONTENT" | "TEXT_MESSAGE_CHUNK" if (
+            event.get("subagentRunId") is not None
+        ):
+            # A sub-agent's answer goes to the agent that called it, which
+            # gives the reply.
+            return []
         case "TEXT_MESSAGE_CONTENT" | "TEXT_MESSAGE_CHUNK":
             delta = event.get("delta")
             return [TextDelta(text=delta)] if delta else []
