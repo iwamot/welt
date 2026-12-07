@@ -658,7 +658,7 @@ async def stream_agent_reply_to_slack(
     `cobito.ReplyRenderer`: text is appended as Markdown, and each tool shows
     as a task, marked complete (or error) when its tool result arrives — or
     when the next text or tool does, for agents that do not send tool
-    results. A generated file is uploaded to the thread, where it appears as
+    results. The model thinking shows as a task until its next text or tool. A generated file is uploaded to the thread, where it appears as
     its own message alongside the streamed reply. The message
     is finalized with chat.stopStream; a run that rendered nothing (one that
     stopped on interrupts alone) leaves no streamed message at all. A reply

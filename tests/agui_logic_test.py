@@ -10,7 +10,14 @@ from copy import deepcopy
 from itertools import product
 
 import pytest
-from cobito import CONVERSE_FORMATS, FileOutput, TextDelta, ToolResult, ToolUse
+from cobito import (
+    CONVERSE_FORMATS,
+    FileOutput,
+    TextDelta,
+    Thinking,
+    ToolResult,
+    ToolUse,
+)
 
 from app.agui_logic import (
     AguiRunReader,
@@ -173,7 +180,12 @@ def test_a_file_travels_as_the_part_of_its_kind(file_format: str):
         ),
         ({"type": "RUN_FINISHED"}, []),
         ({"type": "RUN_STARTED"}, []),
+        (
+            {"type": "REASONING_START", "messageId": "r"},
+            [Thinking(thinking_id="r")],
+        ),
         ({"type": "REASONING_MESSAGE_CONTENT", "delta": "hmm"}, []),
+        ({"type": "REASONING_END", "messageId": "r"}, []),
         ({"type": "SOMETHING_NEW"}, []),
         ({}, []),
     ],
