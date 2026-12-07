@@ -14,7 +14,7 @@ import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
-from cobito import FileOutput, TextDelta, ToolResult, ToolUse
+from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,7 @@ class RunStopped(FinalStreamError):
 RenderEvent = (
     TextDelta
     | ToolUse
+    | Thinking
     | ToolResult
     | FileOutput
     | Interrupt

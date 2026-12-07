@@ -18,7 +18,14 @@ from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import TypeGuard
 
-from cobito import CONVERSE_FORMATS, TextDelta, ToolResult, ToolUse, parse_form
+from cobito import (
+    CONVERSE_FORMATS,
+    TextDelta,
+    Thinking,
+    ToolResult,
+    ToolUse,
+    parse_form,
+)
 
 from app.converse_logic import (
     ContentBlock,
@@ -277,8 +284,8 @@ class AguiRunReader:
 
     def _with_gap(self, event: RenderEvent, message_id: str | None) -> RenderEvent:
         """Start a text message that follows another on a line of its own."""
-        if isinstance(event, ToolUse):
-            # The tool shows between the texts.
+        if isinstance(event, ToolUse | Thinking):
+            # The task shows between the texts.
             self._text_id = None
         if not isinstance(event, TextDelta):
             return event
@@ -329,6 +336,10 @@ def parse_agui_event(
         case "TEXT_MESSAGE_CONTENT" | "TEXT_MESSAGE_CHUNK":
             delta = event.get("delta")
             return [TextDelta(text=delta)] if delta else []
+        case "REASONING_START":
+            # Only that the model thinks shows: the reasoning may repeat the
+            # system prompt, and some models send none of it.
+            return [Thinking(thinking_id=event.get("messageId"))]
         case "TOOL_CALL_START":
             return [
                 ToolUse(name=event["toolCallName"], tool_use_id=event["toolCallId"])

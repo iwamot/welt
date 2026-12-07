@@ -115,6 +115,7 @@ A message that carries files has a list of parts as its `content`: the text, the
 | Event | Welt renders it as |
 |---|---|
 | `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_CHUNK` | A chunk of the streamed reply, as standard Markdown |
+| `REASONING_START` | A "thinking" indicator, closed when the model writes or calls a tool. What the model thinks is not shown |
 | `TOOL_CALL_START`, `TOOL_CALL_CHUNK` | A "using tool" indicator |
 | `TOOL_CALL_RESULT` | Closes that tool's indicator |
 | `CUSTOM` named `welt.file` | A file uploaded into the thread, as [below](#files-the-agent-makes) |
