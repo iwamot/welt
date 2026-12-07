@@ -122,7 +122,7 @@ A message that carries files has a list of parts as its `content`: the text, the
 | `RUN_FINISHED` with an interrupt outcome | A question, as [below](#questions) |
 | `RUN_ERROR` | A reply failure notice |
 
-A reply that a `MESSAGES_SNAPSHOT` carries but no text event streamed is rendered from the snapshot. Welt ignores every other event.
+A reply that a `MESSAGES_SNAPSHOT` carries but no text event streamed is rendered from the snapshot. Text that carries a `subagentRunId` is a sub-agent's answer to the agent that called it, and is not rendered; the sub-agent's tool calls are. Welt ignores every other event.
 
 ## Questions
 

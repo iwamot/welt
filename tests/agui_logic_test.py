@@ -141,6 +141,8 @@ def test_a_file_travels_as_the_part_of_its_kind(file_format: str):
         ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi"}, [TextDelta(text="hi")]),
         ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi"}, [TextDelta(text="hi")]),
         ({"type": "TEXT_MESSAGE_CHUNK", "messageId": "m"}, []),
+        ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi", "subagentRunId": "c"}, []),
+        ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi", "subagentRunId": "c"}, []),
         (
             {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"},
             [ToolUse(name="now", tool_use_id="c")],
@@ -655,6 +657,24 @@ def test_text_messages_are_kept_apart():
     # Two at once are not scattered over lines of their own.
     mixed = [_text("a", "O"), _text("b", "T"), _text("a", "ne"), _text("b", "wo")]
     assert _shown(*mixed, finish) == "OTnewo"
+
+
+def test_a_sub_agent_shows_its_tools_but_not_its_answer():
+    finish = {"type": "RUN_FINISHED"}
+    inner = [
+        {**_text("s", "It is 9.", kind), "subagentRunId": "c"}
+        for kind in ("CONTENT", "CHUNK")
+    ]
+    ended = {**_ends("s"), "subagentRunId": "c"}
+    inner_tool = {**_TOOL, "toolCallId": "c::d", "subagentRunId": "c"}
+    one = [_text("a", "One"), _ends("a")]
+
+    assert _shown(_TOOL, inner_tool, *inner, ended, _text("z", "9."), finish) == (
+        "||9."
+    )
+    # Its end does not end the reply's text, so no break comes of it.
+    assert _shown(_text("a", "On"), *inner, ended, _text("b", "e"), finish) == "One"
+    assert _shown(*one, *inner, ended, _text("b", "Two"), finish) == "One\n\nTwo"
 
 
 def test_a_last_reply_that_was_not_streamed_follows_what_was():
