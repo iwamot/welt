@@ -10,13 +10,12 @@ agent's response is still being read; it fails it at every position and in
 every way it can fail, and then each call that failure brings about, such as
 a retry.
 
-Whatever fails, every response from the agent is closed.
-What Slack's failures leave in the thread is `reply_failures_test`'s to
-check; for the agent's own, a request
-that another try may get past is tried again, so one failure of that kind
-leaves the whole reply. Otherwise the thread holds the part that arrived
-followed by one note, which says what ended the reply: the agent was busy,
-or Welt may not call it, or the reply failed.
+Whatever fails, every response from the agent is closed. What Slack's
+failures leave in the thread is `reply_failures_test`'s to check; for the
+agent's own, a request that another try may get past is tried again, so one
+failure of that kind leaves the whole reply. Otherwise the thread holds the
+part that arrived followed by one note, which says what ended the reply: the
+agent was busy, or Welt may not call it, or the reply failed.
 """
 
 from __future__ import annotations
