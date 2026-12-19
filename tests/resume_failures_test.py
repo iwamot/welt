@@ -1,30 +1,35 @@
-"""What answering the agent's question leaves when one call fails.
+"""What answering the agent's question leaves when a call fails.
 
 `respond_to_interrupt_action` runs here as it runs for a press of the
 question's Approve button: it marks the question, records the answer under
 it, reads the thread, resumes the agent on AgentCore Runtime, and streams the
 rest of the reply. Slack and the agent are the fakes of
-`reply_failures_test`, and each run fails exactly one of the calls, at every
-position and in every way that call can fail.
+`reply_failures_test`, and each run fails one of the calls, at every
+position and in every way that call can fail, and, once more, each call
+that failure brought about, such as the post of a note.
 
-Whatever fails, the press must not raise, no streamed message may be left
-open, the reaction that went on must come off unless taking it off is what
-failed, and every response from the agent must be closed by the time the
-handler returns. The thread must end with either the whole reply or one
+Whatever fails, no streamed message may be left open unless Slack refused
+to close it twice, the reaction that went on must come off unless taking it
+off is what failed, and every response from the agent must be closed by the
+time the handler returns. The press raises only when a note could not be
+posted. Otherwise the thread must end with either the whole reply or one
 note. A resume that fails before its reply started puts its note under the
 question and opens no reply; the note says why, as a reply's does, and is
 the resume-failure notice when the reason is not the agent's silence or
-refusal. A failure after the reply started leaves the part that arrived
-followed by the note.
+refusal. When the note cannot go under the question either, the reply's
+failure note is posted in the thread instead. A failure after the reply
+started leaves the part that arrived followed by the note.
 """
 
 from __future__ import annotations
 
+import aiohttp
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
 from cobito._stream import _open_streams
 from footfault import Boundary, Failure, cases
 from slack_bolt.context.base_context import BaseContext
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import agent_service, bolt_listeners
@@ -157,17 +162,21 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         bot_token=None,
     )
 
-    async def press() -> int:
-        await respond_to_interrupt_action(
-            env=env,
-            context=context,
-            body={"message": message, "state": {"values": {}}},
-            payload=approve,
-            client=slack,
-        )
+    async def press() -> tuple[int, Exception | None]:
+        raised = None
+        try:
+            await respond_to_interrupt_action(
+                env=env,
+                context=context,
+                body={"message": message, "state": {"values": {}}},
+                payload=approve,
+                client=slack,
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            raised = error
         # Counted while the loop still runs: once it ends, it closes what
         # was left open.
-        return sum(not body.closed for body in agent.bodies)
+        return sum(not body.closed for body in agent.bodies), raised
 
     def before() -> None:
         slack.reset()
@@ -179,7 +188,12 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         slack, "chat_update", answer=slack.chat_update, failures=ANY_SLACK_CALL
     )
     # The thread has no files, so the bucket is never asked.
-    runs = cases(press, [*boundaries(slack, agent, FakeS3()), update], before=before)
+    runs = cases(
+        press,
+        [*boundaries(slack, agent, FakeS3()), update],
+        before=before,
+        second_failures=True,
+    )
     happy = next(runs)
     whole = dict(slack.messages)
     question, reply = whole[ASKED], reply_text(slack)
@@ -191,7 +205,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
     assert question != slack.question
     assert len(whole) == 2
     assert not any(note in "".join(whole.values()) for note in NOTES)
-    assert happy.result == 0
+    assert happy.result == (0, None)
     # Up to here the resume has not started its reply: reading the thread
     # and the agent's first event come before the reply is opened.
     opened = next(
@@ -205,13 +219,36 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         checked += 1
         assert case.failed_call is not None
         failed = case.failed_call.boundary.name
-        assert not slack.open, str(case)
+        failures = [
+            (call.boundary.name, failure)
+            for call, failure in (
+                (case.failed_call, case.failure),
+                (case.then_call, case.then_failure),
+            )
+            if call is not None
+        ]
+        names = [name for name, _ in failures]
+        # A message whose closing Slack refused twice has nothing left to
+        # close it.
+        if names.count("chat_stopStream") < 2:
+            assert not slack.open, str(case)
         assert not _open_streams, str(case)
-        if failed != "reactions_remove":
+        if "reactions_remove" not in names:
             assert not slack.reacted, str(case)
-        assert case.result == 0, str(case)
+        assert isinstance(case.result, tuple), str(case)
+        open_bodies, raised = case.result
+        assert open_bodies == 0, str(case)
         text = slack.text()
         notes = [note for note in NOTES if note in text]
+        if raised is not None:
+            # Only a note that could not be posted fails the resume itself.
+            assert case.then_call is not None, str(case)
+            assert case.then_call.boundary.name in (
+                "chat_postMessage",
+                "chat_update",
+            ), str(case)
+            assert not notes, (str(case), text)
+            continue
         if not notes:
             # The presser's name only decorates the answer under the
             # question, so one that cannot be read shows as their ID.
@@ -222,18 +259,31 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         [note] = notes
         assert text.count(note) == 1, (str(case), text)
         resuming = failed in RESUMING and (case.failed_at or 0) < opened
+        if (
+            resuming
+            and case.then_call is not None
+            and case.then_call.boundary.name == "chat_update"
+        ):
+            # The note could not go under the question, so the reply's
+            # failure note says the resume failed, in a post of its own.
+            assert note == REPLY_FAILURE_TEXT, (str(case), text)
+            assert note not in slack.messages[ASKED], (str(case), text)
+            continue
         assert (note in slack.messages[ASKED]) == resuming, (str(case), text)
         if resuming:
             # The resume failed before its reply: the note is under the
             # question, says why, and no reply was opened.
             assert len(slack.messages) == 1, (str(case), slack.messages)
-            expected = REASONS.get(case.failure, RESUME_FAILURE_TEXT)
+            # The failure that ended the resume says why.
+            reasons = [f for _, f in reversed(failures) if f in REASONS]
+            expected = REASONS[reasons[0]] if reasons else RESUME_FAILURE_TEXT
             assert note == expected, (str(case), text)
             continue
         arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
         assert reply.startswith(arrived), (str(case), slack.messages)
-        if case.failure in REASONS and arrived:
-            assert note == REASONS[case.failure], (str(case), text)
+        reasons = [f for _, f in reversed(failures) if f in REASONS]
+        if reasons and arrived:
+            assert note == REASONS[reasons[0]], (str(case), text)
     assert checked >= len(happy.calls)
 
 
