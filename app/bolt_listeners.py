@@ -15,7 +15,14 @@ answered. All classification and formatting is delegated to the pure
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+)
+from contextlib import aclosing
 from dataclasses import replace
 from uuid import uuid4
 
@@ -384,7 +391,9 @@ async def answer_in_thread(
             # A resend gets a thread of its own too: the one the failed try
             # ran on may hold what it left there.
             agui_thread_id = build_thread_id(session_id, turn_id=str(uuid4()))
-            events = arrival.watch(
+            # A failed Slack call stops the reading here, so the stream is
+            # closed here too, and the agent's response with it.
+            async with aclosing(
                 stream_agent_events(
                     agent_arn=env.agent_arn,
                     agent_qualifier=env.agent_qualifier,
@@ -406,18 +415,18 @@ async def answer_in_thread(
                     # Only a queued request is asked by nobody.
                     last_is_posted=runtime_user_id is not None,
                 )
-            )
-            await stream_reply_with_interrupt_prompt(
-                env=env,
-                client=client,
-                channel_id=channel_id,
-                thread_ts=reply_thread_ts,
-                streamer=streamer,
-                events=events,
-                session_id=session_id,
-                metadata=metadata,
-                agui_thread_id=agui_thread_id,
-            )
+            ) as stream:
+                await stream_reply_with_interrupt_prompt(
+                    env=env,
+                    client=client,
+                    channel_id=channel_id,
+                    thread_ts=reply_thread_ts,
+                    streamer=streamer,
+                    events=arrival.watch(stream),
+                    session_id=session_id,
+                    metadata=metadata,
+                    agui_thread_id=agui_thread_id,
+                )
 
         await send_with_resend(
             replies,
@@ -782,6 +791,7 @@ async def respond_to_interrupt_action(
     )
     streamer = None
     waiting = None
+    events: AsyncGenerator[RenderEvent, None] | None = None
     file_cache = open_file_cache(env.file_bucket, context.team_id)
     try:
         action_id = payload.get("action_id")
@@ -1029,6 +1039,11 @@ async def respond_to_interrupt_action(
             streamer=streamer,
         )
     finally:
+        # The resumed reply is read no further, whether it ended, failed, or
+        # stopped at its first event: its response is closed here rather than
+        # whenever the stream is collected.
+        if events is not None:
+            await events.aclose()
         if waiting is not None:
             await waiting.clear()
         if file_cache is not None:
@@ -1048,7 +1063,7 @@ async def resume_run(
     state: CollectionState,
     session_id: str,
     runtime_user_id: str,
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     """
     Gather what an interrupted run is resumed with, and resume it.
 
@@ -1087,17 +1102,20 @@ async def resume_run(
         message_ts=message_ts,
         user_id=user_id,
     )
-    async for event in stream_agent_resume_events(
-        agent_arn=env.agent_arn,
-        agent_qualifier=env.agent_qualifier,
-        messages=messages,
-        held=held,
-        answers=build_agui_answers(state),
-        thread_id=state.agui_thread_id,
-        session_id=session_id,
-        user_id=runtime_user_id,
-    ):
-        yield event
+    async with aclosing(
+        stream_agent_resume_events(
+            agent_arn=env.agent_arn,
+            agent_qualifier=env.agent_qualifier,
+            messages=messages,
+            held=held,
+            answers=build_agui_answers(state),
+            thread_id=state.agui_thread_id,
+            session_id=session_id,
+            user_id=runtime_user_id,
+        )
+    ) as events:
+        async for event in events:
+            yield event
 
 
 async def read_interrupted_conversation(

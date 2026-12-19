@@ -10,7 +10,10 @@ blocking read of the response are pushed to a worker thread to keep the
 event loop free. A reply is not always read to its end — an error event, or
 a failed Slack call while the reply is being rendered, ends the run there —
 so every path closes its response on the way out instead of leaving the
-connection to be reclaimed whenever the stream is finalized. A stream that
+connection to be reclaimed whenever the stream is finalized. A failure in
+the caller leaves the stream where it was, so a caller that stops reading
+closes the stream it was given, and the stream closes the read beneath it.
+A stream that
 falls silent past the read timeout ends as `AgentSilenceTimeout`, which
 tells a slow agent apart from a broken one.
 """
@@ -21,7 +24,8 @@ import asyncio
 import http.client
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import aclosing
 from uuid import uuid4
 
 import boto3
@@ -174,7 +178,7 @@ def stream_agent_events(
     user_id: str | None,
     thread_id: str,
     last_is_posted: bool = True,
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     """
     Invoke the agent and stream render events parsed from its reply.
 
@@ -192,8 +196,9 @@ def stream_agent_events(
             a queued request is not.
 
     Returns:
-        AsyncIterator[RenderEvent]: Text deltas, tool-use indicators, and
-            stream errors.
+        AsyncGenerator[RenderEvent, None]: Text deltas, tool-use
+            indicators, and stream errors. A caller that stops reading
+            before the end closes it.
     """
     payload = build_run_input(
         messages,
@@ -222,7 +227,7 @@ def stream_agent_resume_events(
     thread_id: str,
     session_id: str,
     user_id: str,
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     """
     Resume an interrupted run with the collected answers.
 
@@ -242,7 +247,8 @@ def stream_agent_resume_events(
         user_id (str): The runtimeUserId (the presser's verified identity).
 
     Returns:
-        AsyncIterator[RenderEvent]: The resumed reply's render events.
+        AsyncGenerator[RenderEvent, None]: The resumed reply's render
+            events. A caller that stops reading before the end closes it.
     """
     payload = build_run_input(
         messages,
@@ -276,7 +282,7 @@ def _stream_payload(
     session_id: str,
     user_id: str | None,
     reader: AguiRunReader,
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     """Send a payload to wherever the agent is, and stream what it replies."""
     if agent_arn is None and _http_client is not None:
         events = _stream_http_events(
@@ -299,8 +305,8 @@ def _stream_payload(
 
 
 async def _name_failures(
-    events: AsyncIterator[RenderEvent],
-) -> AsyncIterator[RenderEvent]:
+    events: AsyncGenerator[RenderEvent, None],
+) -> AsyncGenerator[RenderEvent, None]:
     # A read timeout means the stream went quiet, which is not always a
     # stalled connection: a model that thinks before it speaks sends nothing
     # while it does. Naming that case as its own exception is what lets a
@@ -309,8 +315,9 @@ async def _name_failures(
     # in one place, and only the agent's stream runs inside this scope, so a
     # bare TimeoutError here (which asyncio raises too) can only be a read.
     try:
-        async for render_event in events:
-            yield render_event
+        async with aclosing(events):
+            async for render_event in events:
+                yield render_event
     except (ReadTimeoutError, TimeoutError) as error:
         raise AgentSilenceTimeout from error
     except (EndpointConnectionError, ConnectionRefusedError) as error:
@@ -337,7 +344,7 @@ async def _stream_runtime_events(
     session_id: str,
     user_id: str | None,
     reader: AguiRunReader,
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     payload_bytes = json.dumps(payload).encode("utf-8")
 
     def invoke() -> dict:
@@ -363,7 +370,7 @@ async def _stream_runtime_events(
 
 async def _stream_http_events(
     *, payload: dict, session_id: str, user_id: str | None, reader: AguiRunReader
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
     stream = await asyncio.to_thread(
@@ -378,7 +385,7 @@ async def _stream_http_events(
 
 async def _stream_local_events(
     *, payload: dict, session_id: str, reader: AguiRunReader
-) -> AsyncIterator[RenderEvent]:
+) -> AsyncGenerator[RenderEvent, None]:
     connection = http.client.HTTPConnection(
         LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
     )

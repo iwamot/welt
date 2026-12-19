@@ -8,12 +8,13 @@ one of the calls, at every position and in every way that call can fail.
 
 Whatever fails, the reply must not raise, no streamed message may be left
 open, the reaction that went on must come off unless taking it off is what
-failed, and every response from the agent must be closed. The thread must
-end with either the whole reply or the part that arrived followed by one
-note, and the note says what happened: the agent went quiet, was busy, or
-could not be reached, or the reply failed. A failure before anything
-arrived is sent again unless no other try can avoid it, so it leaves the
-whole reply.
+failed, and every response from the agent must be closed by the time the
+handler returns, not left for the event loop to close once nothing refers
+to it. The thread must end with either the whole reply or the part that
+arrived followed by one note, and the note says what happened: the agent
+went quiet, was busy, or could not be reached, or the reply failed. A
+failure before anything arrived is sent again unless no other try can
+avoid it, so it leaves the whole reply.
 """
 
 from __future__ import annotations
@@ -337,7 +338,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
         assert isinstance(messages, list)
         return messages
 
-    async def answer() -> None:
+    async def answer() -> int:
         await answer_in_thread(
             env=env,
             client=slack,
@@ -353,6 +354,9 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
             waiting_ts=POST,
             read_replies=read_replies,
         )
+        # Counted while the loop still runs: once it ends, it closes what
+        # was left open.
+        return sum(not body.closed for body in agent.bodies)
 
     def before() -> None:
         slack.reset()
@@ -374,6 +378,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
     }
     assert not any(note in whole for note in NOTES)
     assert len(agent.bodies) == 1
+    assert happy.result == 0
 
     checked = 0
     for case in runs:
@@ -385,7 +390,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
         assert not _open_streams, str(case)
         if failed != "reactions_remove":
             assert not slack.reacted, str(case)
-        assert all(body.closed for body in agent.bodies), str(case)
+        assert case.result == 0, str(case)
         notes = [note for note in NOTES if note in text]
         final = case.failure is not None and case.failure in FINAL_NOTES
         if final or notes:
