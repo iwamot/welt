@@ -1,0 +1,404 @@
+"""What a reply leaves in its thread when one call to Slack or the agent fails.
+
+`answer_in_thread` runs here as it runs for a post: it reads the thread and
+the names in it from Slack, invokes the agent on AgentCore Runtime, and
+streams the reply back. Slack is a fake that keeps the thread's state, the
+agent's reply is a fixed stream of AG-UI events, and each run fails exactly
+one of the calls, at every position and in every way that call can fail.
+
+Whatever fails, the reply must not raise, no streamed message may be left
+open, the reaction that went on must come off unless taking it off is what
+failed, and every response from the agent must be closed. The thread must
+end with either the whole reply or the part that arrived followed by one
+note, and the note says what happened: the agent went quiet, was busy, or
+could not be reached, or the reply failed. A failure before anything
+arrived is sent again unless no other try can avoid it, so it leaves the
+whole reply.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Iterator
+
+import aiohttp
+import pytest
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
+from cobito._stream import _open_streams
+from footfault import Boundary, Failure, cases, raises
+from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
+
+from app import agent_service, bolt_listeners
+from app.bolt_listeners import (
+    AGENT_BUSY_TEXT,
+    AGENT_UNREACHABLE_TEXT,
+    answer_in_thread,
+)
+from app.env import load_env
+
+TEAM = "T0AAA0001"
+CHANNEL = "C0AAA0001"
+PERSON = "U0AAA0001"
+BOT = "U0BOT0001"
+POST = "1700000000.000100"
+AGENT_ARN = (
+    "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
+)
+NOTES = (REPLY_FAILURE_TEXT, TIMEOUT_TEXT, AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT)
+
+
+def response(data: dict[str, object]) -> AsyncSlackResponse:
+    return AsyncSlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="https://slack.com/api/",
+        req_args={},
+        data=data,
+        headers={},
+        status_code=200,
+    )
+
+
+def slack_error(reason: str) -> SlackApiError:
+    return SlackApiError(reason, response({"ok": False, "error": reason}))
+
+
+class FakeSlack(AsyncWebClient):
+    """The thread as Slack keeps it, changed only by calls that succeed.
+
+    The SDK's own `chat_stream` helper runs on it unchanged.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: dict[str, str] = {}
+        self.open: set[str] = set()
+        self.reacted = False
+
+    def reset(self) -> None:
+        self.messages.clear()
+        self.open.clear()
+        self.reacted = False
+
+    def text(self) -> str:
+        """What the bot's messages in the thread say, oldest first."""
+        return "".join(self.messages.values())
+
+    async def conversations_replies(self, **_: object) -> AsyncSlackResponse:
+        post = {
+            "type": "message",
+            "user": PERSON,
+            "ts": POST,
+            "text": f"<@{BOT}> what time is it?",
+        }
+        return response({"ok": True, "messages": [post], "has_more": False})
+
+    async def users_info(self, **kwargs: object) -> AsyncSlackResponse:
+        user = {"id": kwargs.get("user"), "name": "alice", "profile": {}}
+        return response({"ok": True, "user": user})
+
+    async def chat_startStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._next_ts()
+        self.messages[ts] = markdown(kwargs.get("chunks"))
+        self.open.add(ts)
+        return response({"ok": True, "ts": ts})
+
+    async def chat_appendStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._open(kwargs.get("ts"))
+        self.messages[ts] += markdown(kwargs.get("chunks"))
+        return response({"ok": True, "ts": ts})
+
+    async def chat_stopStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._open(kwargs.get("ts"))
+        self.messages[ts] += markdown(kwargs.get("chunks"))
+        self.open.discard(ts)
+        return response({"ok": True, "ts": ts})
+
+    async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._next_ts()
+        self.messages[ts] = str(kwargs.get("text"))
+        return response({"ok": True, "ts": ts})
+
+    async def reactions_add(self, **_: object) -> AsyncSlackResponse:
+        self.reacted = True
+        return response({"ok": True})
+
+    async def reactions_remove(self, **_: object) -> AsyncSlackResponse:
+        self.reacted = False
+        return response({"ok": True})
+
+    def _next_ts(self) -> str:
+        return f"1700000001.{len(self.messages):06d}"
+
+    def _open(self, ts: object) -> str:
+        if not isinstance(ts, str) or ts not in self.open:
+            raise slack_error("message_not_in_streaming_state")
+        return ts
+
+
+def markdown(chunks: object) -> str:
+    """The Markdown text the chunks of a stream call carry."""
+    if not isinstance(chunks, list):
+        return ""
+    return "".join(
+        str(getattr(chunk, "text", ""))
+        for chunk in chunks
+        if getattr(chunk, "type", None) == "markdown_text"
+    )
+
+
+class Body:
+    """The streamed body of an agent's response."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self.lines = lines
+        self.closed = False
+
+    def iter_lines(self) -> Iterator[bytes]:
+        return iter(self.lines)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class Agent:
+    """The responses the agent has given, each a stream of the same reply."""
+
+    def __init__(self) -> None:
+        self.lines: list[bytes] = []
+        self.bodies: list[Body] = []
+
+    def invoke(self, **_: object) -> dict[str, object]:
+        body = Body(self.lines)
+        self.bodies.append(body)
+        return {"response": body}
+
+
+async def read_lines(items: Iterator[bytes]) -> AsyncIterator[bytes]:
+    """Each line of a response, as the read of it gives it."""
+    for item in items:
+        yield item
+
+
+def sse(*events: dict[str, object]) -> list[bytes]:
+    return [f"data: {json.dumps(event)}\n".encode() for event in events]
+
+
+def client_error(status: int, code: str) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        "InvokeAgentRuntime",
+    )
+
+
+ENDPOINT = "https://bedrock-agentcore.us-west-2.amazonaws.com"
+
+# How any Slack call fails: Slack answers with an error, the connection
+# drops again after the SDK's one retry, or the call times out.
+ANY_SLACK_CALL = [
+    raises(lambda: slack_error("internal_error")),
+    raises(lambda: aiohttp.ServerDisconnectedError()),
+    raises(lambda: TimeoutError()),
+]
+# A message that is full refuses what would make it longer.
+FULL = raises(lambda: slack_error("msg_too_long"))
+MARKERS = ("reactions_add", "reactions_remove")
+
+# How the agent fails, and the note each failure ends on. The read timeout
+# bounds the silence between chunks, so it fires while the agent says nothing.
+QUIET = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT))
+BUSY = raises(lambda: client_error(429, "ThrottlingException"))
+FORBIDDEN = raises(lambda: client_error(403, "AccessDeniedException"))
+MISSING = raises(lambda: EndpointConnectionError(endpoint_url=ENDPOINT))
+BROKEN = raises(lambda: client_error(500, "RuntimeClientError"))
+CUT_OFF = raises(
+    lambda: ResponseStreamingError(error="Connection broken: IncompleteRead")
+)
+# Another try cannot get past the agent's silence or refusal, so each ends
+# the reply on a note of its own. Any other failure, when it ends the reply,
+# ends it on REPLY_FAILURE_TEXT.
+FINAL_NOTES: dict[Failure, str] = {
+    QUIET: TIMEOUT_TEXT,
+    BUSY: AGENT_BUSY_TEXT,
+    FORBIDDEN: AGENT_UNREACHABLE_TEXT,
+    MISSING: AGENT_UNREACHABLE_TEXT,
+}
+# What another try may get past, so it is sent again when nothing arrived.
+RESENDABLE = (BROKEN, CUT_OFF)
+
+
+def boundaries(slack: FakeSlack, agent: Agent) -> list[Boundary]:
+    def boundary(name: str, failures: list[Failure]) -> Boundary:
+        return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
+
+    return [
+        boundary("conversations_replies", ANY_SLACK_CALL),
+        boundary("users_info", ANY_SLACK_CALL),
+        boundary("chat_startStream", ANY_SLACK_CALL),
+        boundary("chat_appendStream", [*ANY_SLACK_CALL, FULL]),
+        boundary("chat_stopStream", [*ANY_SLACK_CALL, FULL]),
+        boundary("chat_postMessage", ANY_SLACK_CALL),
+        *(boundary(name, ANY_SLACK_CALL) for name in MARKERS),
+        Boundary(
+            agent_service._get_client(),
+            "invoke_agent_runtime",
+            answer=agent.invoke,
+            failures=[QUIET, BUSY, FORBIDDEN, MISSING, BROKEN],
+        ),
+        Boundary(
+            agent_service,
+            "_iterate_in_thread",
+            answer=read_lines,
+            failures=[QUIET, CUT_OFF],
+        ),
+    ]
+
+
+def text_message(message_id: str, *deltas: str) -> list[dict[str, object]]:
+    start: dict[str, object] = {
+        "type": "TEXT_MESSAGE_START",
+        "messageId": message_id,
+        "role": "assistant",
+    }
+    contents: list[dict[str, object]] = [
+        {"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": delta}
+        for delta in deltas
+    ]
+    end: dict[str, object] = {"type": "TEXT_MESSAGE_END", "messageId": message_id}
+    return [start, *contents, end]
+
+
+RUN = {"threadId": "t", "runId": "r"}
+FINISHED = {"type": "RUN_FINISHED", **RUN}
+QUESTION = {
+    "id": "i-1",
+    "reason": "tool_call",
+    "message": "Approve call to delete_file?",
+    "responseSchema": {
+        "type": "object",
+        "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"],
+    },
+}
+
+SCENARIOS: dict[str, list[dict[str, object]]] = {
+    "text": [
+        {"type": "RUN_STARTED", **RUN},
+        *text_message("m1", "It is ", "half past ", "nine."),
+        FINISHED,
+    ],
+    "tool": [
+        {"type": "RUN_STARTED", **RUN},
+        *text_message("m1", "Let me check."),
+        {"type": "TOOL_CALL_START", "toolCallId": "c1", "toolCallName": "now"},
+        {"type": "TOOL_CALL_END", "toolCallId": "c1"},
+        {"type": "TOOL_CALL_RESULT", "toolCallId": "c1", "content": "09:30"},
+        *text_message("m2", "It is 09:30."),
+        FINISHED,
+    ],
+    "question": [
+        {"type": "RUN_STARTED", **RUN},
+        *text_message("m1", "I need your approval."),
+        {**FINISHED, "outcome": {"type": "interrupt", "interrupts": [QUESTION]}},
+    ],
+}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: str):
+    env = load_env(
+        {
+            "AGENT_ARN": AGENT_ARN,
+            "SLACK_BOT_TOKEN": "xoxb-test",
+            # Every append reaches Slack on its own, so the reply can fail
+            # between its parts.
+            "SLACK_STREAM_BUFFER_SIZE": "1",
+        }
+    )
+    agent_service.init_client(region_name="us-west-2")
+    slack = FakeSlack()
+    agent = Agent()
+    agent.lines = sse(*SCENARIOS[scenario])
+
+    async def read_replies() -> list[dict]:
+        response = await slack.conversations_replies(channel=CHANNEL, ts=POST)
+        messages = response["messages"]
+        assert isinstance(messages, list)
+        return messages
+
+    async def answer() -> None:
+        await answer_in_thread(
+            env=env,
+            client=slack,
+            channel_id=CHANNEL,
+            team_id=TEAM,
+            bot_user_id=BOT,
+            # Only files are downloaded with it, and the thread has none.
+            bot_token=None,
+            bot_scopes=None,
+            recipient_user_id=PERSON,
+            runtime_user_id=PERSON,
+            reply_thread_ts=POST,
+            waiting_ts=POST,
+            read_replies=read_replies,
+        )
+
+    def before() -> None:
+        slack.reset()
+        agent.bodies.clear()
+        _open_streams.clear()
+        # The names are kept for the life of the process; every run reads
+        # them again, so its calls line up with the first run's.
+        bolt_listeners._names = DisplayNames()
+
+    runs = cases(answer, boundaries(slack, agent), before=before)
+    # Each case is checked as it is yielded, while the thread is as its run
+    # left it. The first is the run with no call failing.
+    happy = next(runs)
+    whole = slack.text()
+    assert {str(call.boundary) for call in happy.calls} >= {
+        "FakeSlack.chat_startStream",
+        "FakeSlack.chat_stopStream",
+        "BedrockAgentCore.invoke_agent_runtime",
+    }
+    assert not any(note in whole for note in NOTES)
+    assert len(agent.bodies) == 1
+
+    checked = 0
+    for case in runs:
+        checked += 1
+        text = slack.text()
+        assert case.failed_call is not None
+        failed = case.failed_call.boundary.name
+        assert not slack.open, str(case)
+        assert not _open_streams, str(case)
+        if failed != "reactions_remove":
+            assert not slack.reacted, str(case)
+        assert all(body.closed for body in agent.bodies), str(case)
+        notes = [note for note in NOTES if note in text]
+        final = case.failure is not None and case.failure in FINAL_NOTES
+        if final or notes:
+            expected = FINAL_NOTES.get(case.failure, REPLY_FAILURE_TEXT)
+            assert notes == [expected], (str(case), text)
+            assert text.count(expected) == 1, (str(case), text)
+            arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
+            assert whole.startswith(arrived), (str(case), text)
+            # A failure another try may get past is sent again until
+            # something arrives.
+            assert arrived or case.failure not in RESENDABLE, (str(case), text)
+        else:
+            assert text == whole, str(case)
+        if case.failure is FULL or failed in MARKERS:
+            assert text == whole, str(case)
+    assert checked >= len(happy.calls)
