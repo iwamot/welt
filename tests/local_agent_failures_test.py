@@ -1,0 +1,244 @@
+"""What a reply from the agent on this machine leaves when a request to it fails.
+
+`answer_in_thread` runs as it does for a post, with Welt set up with neither
+AGENT_ARN nor AGENT_URL, so it sends the turn to the agent the AgentCore SDK
+serves locally. That agent is a real HTTP server in the test's own process,
+the server of `http_agent_failures_test`, and Slack is the fake of
+`reply_failures_test`. Each run fails one request to the agent where it is
+sent, one answer of the agent, which may break its reply off or go quiet in
+the middle of it, or one append to the reply in Slack, which stops the reply
+while the agent's reply is still being read; it fails it at every position
+and in every way it can fail, and then each call that failure brings about,
+such as the turn sent again.
+
+Whatever fails, every connection to the agent is closed. What Slack's
+failures leave in the thread is `reply_failures_test`'s to check. For the
+agent's own, the thread ends with the whole reply, or with the part that
+arrived followed by one note: the agent went quiet, was busy, or could not
+be reached, or the reply failed. A reply the agent broke off is never taken
+for a whole one. One failure before anything arrived is sent again unless no
+other try can avoid it, so it leaves the whole reply.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+from collections.abc import Mapping
+
+import aiohttp
+import pytest
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
+from cobito._stream import _open_streams
+from footfault import Boundary, Case, Failure, cases, raises, returns
+from slack_sdk.errors import SlackApiError
+
+from app import agent_service, bolt_listeners
+from app.bolt_listeners import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT, answer_in_thread
+from app.env import load_env
+from tests.http_agent_failures_test import (
+    BROKEN,
+    BUSY,
+    CONFLICT,
+    FORBIDDEN,
+    MISSING,
+    Agent,
+    CutOff,
+    Ended,
+    Stalled,
+    serve,
+)
+from tests.reply_failures_test import (
+    ANY_SLACK_CALL,
+    BOT,
+    CHANNEL,
+    NOTES,
+    PERSON,
+    POST,
+    SCENARIOS,
+    TEAM,
+    FakeSlack,
+    inline,
+    sse,
+)
+
+SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
+# How a request fails where it is sent: no agent is running, or the
+# connection drops.
+NOT_RUNNING = raises(lambda: ConnectionRefusedError("connection refused"))
+RESET = raises(lambda: ConnectionResetError("connection reset by peer"))
+# How long the agent may say nothing before Welt gives up on it, cut short
+# so that a quiet agent is waited for briefly.
+SILENCE_SECONDS = 0.5
+# Failures no other try gets past, and the note each ends the reply on.
+FINAL_NOTES: dict[Failure, str] = {
+    NOT_RUNNING: AGENT_UNREACHABLE_TEXT,
+    FORBIDDEN: AGENT_UNREACHABLE_TEXT,
+    MISSING: AGENT_UNREACHABLE_TEXT,
+    BUSY: AGENT_BUSY_TEXT,
+    CONFLICT: AGENT_BUSY_TEXT,
+}
+
+
+def failed(case: Case) -> list[Failure]:
+    return [
+        failure for failure in (case.failure, case.then_failure) if failure is not None
+    ]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+):
+    # A comment after each event, as a server sends to keep a quiet stream
+    # alive, makes the reply longer than one read of it, so a reply that
+    # stops leaves some of it unread.
+    lines = [
+        line
+        for event in sse(*SCENARIOS[scenario])
+        for line in (event, b": " + b" " * 16384 + b"\n")
+    ]
+    agent = Agent(lines)
+    server = serve(agent)
+    # The agent listens where the test's server does, not on the port a
+    # developer's own agent may be using.
+    monkeypatch.setattr(agent_service, "LOCAL_AGENT_HOST", "127.0.0.1")
+    monkeypatch.setattr(agent_service, "LOCAL_AGENT_PORT", server.server_port)
+    monkeypatch.setattr(agent_service, "_http_client", None)
+    monkeypatch.setattr(agent_service, "LOCAL_AGENT_TIMEOUT", SILENCE_SECONDS)
+    env = load_env(
+        {
+            "SLACK_BOT_TOKEN": "xoxb-test",
+            # Every append reaches Slack on its own, so a reply broken off
+            # midway has shown its part.
+            "SLACK_STREAM_BUFFER_SIZE": "1",
+        }
+    )
+    # The calls are made in one order every run, so each run fails the call
+    # the run with no failure made at the same position.
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    slack = FakeSlack()
+    connections: list[http.client.HTTPConnection] = []
+    request = http.client.HTTPConnection.request
+
+    def sent(
+        connection: http.client.HTTPConnection,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        connections.append(connection)
+        request(connection, method, url, body=body, headers=headers or {})
+
+    async def read_replies() -> list[dict]:
+        replies = await slack.conversations_replies(channel=CHANNEL, ts=POST)
+        messages = replies["messages"]
+        assert isinstance(messages, list)
+        return messages
+
+    async def answer() -> int:
+        try:
+            await answer_in_thread(
+                env=env,
+                client=slack,
+                channel_id=CHANNEL,
+                team_id=TEAM,
+                bot_user_id=BOT,
+                bot_token=env.slack_bot_token,
+                bot_scopes=[],
+                recipient_user_id=PERSON,
+                runtime_user_id=PERSON,
+                reply_thread_ts=POST,
+                waiting_ts=POST,
+                read_replies=read_replies,
+            )
+        except SLACK_FAILURES:
+            # The note could not be posted either.
+            pass
+        return sum(connection.sock is not None for connection in connections)
+
+    def before() -> None:
+        slack.reset()
+        connections.clear()
+        _open_streams.clear()
+        bolt_listeners._names = DisplayNames()
+
+    cut = len(lines) // 2
+    quiet = returns("quiet midway", lambda: Stalled(lines[:cut], SILENCE_SECONDS * 2))
+    final_notes = {**FINAL_NOTES, quiet: TIMEOUT_TEXT}
+    # A reply broken off before anything in it fails as a broken connection,
+    # which another try may get past, not as a reply that ended early.
+    cut_before = returns("cut before anything", lambda: CutOff([]))
+    boundaries = [
+        Boundary(
+            slack,
+            "chat_appendStream",
+            answer=slack.chat_appendStream,
+            failures=ANY_SLACK_CALL,
+        ),
+        Boundary(
+            http.client.HTTPConnection,
+            "request",
+            answer=sent,
+            failures=[NOT_RUNNING, RESET],
+        ),
+        Boundary(
+            agent,
+            "respond",
+            answer=agent.respond,
+            failures=[
+                BUSY,
+                CONFLICT,
+                FORBIDDEN,
+                MISSING,
+                BROKEN,
+                cut_before,
+                returns("cut midway", lambda: CutOff(lines[:cut])),
+                returns("ended midway", lambda: Ended(lines[:cut])),
+                quiet,
+            ],
+        ),
+    ]
+    try:
+        runs = cases(
+            lambda: asyncio.run(answer()),
+            boundaries,
+            before=before,
+            second_failures=True,
+        )
+        happy = next(runs)
+        whole = slack.text()
+        assert happy.result == 0
+        assert whole
+        assert not any(note in whole for note in NOTES)
+
+        for case in runs:
+            text = slack.text()
+            failures = failed(case)
+            assert case.result == 0, str(case)
+            if any(failure in ANY_SLACK_CALL for failure in failures):
+                continue
+            assert not slack.open, str(case)
+            assert not slack.reacted, str(case)
+            notes = [note for note in NOTES if note in text]
+            if not notes:
+                assert text == whole, (str(case), text)
+                continue
+            assert len(notes) == 1, (str(case), text)
+            [note] = notes
+            finals = [final_notes[f] for f in failures if f in final_notes]
+            assert note == (finals[-1] if finals else REPLY_FAILURE_TEXT), (
+                str(case),
+                text,
+            )
+            assert text.count(note) == 1, (str(case), text)
+            arrived = text.replace(f"\n\n{note}", "").replace(note, "")
+            assert whole.startswith(arrived), (str(case), text)
+            # One failure another try may get past is sent again, and
+            # something arrives.
+            once = len(failures) == 1 and failures[0] in (BROKEN, RESET, cut_before)
+            assert arrived or not once, (str(case), text)
+    finally:
+        server.shutdown()
+        server.server_close()

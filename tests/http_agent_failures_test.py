@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -78,7 +79,24 @@ class CutOff(NamedTuple):
     lines: list[bytes]
 
 
-Answer = Whole | Refused | CutOff
+class Ended(NamedTuple):
+    """The agent's reply, ended after so many lines by closing the connection.
+
+    Sent without chunks, a response ends where the connection does, so the
+    break is no error to HTTP.
+    """
+
+    lines: list[bytes]
+
+
+class Stalled(NamedTuple):
+    """The agent's reply, stopped after so many lines for so many seconds."""
+
+    lines: list[bytes]
+    seconds: float
+
+
+Answer = Whole | Refused | CutOff | Ended | Stalled
 
 
 class Agent:
@@ -117,6 +135,17 @@ def serve(agent: Agent) -> ThreadingHTTPServer:
                     self.wfile.write(b"0\r\n\r\n")
                 case CutOff(lines=lines):
                     self._stream(lines)
+                    self.close_connection = True
+                case Stalled(lines=lines, seconds=seconds):
+                    self._stream(lines)
+                    time.sleep(seconds)
+                    self.close_connection = True
+                case Ended(lines=lines):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"".join(line + b"\n" for line in lines))
                     self.close_connection = True
 
         def _stream(self, lines: list[bytes]) -> None:
@@ -264,6 +293,7 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
                 UNAVAILABLE,
                 returns("cut before anything", lambda: CutOff([])),
                 returns("cut midway", lambda: CutOff(lines[:cut])),
+                returns("ended midway", lambda: Ended(lines[:cut])),
             ],
         ),
     ]
