@@ -8,6 +8,7 @@ exclude-newer-span = "P1D"
 
 [options.exclude-newer-package]
 cobito = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 slack-as-markdown = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
@@ -380,6 +381,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f0/3f/514d294319c5eac11494394545de209079f33993e14526c220eab29b2a96/coverage-7.17.0-cp315-cp315t-win_amd64.whl", hash = "sha256:c3e11b81faafb1f063248735c3e2c5c4183fc1db2c7f46782170dd7760dffcbc", size = 229146, upload-time = "2026-10-22T16:06:45.262Z" },
     { url = "https://files.pythonhosted.org/packages/f6/82/c0d8bb0a67df838fc7bc6f4060ffc404fd1154fd18e624d83e6abc41aeef/coverage-7.17.0-cp315-cp315t-win_arm64.whl", hash = "sha256:d472ee1c64868a917a47f02ffb4ac8c22b477f7589d57a3eb0c58b1ad4f0137c", size = 228716, upload-time = "2026-10-22T16:06:47.097Z" },
     { url = "https://files.pythonhosted.org/packages/c9/17/48032919343afa2906112d458aceda2043afdb24a2ee8eb4c60904d8ddf1/coverage-7.17.0-py3-none-any.whl", hash = "sha256:bac487dce0d2aff28ddf1a533a916f771416eee0e493960f611e49037b878e9d", size = 217383, upload-time = "2026-10-22T16:06:48.471Z" },
+]
+
+[[package]]
+name = "footfault"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/55/60/8576e3f39a50b76641d12737e9980fed7017186f2d522925a8750168fb51/footfault-0.1.0.tar.gz", hash = "sha256:ea0aa03bccb484e971ad82fbfa28fe2a1b3abbbfceddc9eddb0463a765449a8a", size = 9790, upload-time = "2026-12-19T06:07:46.895Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/9d/1d763a82aa513d9b06f386b9bf24750ae886077ef3a1674f931eadf2c33c/footfault-0.1.0-py3-none-any.whl", hash = "sha256:d999cd185ca0c79b23514d47bc1fab62d65d2fdb7331c13599422c06f2affc09", size = 7743, upload-time = "2026-12-19T06:07:45.706Z" },
 ]
 
 [[package]]
@@ -974,6 +984,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "awscrt" },
+    { name = "footfault" },
     { name = "pip-licenses" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -993,6 +1004,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "awscrt", specifier = "==0.38.3" },
+    { name = "footfault", specifier = "==0.1.0" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-asyncio", specifier = "==1.5.0" },

@@ -35,6 +35,7 @@ dev = [
     # botocore's login credential provider (`aws login` sessions) needs the
     # CRT; deployed runtimes authenticate with an IAM role instead.
     "awscrt==0.38.3",
+    "footfault==0.1.0",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
@@ -45,7 +46,7 @@ dev = [
 exclude-newer = "1 day"
 # iwamot's own packages are taken as soon as they are released, as Renovate
 # proposes them (no minimum release age for them in iwamot/renovate-config).
-exclude-newer-package = { cobito = "0 days", slack-as-markdown = "0 days" }
+exclude-newer-package = { cobito = "0 days", footfault = "0 days", slack-as-markdown = "0 days" }
 
 [tool.uv.audit]
 # Check the locked packages against OSV malware advisories before any sync
