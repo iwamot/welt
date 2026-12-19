@@ -1,10 +1,12 @@
-"""What a reply leaves in its thread when one call to Slack or the agent fails.
+"""What a reply leaves in its thread when one call it makes fails.
 
 `answer_in_thread` runs here as it runs for a post: it reads the thread and
 the names in it from Slack, invokes the agent on AgentCore Runtime, and
 streams the reply back. Slack is a fake that keeps the thread's state, the
-agent's reply is a fixed stream of AG-UI events, and each run fails exactly
-one of the calls, at every position and in every way that call can fail.
+agent's reply is a fixed stream of AG-UI events. When the thread has an
+image, it is downloaded from a fake of Slack's file host and kept in a fake
+bucket. Each run fails exactly one of the calls, at every position and in
+every way that call can fail.
 
 Whatever fails, the reply must not raise, no streamed message may be left
 open, the reaction that went on must come off unless taking it off is what
@@ -14,13 +16,18 @@ to it. The thread must end with either the whole reply or the part that
 arrived followed by one note, and the note says what happened: the agent
 went quiet, was busy, or could not be reached, or the reply failed. A
 failure before anything arrived is sent again unless no other try can
-avoid it, so it leaves the whole reply.
+avoid it, so it leaves the whole reply. The agent is never asked without
+the image: a download that fails for good fails the reply before it
+starts, and the bucket keeps only the image as downloaded.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Self
 
 import aiohttp
 import pytest
@@ -30,9 +37,10 @@ from botocore.exceptions import (
     ReadTimeoutError,
     ResponseStreamingError,
 )
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
+from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Failure, cases, raises
+from footfault import Boundary, Failure, cases, raises, returns
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -54,6 +62,18 @@ AGENT_ARN = (
     "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
 )
 NOTES = (REPLY_FAILURE_TEXT, TIMEOUT_TEXT, AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT)
+BUCKET = "files"
+IMAGE_URL = "https://files.slack.com/files-pri/T0AAA0001-F0IMAGE01/clock.png"
+IMAGE = b"\x89PNG\r\n\x1a\n a clock"
+# The image as the thread shows it, fixed so that it may be kept.
+IMAGE_FILE = {
+    "id": "F0IMAGE01",
+    "name": "clock.png",
+    "mimetype": "image/png",
+    "size": len(IMAGE),
+    "url_private": IMAGE_URL,
+    "editable": False,
+}
 
 
 def response(data: dict[str, object]) -> AsyncSlackResponse:
@@ -83,6 +103,7 @@ class FakeSlack(AsyncWebClient):
         self.messages: dict[str, str] = {}
         self.open: set[str] = set()
         self.reacted = False
+        self.files: list[dict[str, object]] = []
 
     def reset(self) -> None:
         self.messages.clear()
@@ -99,6 +120,7 @@ class FakeSlack(AsyncWebClient):
             "user": PERSON,
             "ts": POST,
             "text": f"<@{BOT}> what time is it?",
+            "files": self.files,
         }
         return response({"ok": True, "messages": [post], "has_more": False})
 
@@ -176,8 +198,10 @@ class Agent:
     def __init__(self) -> None:
         self.lines: list[bytes] = []
         self.bodies: list[Body] = []
+        self.requests: list[str] = []
 
-    def invoke(self, **_: object) -> dict[str, object]:
+    def invoke(self, **kwargs: object) -> dict[str, object]:
+        self.requests.append(str(kwargs.get("payload")))
         body = Body(self.lines)
         self.bodies.append(body)
         return {"response": body}
@@ -239,7 +263,94 @@ FINAL_NOTES: dict[Failure, str] = {
 RESENDABLE = (BROKEN, CUT_OFF)
 
 
-def boundaries(slack: FakeSlack, agent: Agent) -> list[Boundary]:
+class Download:
+    """What Slack's file host answers one download with."""
+
+    def __init__(self, status: int, content_type: str, content: bytes) -> None:
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+        self._content = content
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def read(self) -> bytes:
+        return self._content
+
+
+def download(_session: aiohttp.ClientSession, url: str, **_: object) -> Download:
+    assert url == IMAGE_URL
+    return Download(200, "image/png", IMAGE)
+
+
+class S3Error(Exception):
+    """An S3 call's failure, carrying its code as botocore's ClientError does."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class S3Body:
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+
+    def read(self) -> bytes:
+        return self._content
+
+
+class FakeS3:
+    """A bucket that keeps what it is given."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def get_object(self, **kwargs: str) -> GetObjectResponse:
+        content = self.objects.get(kwargs["Key"])
+        if content is None:
+            raise S3Error("NoSuchKey")
+        return {"Body": S3Body(content)}
+
+    def put_object(self, **kwargs: str | bytes) -> object:
+        content = kwargs["Body"]
+        assert isinstance(content, bytes)
+        self.objects[str(kwargs["Key"])] = content
+        return {}
+
+
+def answer_with(status: int, content_type: str = "text/plain") -> Failure:
+    return returns(
+        f"{status} {content_type}", lambda: Download(status, content_type, b"")
+    )
+
+
+# How a download fails in a way another attempt clears: the connection fails
+# or goes silent, Slack asks to slow down, or it has a bad moment.
+DOWNLOAD_PASSING = [
+    raises(lambda: aiohttp.ClientConnectionError("connection reset")),
+    raises(lambda: TimeoutError()),
+    answer_with(429),
+    answer_with(503),
+]
+# How a download fails for good: the bot may not read the file, or Slack
+# answers with its sign-in page. The reply fails rather than go on without
+# the file.
+DOWNLOAD_LASTING = [answer_with(403), answer_with(200, "text/html")]
+# How an S3 call fails: the bucket refuses it, or it cannot be reached.
+S3_FAILURES = [
+    raises(lambda: S3Error("AccessDenied")),
+    raises(lambda: ConnectionError("endpoint unreachable")),
+]
+
+
+async def inline[T](call: Callable[..., T], /, *args: object, **kwargs: object) -> T:
+    return call(*args, **kwargs)
+
+
+def boundaries(slack: FakeSlack, agent: Agent, s3: FakeS3) -> list[Boundary]:
     def boundary(name: str, failures: list[Failure]) -> Boundary:
         return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
 
@@ -263,6 +374,14 @@ def boundaries(slack: FakeSlack, agent: Agent) -> list[Boundary]:
             answer=read_lines,
             failures=[QUIET, CUT_OFF],
         ),
+        Boundary(
+            aiohttp.ClientSession,
+            "get",
+            answer=download,
+            failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
+        ),
+        Boundary(s3, "get_object", answer=s3.get_object, failures=S3_FAILURES),
+        Boundary(s3, "put_object", answer=s3.put_object, failures=S3_FAILURES),
     ]
 
 
@@ -316,8 +435,11 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
 }
 
 
+@pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: str):
+def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
+    scenario: str, files: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+):
     env = load_env(
         {
             "AGENT_ARN": AGENT_ARN,
@@ -325,12 +447,26 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
             # Every append reaches Slack on its own, so the reply can fail
             # between its parts.
             "SLACK_STREAM_BUFFER_SIZE": "1",
+            "FILE_INPUT_MODALITIES": "image",
+            "FILE_BUCKET": BUCKET,
         }
     )
+    # The calls are made in one order every run, so each run fails the call
+    # the run with no failure made at the same position.
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     agent_service.init_client(region_name="us-west-2")
     slack = FakeSlack()
+    slack.files = files
     agent = Agent()
     agent.lines = sse(*SCENARIOS[scenario])
+    s3 = FakeS3()
+    monkeypatch.setattr(
+        bolt_listeners,
+        "open_file_cache",
+        lambda bucket, team_id: S3FileCache(s3, bucket=bucket, team_id=team_id),
+    )
+    image = base64.b64encode(IMAGE).decode()
 
     async def read_replies() -> list[dict]:
         response = await slack.conversations_replies(channel=CHANNEL, ts=POST)
@@ -345,9 +481,8 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
             channel_id=CHANNEL,
             team_id=TEAM,
             bot_user_id=BOT,
-            # Only files are downloaded with it, and the thread has none.
-            bot_token=None,
-            bot_scopes=None,
+            bot_token=env.slack_bot_token,
+            bot_scopes=["files:read"],
             recipient_user_id=PERSON,
             runtime_user_id=PERSON,
             reply_thread_ts=POST,
@@ -361,12 +496,14 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
     def before() -> None:
         slack.reset()
         agent.bodies.clear()
+        agent.requests.clear()
+        s3.objects = {}
         _open_streams.clear()
         # The names are kept for the life of the process; every run reads
         # them again, so its calls line up with the first run's.
         bolt_listeners._names = DisplayNames()
 
-    runs = cases(answer, boundaries(slack, agent), before=before)
+    runs = cases(answer, boundaries(slack, agent, s3), before=before)
     # Each case is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
     happy = next(runs)
@@ -379,6 +516,9 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
     assert not any(note in whole for note in NOTES)
     assert len(agent.bodies) == 1
     assert happy.result == 0
+    copies = dict(s3.objects)
+    assert (image in agent.requests[0]) == bool(files)
+    assert len(copies) == len(files)
 
     checked = 0
     for case in runs:
@@ -406,4 +546,11 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(scenario: s
             assert text == whole, str(case)
         if case.failure is FULL or failed in MARKERS:
             assert text == whole, str(case)
+        if failed == "get" and case.failure in DOWNLOAD_LASTING:
+            assert text == REPLY_FAILURE_TEXT, (str(case), text)
+        # The agent is never asked without the files it was meant to see.
+        for request in agent.requests:
+            assert (image in request) == bool(files), str(case)
+        for key, content in s3.objects.items():
+            assert copies.get(key) == content, (str(case), key)
     assert checked >= len(happy.calls)

@@ -57,6 +57,7 @@ from tests.reply_failures_test import (
     RUN,
     TEAM,
     Agent,
+    FakeS3,
     FakeSlack,
     boundaries,
     response,
@@ -177,7 +178,8 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
     update = Boundary(
         slack, "chat_update", answer=slack.chat_update, failures=ANY_SLACK_CALL
     )
-    runs = cases(press, [*boundaries(slack, agent), update], before=before)
+    # The thread has no files, so the bucket is never asked.
+    runs = cases(press, [*boundaries(slack, agent, FakeS3()), update], before=before)
     happy = next(runs)
     whole = dict(slack.messages)
     question, reply = whole[ASKED], reply_text(slack)
