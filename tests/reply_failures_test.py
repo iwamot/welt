@@ -52,6 +52,7 @@ from app import agent_service, bolt_listeners
 from app.bolt_listeners import (
     AGENT_BUSY_TEXT,
     AGENT_UNREACHABLE_TEXT,
+    RUN_STOPPED_TEXT,
     answer_in_thread,
 )
 from app.env import load_env
@@ -246,17 +247,25 @@ MARKERS = ("reactions_add", "reactions_remove")
 LOST = raises(TimeoutError, answered=True)
 
 
-def notes_left(case: Case) -> tuple[int, ...]:
+def notes_left(case: Case, *, note_closes_first: bool = False) -> tuple[int, ...]:
     """How many notes a failed reply may leave: one, or two once two of its
     closes got no answer, since either may be the one that went through,
-    and the note is posted rather than left out."""
+    and the note is posted rather than left out. When the reply's first
+    close is the one with the note, as for a run the agent stopped, two
+    failed closes leave two notes unless Slack refused the first: the note
+    may be in the message, or in the new one it rolled over to, and is
+    posted as well."""
     answered = (None, ANY_SLACK_CALL[0], FULL)
-    unanswered = [
-        call
+    closes = [
+        call.failure
         for call in case.calls
-        if call.boundary.name == "chat_stopStream" and call.failure not in answered
+        if call.boundary.name == "chat_stopStream" and call.failure is not None
     ]
-    return (1, 2) if len(unanswered) >= 2 else (1,)
+    if note_closes_first:
+        unknown = len(closes) == 2 and closes[0] is not ANY_SLACK_CALL[0]
+    else:
+        unknown = len([f for f in closes if f not in answered]) >= 2
+    return (1, 2) if unknown else (1,)
 
 
 # How the agent fails, and the note each failure ends on. The read timeout
@@ -444,6 +453,11 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
         *text_message("m1", "I need your approval."),
         {**FINISHED, "outcome": {"type": "interrupt", "interrupts": [QUESTION]}},
     ],
+    "stopped": [
+        {"type": "RUN_STARTED", **RUN},
+        *text_message("m1", "It is ", "half past "),
+        {**FINISHED, "outcome": {"type": "cancelled"}},
+    ],
 }
 
 
@@ -523,12 +537,17 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     # left it. The first is the run with no call failing.
     happy = next(runs)
     whole = slack.text()
+    # A run the agent stopped ends with a note that says so; the reply is
+    # what comes before it.
+    stop = RUN_STOPPED_TEXT if scenario == "stopped" else None
+    reply = whole.removesuffix(f"\n\n{stop}") if stop else whole
+    assert reply != whole or stop is None
     assert {str(call.boundary) for call in happy.calls} >= {
         "FakeSlack.chat_startStream",
         "FakeSlack.chat_stopStream",
         "BedrockAgentCore.invoke_agent_runtime",
     }
-    assert not any(note in whole for note in NOTES)
+    assert not any(note in reply for note in (*NOTES, RUN_STOPPED_TEXT))
     assert len(agent.bodies) == 1
     assert happy.result == (0, None)
     copies = dict(s3.objects)
@@ -547,8 +566,8 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
-        # close it.
-        if names.count("chat_stopStream") < 2:
+        # close it. A stopped run's reply is closed only once, with its note.
+        if names.count("chat_stopStream") < (1 if scenario == "stopped" else 2):
             assert not slack.open, case
         assert not _open_streams, case
         if "reactions_remove" not in names:
@@ -556,7 +575,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert isinstance(case.result, tuple), case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
-        notes = [note for note in NOTES if note in text]
+        notes = [note for note in (*NOTES, stop) if note and note in text]
         # The failure that ended the reply says which note it ends with.
         finals = [f for _, f in reversed(failed) if f in FINAL_NOTES]
         if raised is not None:
@@ -568,13 +587,18 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             arrived = text
             for note in notes:
                 arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
-            assert whole.startswith(arrived), (case, text)
+            assert reply.startswith(arrived), (case, text)
         elif finals or notes:
             expected = FINAL_NOTES[finals[0]] if finals else REPLY_FAILURE_TEXT
+            # A stopped run still says it was stopped, unless the reply
+            # failed before the agent stopped it.
+            if stop in notes and not finals:
+                expected = stop
             assert notes == [expected], (case, text)
-            assert text.count(expected) in notes_left(case), (case, text)
+            left = notes_left(case, note_closes_first=stop is not None)
+            assert text.count(expected) in left, (case, text)
             arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
-            assert whole.startswith(arrived), (case, text)
+            assert reply.startswith(arrived), (case, text)
             # One failure another try may get past is sent again, and
             # something arrives; a thread of one post has nothing to cut for
             # a third try.
