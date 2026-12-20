@@ -1,9 +1,10 @@
 """What answering the agent's question leaves when a call fails.
 
 `respond_to_interrupt_action` runs here as it runs for a press of the
-question's Approve button: it marks the question, records the answer under
-it, reads the thread, resumes the agent on AgentCore Runtime, and streams the
-rest of the reply. Slack and the agent are the fakes of
+question's Approve button, or of Send under a question asked as a form with a
+date-time, which reads the presser's time zone first: it marks the question,
+records the answer under it, reads the thread, resumes the agent on
+AgentCore Runtime, and streams the rest of the reply. Slack and the agent are the fakes of
 `reply_failures_test`, and each run fails one of the calls, at every
 position and in every way that call can fail, and, once more, each call
 that failure brought about, such as the post of a note.
@@ -101,6 +102,12 @@ class AskingSlack(FakeSlack):
         super().reset()
         self.messages[ASKED] = self.question
 
+    async def users_info(self, **kwargs: object) -> AsyncSlackResponse:
+        # A time zone away from UTC, so that a date-time read without it
+        # shows otherwise.
+        user = {"id": kwargs.get("user"), "name": "alice", "tz": "Asia/Tokyo"}
+        return response({"ok": True, "user": {**user, "profile": {}}})
+
     async def chat_update(self, **kwargs: object) -> AsyncSlackResponse:
         ts = kwargs.get("ts")
         assert isinstance(ts, str)
@@ -108,15 +115,52 @@ class AskingSlack(FakeSlack):
         return response({"ok": True, "ts": ts})
 
 
-def asked() -> tuple[Interrupt, dict, dict]:
-    """The question, the message that asks it, and its Approve button."""
-    [question] = parse_agui_event(
-        {
-            "type": "RUN_FINISHED",
-            **RUN,
-            "outcome": {"type": "interrupt", "interrupts": [QUESTION]},
+# A question asked as a form: when something happens, and how often.
+FORM = Interrupt(
+    id="i-2",
+    name="schedule",
+    reason={"message": "When should it run?"},
+    form_schema={
+        "type": "object",
+        "properties": {
+            "at": {"type": "string", "format": "date-time", "title": "At"},
+            "times": {"type": "number", "title": "Times"},
+        },
+        "required": ["at"],
+    },
+)
+
+
+def filled(times: str) -> dict:
+    """The `state` of a press of Send, with the form's fields entered."""
+    return {
+        "values": {
+            "welt_interrupt_f_0.0": {
+                "welt_form_field": {
+                    "type": "datetimepicker",
+                    "selected_date_time": 1700000000,
+                }
+            },
+            "welt_interrupt_f_0.1": {
+                "welt_form_field": {"type": "plain_text_input", "value": times}
+            },
         }
-    )
+    }
+
+
+def asked(answer: str = "approve") -> tuple[Interrupt, dict, dict]:
+    """The question, the message that asks it, and the button that answers
+    it: Approve, or the form's Send."""
+    if answer == "form":
+        question: object = FORM
+    else:
+        [question] = parse_agui_event(
+            {
+                "type": "RUN_FINISHED",
+                **RUN,
+                "outcome": {"type": "interrupt", "interrupts": [QUESTION]},
+            }
+        )
     assert isinstance(question, Interrupt)
     blocks = build_interrupt_blocks([question])
     state = initial_collection_state([question], agui_thread_id="t", agui_messages=())
@@ -131,13 +175,16 @@ def asked() -> tuple[Interrupt, dict, dict]:
         for block in blocks
         if block.get("type") == "actions"
         for element in block["elements"]
-        if element["text"]["text"] == "Approve"
+        if element["text"]["text"] == ("Send" if answer == "form" else "Approve")
     )
     return question, message, approve
 
 
+@pytest.mark.parametrize("answer", ["approve", "form"])
 @pytest.mark.parametrize("lines", [1, 3])
-def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: int):
+def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
+    lines: int, answer: str
+):
     env = load_env(
         {
             "AGENT_ARN": AGENT_ARN,
@@ -146,7 +193,8 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         }
     )
     agent_service.init_client(region_name="us-west-2")
-    _, message, approve = asked()
+    _, message, button = asked(answer)
+    press_state = filled("2") if answer == "form" else {}
     slack = AskingSlack(build_fallback_text(message["blocks"], default=""))
     agent = Agent()
     agent.lines = sse(
@@ -168,8 +216,8 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
             await respond_to_interrupt_action(
                 env=env,
                 context=context,
-                body={"message": message, "state": {"values": {}}},
-                payload=approve,
+                body={"message": message, "state": press_state},
+                payload=button,
                 client=slack,
             )
         except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
@@ -204,6 +252,10 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
     assert len(whole) == 2
     assert not any(note in "".join(whole.values()) for note in NOTES)
     assert happy.result == (0, None)
+    if answer == "form":
+        # The date-time is read in the presser's time zone.
+        [request] = agent.requests
+        assert "2023-11-15T07:13:20+09:00" in request
     # Up to here the resume has not started its reply: reading the thread
     # and the agent's first event come before the reply is opened.
     opened = next(
@@ -288,3 +340,81 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
 def reply_text(slack: FakeSlack) -> str:
     """What the thread says after the question, whichever messages hold it."""
     return "".join(text for ts, text in slack.messages.items() if ts != ASKED)
+
+
+def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
+    """Send under a form whose answer does not fit it, here a number that is
+    not one, resumes nothing: the question shows what is wrong, for the
+    presser to send again. When it cannot be shown, the reply's failure note
+    says so in the thread instead, and the question is left as it was."""
+    env = load_env({"AGENT_ARN": AGENT_ARN, "SLACK_BOT_TOKEN": "xoxb-test"})
+    agent_service.init_client(region_name="us-west-2")
+    _, message, send = asked("form")
+    slack = AskingSlack(build_fallback_text(message["blocks"], default=""))
+    agent = Agent()
+    context = BaseContext(
+        channel_id=CHANNEL,
+        team_id=TEAM,
+        user_id=PERSON,
+        bot_user_id="U0BOT0001",
+        bot_token=None,
+    )
+
+    async def press() -> Exception | None:
+        try:
+            await respond_to_interrupt_action(
+                env=env,
+                context=context,
+                body={"message": message, "state": filled("x")},
+                payload=send,
+                client=slack,
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            return error
+        return None
+
+    def before() -> None:
+        slack.reset()
+        bolt_listeners._names = DisplayNames()
+
+    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
+    runs = cases(
+        press,
+        [*boundaries(slack, agent, FakeS3()), update],
+        before=before,
+        second_failures=True,
+    )
+    happy = next(runs)
+    shown = dict(slack.messages)
+    assert happy.result is None
+    assert list(shown) == [ASKED]
+    assert shown[ASKED] != slack.question
+    assert not any(note in shown[ASKED] for note in NOTES)
+
+    checked = 0
+    for case in runs:
+        checked += 1
+        names = [
+            call.boundary.name
+            for call in (case.failed_call, case.then_call)
+            if call is not None
+        ]
+        assert not any(
+            call.boundary.name == "invoke_agent_runtime" for call in case.calls
+        ), str(case)
+        if "reactions_remove" not in names:
+            assert not slack.reacted, str(case)
+        text = slack.text()
+        notes = [note for note in NOTES if note in text]
+        if case.result is not None:
+            # Only a note that could not be posted fails the press itself.
+            assert "chat_postMessage" in names, str(case)
+            assert not notes, (str(case), text)
+            continue
+        if not notes:
+            assert slack.messages == shown, str(case)
+            continue
+        assert notes == [REPLY_FAILURE_TEXT], (str(case), text)
+        assert slack.messages[ASKED] == slack.question, str(case)
+        assert text.count(REPLY_FAILURE_TEXT) == 1, (str(case), text)
+    assert checked >= len(happy.calls)
