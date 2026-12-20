@@ -52,6 +52,7 @@ from app import agent_service, bolt_listeners
 from app.bolt_listeners import (
     AGENT_BUSY_TEXT,
     AGENT_UNREACHABLE_TEXT,
+    FORM_TOO_LARGE_TEXT,
     RUN_STOPPED_TEXT,
     answer_in_thread,
 )
@@ -433,6 +434,20 @@ QUESTION = {
     },
 }
 
+# A form whose schema is more than a question's metadata can keep.
+LARGE_FORM = {
+    "id": "i-2",
+    "reason": "details",
+    "message": "Fill in the details.",
+    "responseSchema": {
+        "type": "object",
+        "properties": {
+            f"field_{n}": {"type": "string", "title": f"Field {n}" + "." * 200}
+            for n in range(25)
+        },
+    },
+}
+
 SCENARIOS: dict[str, list[dict[str, object]]] = {
     "text": [
         {"type": "RUN_STARTED", **RUN},
@@ -452,6 +467,11 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
         {"type": "RUN_STARTED", **RUN},
         *text_message("m1", "I need your approval."),
         {**FINISHED, "outcome": {"type": "interrupt", "interrupts": [QUESTION]}},
+    ],
+    "large form": [
+        {"type": "RUN_STARTED", **RUN},
+        *text_message("m1", "I need some details."),
+        {**FINISHED, "outcome": {"type": "interrupt", "interrupts": [LARGE_FORM]}},
     ],
     "stopped": [
         {"type": "RUN_STARTED", **RUN},
@@ -542,6 +562,10 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     stop = RUN_STOPPED_TEXT if scenario == "stopped" else None
     reply = whole.removesuffix(f"\n\n{stop}") if stop else whole
     assert reply != whole or stop is None
+    # A form too large to keep is not asked: the thread says so instead.
+    assert (FORM_TOO_LARGE_TEXT in whole) == (scenario == "large form")
+    if scenario == "large form":
+        assert list(slack.messages.values())[-1] == FORM_TOO_LARGE_TEXT
     assert {str(call.boundary) for call in happy.calls} >= {
         "FakeSlack.chat_startStream",
         "FakeSlack.chat_stopStream",
