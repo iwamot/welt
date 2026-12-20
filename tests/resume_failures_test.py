@@ -28,7 +28,7 @@ import aiohttp
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
 from cobito._stream import _open_streams
-from footfault import Boundary, Failure, cases
+from footfault import Boundary, Case, Failure, cases
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -55,6 +55,7 @@ from tests.reply_failures_test import (
     BUSY,
     CHANNEL,
     FORBIDDEN,
+    LOST,
     MISSING,
     PERSON,
     POST,
@@ -66,12 +67,24 @@ from tests.reply_failures_test import (
     FakeS3,
     FakeSlack,
     boundaries,
+    notes_left,
     response,
     sse,
     text_message,
 )
 
 ASKED = "1700000000.000200"
+
+
+def lost_note(case: Case) -> bool:
+    """Whether a note went out with its answer lost, so is in the thread
+    though posting it failed."""
+    return any(
+        call.boundary.name == "chat_postMessage" and call.failure is LOST
+        for call in case.calls
+    )
+
+
 NOTES = (
     REPLY_FAILURE_TEXT,
     TIMEOUT_TEXT,
@@ -294,7 +307,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
                 "chat_postMessage",
                 "chat_update",
             ), case
-            assert not notes, (case, text)
+            assert len(notes) == lost_note(case), (case, text)
             continue
         if not notes:
             # The presser's name only decorates the answer under the
@@ -304,7 +317,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
             continue
         assert len(notes) == 1, (case, text)
         [note] = notes
-        assert text.count(note) == 1, (case, text)
+        assert text.count(note) in notes_left(case), (case, text)
         resuming = failed in RESUMING and (case.failed_at or 0) < opened
         if (
             resuming
@@ -402,12 +415,12 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
         if case.result is not None:
             # Only a note that could not be posted fails the press itself.
             assert "chat_postMessage" in names, case
-            assert not notes, (case, text)
+            assert len(notes) == lost_note(case), (case, text)
             continue
         if not notes:
             assert slack.messages == shown, case
             continue
         assert notes == [REPLY_FAILURE_TEXT], (case, text)
         assert slack.messages[ASKED] == slack.question, case
-        assert text.count(REPLY_FAILURE_TEXT) == 1, (case, text)
+        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
     assert checked >= len(happy.calls)
