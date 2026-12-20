@@ -39,6 +39,7 @@ from app.bolt_listeners import (
     AGENT_BUSY_TEXT,
     AGENT_UNREACHABLE_TEXT,
     RESUME_FAILURE_TEXT,
+    RUN_STOPPED_TEXT,
     respond_to_interrupt_action,
 )
 from app.env import load_env
@@ -372,6 +373,113 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         reasons = [f for _, f in reversed(failures) if f in REASONS]
         if reasons and arrived:
             assert note == REASONS[reasons[0]], (case, text)
+    assert checked >= len(happy.calls)
+
+
+@pytest.mark.parametrize("when", ["at once", "midway"])
+def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
+    """The agent stops the resumed run, at once or after part of its reply.
+    Stopped at once, there is no reply: the question says the agent
+    stopped. Stopped midway, the reply ends with a note that says so. Each
+    run fails one of the calls, and once more each call that failure
+    brought about. Whatever fails, nothing is left open but what Slack
+    would not close, and one note is left: the agent stopping, or the
+    failure that came first; the reply that arrived is part of the reply
+    the agent gave."""
+    env = load_env(
+        {
+            "AGENT_ARN": AGENT_ARN,
+            "SLACK_BOT_TOKEN": "xoxb-test",
+            "SLACK_STREAM_BUFFER_SIZE": "1",
+        }
+    )
+    agent_service.init_client(region_name="us-west-2")
+    _, message, button = asked("approve")
+    slack = AskingSlack(build_fallback_text(message["blocks"], default=""))
+    agent = Agent()
+    parts = [] if when == "at once" else text_message("m1", "Part 0. ")
+    agent.lines = sse(
+        {"type": "RUN_STARTED", **RUN},
+        *parts,
+        {"type": "RUN_FINISHED", **RUN, "outcome": {"type": "cancelled"}},
+    )
+    context = BaseContext(
+        channel_id=CHANNEL,
+        team_id=TEAM,
+        user_id=PERSON,
+        bot_user_id="U0BOT0001",
+        bot_token=None,
+    )
+
+    async def press() -> tuple[int, Exception | None]:
+        raised = None
+        try:
+            await respond_to_interrupt_action(
+                env=env,
+                context=context,
+                body={"message": message, "state": {}},
+                payload=button,
+                client=slack,
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            raised = error
+        return sum(not body.closed for body in agent.bodies), raised
+
+    def before() -> None:
+        slack.reset()
+        agent.bodies.clear()
+        _open_streams.clear()
+        bolt_listeners._names = DisplayNames()
+
+    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
+    runs = cases(
+        press,
+        [*boundaries(slack, agent, FakeS3()), update],
+        before=before,
+        second_failures=True,
+    )
+    happy = next(runs)
+    assert happy.result == (0, None)
+    if when == "at once":
+        assert RUN_STOPPED_TEXT in slack.messages[ASKED]
+        assert reply_text(slack) == ""
+        reply = ""
+    else:
+        assert RUN_STOPPED_TEXT not in slack.messages[ASKED]
+        reply = reply_text(slack).removesuffix(f"\n\n{RUN_STOPPED_TEXT}")
+        assert reply == "Part 0. "
+    notices = (*NOTES, RUN_STOPPED_TEXT)
+    checked = 0
+    for case in runs:
+        checked += 1
+        names = [call.boundary.name for call in case.calls if call.failure]
+        if names.count("chat_stopStream") < (2 if when == "at once" else 1):
+            assert not slack.open, case
+        assert not _open_streams, case
+        if "reactions_remove" not in names:
+            assert not slack.reacted, case
+        assert isinstance(case.result, tuple), case
+        open_bodies, raised = case.result
+        assert open_bodies == 0, case
+        text = slack.text()
+        notes = [note for note in notices if note in text]
+        arrived = reply_text(slack)
+        for note in notes:
+            arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+        assert reply.startswith(arrived), (case, text)
+        if raised is not None:
+            # Only a note that could not be posted fails the press itself.
+            assert case.then_call is not None, case
+            assert case.then_call.boundary.name in (
+                "chat_postMessage",
+                "chat_update",
+            ), case
+            assert len(notes) == lost_note(case), (case, text)
+            continue
+        assert len(notes) == 1, (case, text)
+        [note] = notes
+        left = notes_left(case, note_closes_first=when == "midway")
+        assert text.count(note) in left, (case, text)
     assert checked >= len(happy.calls)
 
 
