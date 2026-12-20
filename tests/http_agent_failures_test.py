@@ -55,7 +55,6 @@ from tests.reply_failures_test import (
     SCENARIOS,
     TEAM,
     FakeSlack,
-    inline,
     sse,
 )
 
@@ -219,9 +218,6 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
             "SLACK_STREAM_BUFFER_SIZE": "1",
         }
     )
-    # The calls are made in one order every run, so each run fails the call
-    # the run with no failure made at the same position.
-    monkeypatch.setattr(asyncio, "to_thread", inline)
     # The retries wait for nothing.
     monkeypatch.setattr(
         http_agent_service, "time", SimpleNamespace(sleep=lambda _: None)
@@ -273,17 +269,11 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
 
     cut = len(lines) // 2
     boundaries = [
-        Boundary(
-            slack,
-            "chat_appendStream",
-            answer=slack.chat_appendStream,
-            failures=ANY_SLACK_CALL,
-        ),
+        Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
         Boundary(URLLib3Session, "send", answer=sent, failures=SEND_FAILURES),
         Boundary(
             agent,
             "respond",
-            answer=agent.respond,
             failures=[
                 BUSY,
                 CONFLICT,
