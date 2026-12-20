@@ -184,9 +184,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(lines: in
         _open_streams.clear()
         bolt_listeners._names = DisplayNames()
 
-    update = Boundary(
-        slack, "chat_update", answer=slack.chat_update, failures=ANY_SLACK_CALL
-    )
+    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
     # The thread has no files, so the bucket is never asked.
     runs = cases(
         press,

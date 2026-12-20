@@ -58,7 +58,6 @@ from tests.reply_failures_test import (
     SCENARIOS,
     TEAM,
     FakeSlack,
-    inline,
     sse,
 )
 
@@ -114,9 +113,6 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
             "SLACK_STREAM_BUFFER_SIZE": "1",
         }
     )
-    # The calls are made in one order every run, so each run fails the call
-    # the run with no failure made at the same position.
-    monkeypatch.setattr(asyncio, "to_thread", inline)
     slack = FakeSlack()
     connections: list[http.client.HTTPConnection] = []
     request = http.client.HTTPConnection.request
@@ -171,12 +167,7 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
     # which another try may get past, not as a reply that ended early.
     cut_before = returns("cut before anything", lambda: CutOff([]))
     boundaries = [
-        Boundary(
-            slack,
-            "chat_appendStream",
-            answer=slack.chat_appendStream,
-            failures=ANY_SLACK_CALL,
-        ),
+        Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
         Boundary(
             http.client.HTTPConnection,
             "request",
@@ -186,7 +177,6 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
         Boundary(
             agent,
             "respond",
-            answer=agent.respond,
             failures=[
                 BUSY,
                 CONFLICT,
