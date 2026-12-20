@@ -107,9 +107,10 @@ RESUMING = ("conversations_replies", "invoke_agent_runtime", "_iterate_in_thread
 class AskingSlack(FakeSlack):
     """The thread with the agent's question in it, as Slack keeps it."""
 
-    def __init__(self, question: str) -> None:
+    def __init__(self, question: str, asked: dict | None = None) -> None:
         super().__init__()
         self.question = question
+        self.asked = asked
 
     def reset(self) -> None:
         super().reset()
@@ -120,6 +121,17 @@ class AskingSlack(FakeSlack):
         # shows otherwise.
         user = {"id": kwargs.get("user"), "name": "alice", "tz": "Asia/Tokyo"}
         return response({"ok": True, "user": {**user, "profile": {}}})
+
+    async def conversations_replies(self, **kwargs: object) -> AsyncSlackResponse:
+        # The question's message alone, for a press whose payload left the
+        # metadata out. As Slack does, it carries its metadata only when
+        # asked for it.
+        if kwargs.get("latest") != ASKED or self.asked is None:
+            return await super().conversations_replies(**kwargs)
+        asked = self.asked
+        if not kwargs.get("include_all_metadata"):
+            asked = {key: value for key, value in asked.items() if key != "metadata"}
+        return response({"ok": True, "messages": [asked], "has_more": False})
 
     async def chat_update(self, **kwargs: object) -> AsyncSlackResponse:
         ts = kwargs.get("ts")
@@ -193,10 +205,11 @@ def asked(answer: str = "approve") -> tuple[Interrupt, dict, dict]:
     return question, message, approve
 
 
+@pytest.mark.parametrize("metadata", ["carried", "fetched"])
 @pytest.mark.parametrize("answer", ["approve", "form"])
 @pytest.mark.parametrize("lines", [1, 3])
 def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
-    lines: int, answer: str
+    lines: int, answer: str, metadata: str
 ):
     env = load_env(
         {
@@ -208,7 +221,11 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
     agent_service.init_client(region_name="us-west-2")
     _, message, button = asked(answer)
     press_state = filled("2") if answer == "form" else {}
-    slack = AskingSlack(build_fallback_text(message["blocks"], default=""))
+    slack = AskingSlack(build_fallback_text(message["blocks"], default=""), message)
+    if metadata == "fetched":
+        # Some surfaces leave the metadata out of the press, and the
+        # question's message is read again for it.
+        message = {key: value for key, value in message.items() if key != "metadata"}
     agent = Agent()
     agent.lines = sse(
         {"type": "RUN_STARTED", **RUN},
@@ -318,6 +335,17 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         assert len(notes) == 1, (case, text)
         [note] = notes
         assert text.count(note) in notes_left(case), (case, text)
+        if (
+            failed == "conversations_replies"
+            and case.failed_call.kwargs.get("latest") == ASKED
+        ):
+            # Reading the question's metadata again failed before anything
+            # was recorded: the question is left for another press, and the
+            # reply's failure note says so in the thread.
+            assert note == REPLY_FAILURE_TEXT, (case, text)
+            assert slack.messages[ASKED] == slack.question, (case, text)
+            assert reply_text(slack) == note, (case, text)
+            continue
         resuming = failed in RESUMING and (case.failed_at or 0) < opened
         if (
             resuming
