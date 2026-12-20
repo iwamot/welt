@@ -17,7 +17,8 @@ agent's own, the thread ends with the whole reply, or with the part that
 arrived followed by one note: the agent went quiet, was busy, or could not
 be reached, or the reply failed. A reply the agent broke off is never taken
 for a whole one. One failure before anything arrived is sent again unless no
-other try can avoid it, so it leaves the whole reply.
+other try can avoid it, so it leaves the whole reply; one that goes on past
+every resend ends the reply on the note for it.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import aiohttp
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises, returns
+from footfault import Boundary, Failure, cases, raises, returns
 from slack_sdk.errors import SlackApiError
 
 from app import agent_service, bolt_listeners
@@ -38,6 +39,7 @@ from app.bolt_listeners import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT, answer_i
 from app.env import load_env
 from tests.http_agent_failures_test import (
     BROKEN,
+    BROKEN_FOR_GOOD,
     BUSY,
     CONFLICT,
     FORBIDDEN,
@@ -46,6 +48,8 @@ from tests.http_agent_failures_test import (
     CutOff,
     Ended,
     Stalled,
+    failed,
+    last_met,
     serve,
 )
 from tests.reply_failures_test import (
@@ -66,23 +70,22 @@ SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 # connection drops.
 NOT_RUNNING = raises(lambda: ConnectionRefusedError("connection refused"))
 RESET = raises(lambda: ConnectionResetError("connection reset by peer"))
+# The connection dropping on every try: the agent keeps falling over.
+RESET_FOR_GOOD = raises(
+    lambda: ConnectionResetError("connection reset by peer"), lasting=True
+)
 # How long the agent may say nothing before Welt gives up on it, cut short
 # so that a quiet agent is waited for briefly.
 SILENCE_SECONDS = 0.5
-# Failures no other try gets past, and the note each ends the reply on.
-FINAL_NOTES: dict[Failure, str] = {
+# The note a reply ends on when the failure it last met is one of these; any
+# other ends it on REPLY_FAILURE_TEXT.
+ENDING_NOTES: dict[Failure, str] = {
     NOT_RUNNING: AGENT_UNREACHABLE_TEXT,
     FORBIDDEN: AGENT_UNREACHABLE_TEXT,
     MISSING: AGENT_UNREACHABLE_TEXT,
     BUSY: AGENT_BUSY_TEXT,
     CONFLICT: AGENT_BUSY_TEXT,
 }
-
-
-def failed(case: Case) -> list[Failure]:
-    return [
-        failure for failure in (case.failure, case.then_failure) if failure is not None
-    ]
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -162,17 +165,20 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
 
     cut = len(lines) // 2
     quiet = returns("quiet midway", lambda: Stalled(lines[:cut], SILENCE_SECONDS * 2))
-    final_notes = {**FINAL_NOTES, quiet: TIMEOUT_TEXT}
+    ending_notes = {**ENDING_NOTES, quiet: TIMEOUT_TEXT}
     # A reply broken off before anything in it fails as a broken connection,
     # which another try may get past, not as a reply that ended early.
     cut_before = returns("cut before anything", lambda: CutOff([]))
+    cut_before_for_good = returns(
+        "cut before anything", lambda: CutOff([]), lasting=True
+    )
     boundaries = [
         Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
         Boundary(
             http.client.HTTPConnection,
             "request",
             answer=sent,
-            failures=[NOT_RUNNING, RESET],
+            failures=[NOT_RUNNING, RESET, RESET_FOR_GOOD],
         ),
         Boundary(
             agent,
@@ -183,7 +189,9 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
                 FORBIDDEN,
                 MISSING,
                 BROKEN,
+                BROKEN_FOR_GOOD,
                 cut_before,
+                cut_before_for_good,
                 returns("cut midway", lambda: CutOff(lines[:cut])),
                 returns("ended midway", lambda: Ended(lines[:cut])),
                 quiet,
@@ -212,13 +220,14 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
             assert not slack.open, str(case)
             assert not slack.reacted, str(case)
             notes = [note for note in NOTES if note in text]
+            if any(failure.lasting for failure in failures):
+                assert notes, (str(case), text)
             if not notes:
                 assert text == whole, (str(case), text)
                 continue
             assert len(notes) == 1, (str(case), text)
             [note] = notes
-            finals = [final_notes[f] for f in failures if f in final_notes]
-            assert note == (finals[-1] if finals else REPLY_FAILURE_TEXT), (
+            assert note == ending_notes.get(last_met(case), REPLY_FAILURE_TEXT), (
                 str(case),
                 text,
             )

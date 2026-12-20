@@ -15,7 +15,10 @@ failures leave in the thread is `reply_failures_test`'s to check; for the
 agent's own, a request that another try may get past is tried again, so one
 failure of that kind leaves the whole reply. Otherwise the thread holds the
 part that arrived followed by one note, which says what ended the reply: the
-agent was busy, or Welt may not call it, or the reply failed.
+agent was busy, or Welt may not call it, or nothing came back in time, or
+the reply failed. A failure that goes on past every try ends on the note its
+kind calls for: one that may have come from the conversation, such as a
+dropped connection or a server error, is first sent again shorter.
 """
 
 from __future__ import annotations
@@ -37,13 +40,17 @@ from botocore.exceptions import (
     ReadTimeoutError,
 )
 from botocore.httpsession import URLLib3Session
-from cobito import REPLY_FAILURE_TEXT, DisplayNames
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
 from cobito._stream import _open_streams
 from footfault import Boundary, Case, Failure, cases, raises, returns
 from slack_sdk.errors import SlackApiError
 
 from app import agent_service, bolt_listeners, http_agent_service
-from app.bolt_listeners import AGENT_UNREACHABLE_TEXT, answer_in_thread
+from app.bolt_listeners import (
+    AGENT_BUSY_TEXT,
+    AGENT_UNREACHABLE_TEXT,
+    answer_in_thread,
+)
 from app.env import load_env
 from tests.reply_failures_test import (
     ANY_SLACK_CALL,
@@ -181,10 +188,33 @@ UNAVAILABLE = returns("503", lambda: Refused(503, "ServiceUnavailableException")
 # these, up to three attempts in all; Runtime's model marks its session
 # conflict as one.
 RETRIED = (*SEND_FAILURES, BUSY, CONFLICT, BROKEN, UNAVAILABLE)
-# Refusals no other try gets past, and the note each ends the reply on.
-FINAL_NOTES: dict[Failure, str] = {
-    FORBIDDEN: AGENT_UNREACHABLE_TEXT,
-    MISSING: AGENT_UNREACHABLE_TEXT,
+# The same failures going on past every try: the agent has gone away.
+UNREACHABLE_FOR_GOOD = raises(
+    lambda: EndpointConnectionError(endpoint_url=ENDPOINT), lasting=True
+)
+CLOSED_FOR_GOOD = raises(
+    lambda: ConnectionClosedError(endpoint_url=ENDPOINT), lasting=True
+)
+SILENT_FOR_GOOD = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT), lasting=True)
+BUSY_FOR_GOOD = returns(
+    "429", lambda: Refused(429, "ThrottlingException"), lasting=True
+)
+BROKEN_FOR_GOOD = returns(
+    "500", lambda: Refused(500, "RuntimeClientError"), lasting=True
+)
+# The note a reply ends on when the failure it last met is one of these: the
+# agent was busy, or Welt may not call it, or nothing came back in time. Any
+# other ends it on REPLY_FAILURE_TEXT.
+ENDING_NOTES: dict[Failure, str] = {
+    **dict.fromkeys(
+        [BUSY, CONFLICT, BUSY_FOR_GOOD],
+        AGENT_BUSY_TEXT,
+    ),
+    **dict.fromkeys(
+        [SEND_FAILURES[0], UNREACHABLE_FOR_GOOD, FORBIDDEN, MISSING],
+        AGENT_UNREACHABLE_TEXT,
+    ),
+    **dict.fromkeys([SEND_FAILURES[2], SILENT_FOR_GOOD], TIMEOUT_TEXT),
 }
 
 
@@ -192,6 +222,25 @@ def failed(case: Case) -> list[Failure]:
     return [
         failure for failure in (case.failure, case.then_failure) if failure is not None
     ]
+
+
+def last_met(case: Case) -> Failure | None:
+    """The failure the last failed call met: the one that ended the reply."""
+    met = None
+    for at, call in enumerate(case.calls):
+        for failed_at, failure in (
+            (case.failed_at, case.failure),
+            (case.then_at, case.then_failure),
+        ):
+            if failed_at is None or failure is None:
+                continue
+            if at == failed_at or (
+                failure.lasting
+                and at > failed_at
+                and call.boundary is case.calls[failed_at].boundary
+            ):
+                met = failure
+    return met
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -270,7 +319,17 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
     cut = len(lines) // 2
     boundaries = [
         Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
-        Boundary(URLLib3Session, "send", answer=sent, failures=SEND_FAILURES),
+        Boundary(
+            URLLib3Session,
+            "send",
+            answer=sent,
+            failures=[
+                *SEND_FAILURES,
+                UNREACHABLE_FOR_GOOD,
+                CLOSED_FOR_GOOD,
+                SILENT_FOR_GOOD,
+            ],
+        ),
         Boundary(
             agent,
             "respond",
@@ -281,6 +340,8 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
                 MISSING,
                 BROKEN,
                 UNAVAILABLE,
+                BUSY_FOR_GOOD,
+                BROKEN_FOR_GOOD,
                 returns("cut before anything", lambda: CutOff([])),
                 returns("cut midway", lambda: CutOff(lines[:cut])),
                 returns("ended midway", lambda: Ended(lines[:cut])),
@@ -312,13 +373,14 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
             if len(failures) == 1 and failures[0] in RETRIED:
                 assert text == whole, (str(case), text)
                 continue
+            if any(failure.lasting for failure in failures):
+                assert notes, (str(case), text)
             if not notes:
                 assert text == whole, (str(case), text)
                 continue
             assert len(notes) == 1, (str(case), text)
             [note] = notes
-            finals = [FINAL_NOTES[f] for f in failures if f in FINAL_NOTES]
-            assert note == (finals[-1] if finals else REPLY_FAILURE_TEXT), (
+            assert note == ENDING_NOTES.get(last_met(case), REPLY_FAILURE_TEXT), (
                 str(case),
                 text,
             )
