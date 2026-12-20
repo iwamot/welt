@@ -214,30 +214,30 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
         for case in runs:
             text = slack.text()
             failures = failed(case)
-            assert case.result == 0, str(case)
+            assert case.result == 0, case
             if any(failure in ANY_SLACK_CALL for failure in failures):
                 continue
-            assert not slack.open, str(case)
-            assert not slack.reacted, str(case)
+            assert not slack.open, case
+            assert not slack.reacted, case
             notes = [note for note in NOTES if note in text]
             if any(failure.lasting for failure in failures):
-                assert notes, (str(case), text)
+                assert notes, (case, text)
             if not notes:
-                assert text == whole, (str(case), text)
+                assert text == whole, (case, text)
                 continue
-            assert len(notes) == 1, (str(case), text)
+            assert len(notes) == 1, (case, text)
             [note] = notes
             assert note == ending_notes.get(last_met(case), REPLY_FAILURE_TEXT), (
-                str(case),
+                case,
                 text,
             )
-            assert text.count(note) == 1, (str(case), text)
+            assert text.count(note) == 1, (case, text)
             arrived = text.replace(f"\n\n{note}", "").replace(note, "")
-            assert whole.startswith(arrived), (str(case), text)
+            assert whole.startswith(arrived), (case, text)
             # One failure another try may get past is sent again, and
             # something arrives.
             once = len(failures) == 1 and failures[0] in (BROKEN, RESET, cut_before)
-            assert arrived or not once, (str(case), text)
+            assert arrived or not once, (case, text)
     finally:
         server.shutdown()
         server.server_close()

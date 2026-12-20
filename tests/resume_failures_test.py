@@ -270,44 +270,41 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         assert case.failed_call is not None
         failed = case.failed_call.boundary.name
         failures = [
-            (call.boundary.name, failure)
-            for call, failure in (
-                (case.failed_call, case.failure),
-                (case.then_call, case.then_failure),
-            )
-            if call is not None
+            (call.boundary.name, call.failure)
+            for call in case.calls
+            if call.failure is not None
         ]
         names = [name for name, _ in failures]
         # A message whose closing Slack refused twice has nothing left to
         # close it.
         if names.count("chat_stopStream") < 2:
-            assert not slack.open, str(case)
-        assert not _open_streams, str(case)
+            assert not slack.open, case
+        assert not _open_streams, case
         if "reactions_remove" not in names:
-            assert not slack.reacted, str(case)
-        assert isinstance(case.result, tuple), str(case)
+            assert not slack.reacted, case
+        assert isinstance(case.result, tuple), case
         open_bodies, raised = case.result
-        assert open_bodies == 0, str(case)
+        assert open_bodies == 0, case
         text = slack.text()
         notes = [note for note in NOTES if note in text]
         if raised is not None:
             # Only a note that could not be posted fails the resume itself.
-            assert case.then_call is not None, str(case)
+            assert case.then_call is not None, case
             assert case.then_call.boundary.name in (
                 "chat_postMessage",
                 "chat_update",
-            ), str(case)
-            assert not notes, (str(case), text)
+            ), case
+            assert not notes, (case, text)
             continue
         if not notes:
             # The presser's name only decorates the answer under the
             # question, so one that cannot be read shows as their ID.
             shown = slack.messages[ASKED].replace(PERSON, "alice")
-            assert (shown, reply_text(slack)) == (question, reply), str(case)
+            assert (shown, reply_text(slack)) == (question, reply), case
             continue
-        assert len(notes) == 1, (str(case), text)
+        assert len(notes) == 1, (case, text)
         [note] = notes
-        assert text.count(note) == 1, (str(case), text)
+        assert text.count(note) == 1, (case, text)
         resuming = failed in RESUMING and (case.failed_at or 0) < opened
         if (
             resuming
@@ -316,24 +313,24 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         ):
             # The note could not go under the question, so the reply's
             # failure note says the resume failed, in a post of its own.
-            assert note == REPLY_FAILURE_TEXT, (str(case), text)
-            assert note not in slack.messages[ASKED], (str(case), text)
+            assert note == REPLY_FAILURE_TEXT, (case, text)
+            assert note not in slack.messages[ASKED], (case, text)
             continue
-        assert (note in slack.messages[ASKED]) == resuming, (str(case), text)
+        assert (note in slack.messages[ASKED]) == resuming, (case, text)
         if resuming:
             # The resume failed before its reply: the note is under the
             # question, says why, and no reply was opened.
-            assert len(slack.messages) == 1, (str(case), slack.messages)
+            assert len(slack.messages) == 1, (case, slack.messages)
             # The failure that ended the resume says why.
             reasons = [f for _, f in reversed(failures) if f in REASONS]
             expected = REASONS[reasons[0]] if reasons else RESUME_FAILURE_TEXT
-            assert note == expected, (str(case), text)
+            assert note == expected, (case, text)
             continue
         arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
-        assert reply.startswith(arrived), (str(case), slack.messages)
+        assert reply.startswith(arrived), (case, slack.messages)
         reasons = [f for _, f in reversed(failures) if f in REASONS]
         if reasons and arrived:
-            assert note == REASONS[reasons[0]], (str(case), text)
+            assert note == REASONS[reasons[0]], (case, text)
     assert checked >= len(happy.calls)
 
 
@@ -394,27 +391,23 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
     checked = 0
     for case in runs:
         checked += 1
-        names = [
-            call.boundary.name
-            for call in (case.failed_call, case.then_call)
-            if call is not None
-        ]
+        names = [call.boundary.name for call in case.calls if call.failure]
         assert not any(
             call.boundary.name == "invoke_agent_runtime" for call in case.calls
-        ), str(case)
+        ), case
         if "reactions_remove" not in names:
-            assert not slack.reacted, str(case)
+            assert not slack.reacted, case
         text = slack.text()
         notes = [note for note in NOTES if note in text]
         if case.result is not None:
             # Only a note that could not be posted fails the press itself.
-            assert "chat_postMessage" in names, str(case)
-            assert not notes, (str(case), text)
+            assert "chat_postMessage" in names, case
+            assert not notes, (case, text)
             continue
         if not notes:
-            assert slack.messages == shown, str(case)
+            assert slack.messages == shown, case
             continue
-        assert notes == [REPLY_FAILURE_TEXT], (str(case), text)
-        assert slack.messages[ASKED] == slack.question, str(case)
-        assert text.count(REPLY_FAILURE_TEXT) == 1, (str(case), text)
+        assert notes == [REPLY_FAILURE_TEXT], (case, text)
+        assert slack.messages[ASKED] == slack.question, case
+        assert text.count(REPLY_FAILURE_TEXT) == 1, (case, text)
     assert checked >= len(happy.calls)

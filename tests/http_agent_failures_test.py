@@ -219,28 +219,14 @@ ENDING_NOTES: dict[Failure, str] = {
 
 
 def failed(case: Case) -> list[Failure]:
-    return [
-        failure for failure in (case.failure, case.then_failure) if failure is not None
-    ]
+    """The failures the calls of a run met, in the order met."""
+    return [call.failure for call in case.calls if call.failure is not None]
 
 
 def last_met(case: Case) -> Failure | None:
     """The failure the last failed call met: the one that ended the reply."""
-    met = None
-    for at, call in enumerate(case.calls):
-        for failed_at, failure in (
-            (case.failed_at, case.failure),
-            (case.then_at, case.then_failure),
-        ):
-            if failed_at is None or failure is None:
-                continue
-            if at == failed_at or (
-                failure.lasting
-                and at > failed_at
-                and call.boundary is case.calls[failed_at].boundary
-            ):
-                met = failure
-    return met
+    met = failed(case)
+    return met[-1] if met else None
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -364,29 +350,29 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
         for case in runs:
             text = slack.text()
             failures = failed(case)
-            assert case.result == 0, str(case)
+            assert case.result == 0, case
             if any(failure in ANY_SLACK_CALL for failure in failures):
                 continue
-            assert not slack.open, str(case)
-            assert not slack.reacted, str(case)
+            assert not slack.open, case
+            assert not slack.reacted, case
             notes = [note for note in NOTES if note in text]
             if len(failures) == 1 and failures[0] in RETRIED:
-                assert text == whole, (str(case), text)
+                assert text == whole, (case, text)
                 continue
             if any(failure.lasting for failure in failures):
-                assert notes, (str(case), text)
+                assert notes, (case, text)
             if not notes:
-                assert text == whole, (str(case), text)
+                assert text == whole, (case, text)
                 continue
-            assert len(notes) == 1, (str(case), text)
+            assert len(notes) == 1, (case, text)
             [note] = notes
             assert note == ENDING_NOTES.get(last_met(case), REPLY_FAILURE_TEXT), (
-                str(case),
+                case,
                 text,
             )
-            assert text.count(note) == 1, (str(case), text)
+            assert text.count(note) == 1, (case, text)
             arrived = text.replace(f"\n\n{note}", "").replace(note, "")
-            assert whole.startswith(arrived), (str(case), text)
+            assert whole.startswith(arrived), (case, text)
     finally:
         server.shutdown()
         server.server_close()
