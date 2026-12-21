@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 import time
 
 import botocore.session
@@ -48,7 +49,12 @@ class HttpAgentClient:
                 raise NoCredentialsError
         self._signing = signing
         self._url = url.rstrip("/") + "/invocations"
-        self._http = URLLib3Session(timeout=60)
+        # A request goes out as its headers and then its body. Without this, as
+        # boto3's own clients set it, the body can wait for the agent's side to
+        # acknowledge the headers.
+        self._http = URLLib3Session(
+            timeout=60, socket_options=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+        )
         # A Gateway forwards Runtime's HTTP response unchanged, and an agent
         # served elsewhere answers the same way. The error shape and the
         # retryable session-conflict error come from the Runtime model.
