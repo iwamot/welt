@@ -385,11 +385,11 @@ wheels = [
 
 [[package]]
 name = "footfault"
-version = "0.9.3"
+version = "0.9.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/03/17/0d9c80dc5ae728ffde7cc64c32f90cb70ca8fe6732646a3631b9d12eab8f/footfault-0.9.3.tar.gz", hash = "sha256:7ba718daecaf7ab559ea945de72b465e4727d1ce4f7ccbdf3418771e9f9e321f", size = 31480, upload-time = "2026-12-21T16:34:30.291Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1d/7f/6255136ba42e35cb7564b368c6a6c18bf469a0d256d0858dbcfba0b82a72/footfault-0.9.5.tar.gz", hash = "sha256:05b0a6be18c07a060eddf9e4dc7b23393ba8952a8bf0dcfb493a522f4d82fbbb", size = 45808, upload-time = "2026-12-21T17:38:42.808Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/ad/c172c1c97667ac9b9782cbde2a369ad312cb433a4e4a4ae15f7fd744d2fc/footfault-0.9.3-py3-none-any.whl", hash = "sha256:4e039f55fea83af697fe8b5707f84229d76b4e2cb9c40ba601633f30ab39cdc8", size = 18537, upload-time = "2026-12-21T16:34:29.171Z" },
+    { url = "https://files.pythonhosted.org/packages/73/06/b36efabb70dce930e9b269f775497307d4a87d9e85bc0dee51ca5941b3b8/footfault-0.9.5-py3-none-any.whl", hash = "sha256:890db7277650af8ba791330d77029796674a9e79840d302362c2e82573240591", size = 21586, upload-time = "2026-12-21T17:38:41.796Z" },
 ]
 
 [[package]]
@@ -1004,7 +1004,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "awscrt", specifier = "==0.38.3" },
-    { name = "footfault", specifier = "==0.9.3" },
+    { name = "footfault", specifier = "==0.9.5" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-asyncio", specifier = "==1.5.0" },
