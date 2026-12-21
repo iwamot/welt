@@ -120,6 +120,9 @@ def serve(agent: Agent) -> ThreadingHTTPServer:
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # An answer's parts go out as they are written, not held back until
+        # Welt's side acknowledges the last.
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: object) -> None:
             # The requests are the test's own; logging them adds nothing.
