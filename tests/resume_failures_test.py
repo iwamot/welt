@@ -300,11 +300,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         checked += 1
         assert case.failed_call is not None
         failed = case.failed_call.boundary.name
-        failures = [
-            (call.boundary.name, call.failure)
-            for call in case.calls
-            if call.failure is not None
-        ]
+        failures = [(call.boundary.name, call.failure) for call in case.failed_calls]
         names = [name for name, _ in failures]
         # A message whose closing Slack refused twice has nothing left to
         # close it.
@@ -313,7 +309,6 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         assert not _open_streams, case
         if "reactions_remove" not in names:
             assert not slack.reacted, case
-        assert isinstance(case.result, tuple), case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
         text = slack.text()
@@ -452,13 +447,12 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
     checked = 0
     for case in runs:
         checked += 1
-        names = [call.boundary.name for call in case.calls if call.failure]
+        names = [call.boundary.name for call in case.failed_calls]
         if names.count("chat_stopStream") < (2 if when == "at once" else 1):
             assert not slack.open, case
         assert not _open_streams, case
         if "reactions_remove" not in names:
             assert not slack.reacted, case
-        assert isinstance(case.result, tuple), case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
         text = slack.text()
@@ -540,7 +534,7 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
     checked = 0
     for case in runs:
         checked += 1
-        names = [call.boundary.name for call in case.calls if call.failure]
+        names = [call.boundary.name for call in case.failed_calls]
         assert not any(
             call.boundary.name == "invoke_agent_runtime" for call in case.calls
         ), case

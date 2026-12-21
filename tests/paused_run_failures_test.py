@@ -213,7 +213,7 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
         assert case.result is None, case
         assert slack.asked, case
         asked = slack.messages[str(slack.asked["ts"])]
-        [failed] = [call.boundary.name for call in case.calls if call.failure]
+        [failed] = [call.boundary.name for call in case.failed_calls]
         if failed == "put_object":
             # Asked all the same, saying so; the agent goes on without it.
             assert PAUSED_RUN_TOO_LARGE_TEXT in asked, case
