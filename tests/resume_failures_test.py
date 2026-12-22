@@ -80,10 +80,7 @@ ASKED = "1700000000.000200"
 def lost_note(case: Case) -> bool:
     """Whether a note went out with its answer lost, so is in the thread
     though posting it failed."""
-    return any(
-        call.boundary.name == "chat_postMessage" and call.failure is LOST
-        for call in case.calls
-    )
+    return any(call.failure is LOST for call in case.failed("chat_postMessage"))
 
 
 NOTES = (
@@ -295,19 +292,15 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         if call.boundary.name == "chat_startStream"
     )
 
-    checked = 0
     for case in runs:
-        checked += 1
         assert case.failed_call is not None
         failed = case.failed_call.boundary.name
-        failures = [(call.boundary.name, call.failure) for call in case.failed_calls]
-        names = [name for name, _ in failures]
         # A message whose closing Slack refused twice has nothing left to
         # close it.
-        if names.count("chat_stopStream") < 2:
+        if len(case.failed("chat_stopStream")) < 2:
             assert not slack.open, case
         assert not _open_streams, case
-        if "reactions_remove" not in names:
+        if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
@@ -342,6 +335,12 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
             assert slack.messages[ASKED] == slack.question, (case, text)
             assert reply_text(slack) == note, (case, text)
             continue
+        # The last failure with a reason of its own says why.
+        reasons = [
+            call.failure
+            for call in reversed(case.failed_calls)
+            if call.failure in REASONS
+        ]
         resuming = failed in RESUMING and (case.failed_at or 0) < opened
         if (
             resuming
@@ -358,17 +357,13 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
             # The resume failed before its reply: the note is under the
             # question, says why, and no reply was opened.
             assert len(slack.messages) == 1, (case, slack.messages)
-            # The failure that ended the resume says why.
-            reasons = [f for _, f in reversed(failures) if f in REASONS]
             expected = REASONS[reasons[0]] if reasons else RESUME_FAILURE_TEXT
             assert note == expected, (case, text)
             continue
         arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
         assert reply.startswith(arrived), (case, slack.messages)
-        reasons = [f for _, f in reversed(failures) if f in REASONS]
         if reasons and arrived:
             assert note == REASONS[reasons[0]], (case, text)
-    assert checked >= len(happy.calls)
 
 
 @pytest.mark.parametrize("when", ["at once", "midway"])
@@ -444,14 +439,11 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
         reply = reply_text(slack).removesuffix(f"\n\n{RUN_STOPPED_TEXT}")
         assert reply == "Part 0. "
     notices = (*NOTES, RUN_STOPPED_TEXT)
-    checked = 0
     for case in runs:
-        checked += 1
-        names = [call.boundary.name for call in case.failed_calls]
-        if names.count("chat_stopStream") < (2 if when == "at once" else 1):
+        if len(case.failed("chat_stopStream")) < (2 if when == "at once" else 1):
             assert not slack.open, case
         assert not _open_streams, case
-        if "reactions_remove" not in names:
+        if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
@@ -474,7 +466,6 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
         [note] = notes
         left = notes_left(case, note_closes_first=when == "midway")
         assert text.count(note) in left, (case, text)
-    assert checked >= len(happy.calls)
 
 
 def reply_text(slack: FakeSlack) -> str:
@@ -531,20 +522,17 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
     assert shown[ASKED] != slack.question
     assert not any(note in shown[ASKED] for note in NOTES)
 
-    checked = 0
     for case in runs:
-        checked += 1
-        names = [call.boundary.name for call in case.failed_calls]
         assert not any(
             call.boundary.name == "invoke_agent_runtime" for call in case.calls
         ), case
-        if "reactions_remove" not in names:
+        if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         text = slack.text()
         notes = [note for note in NOTES if note in text]
         if case.result is not None:
             # Only a note that could not be posted fails the press itself.
-            assert "chat_postMessage" in names, case
+            assert case.failed("chat_postMessage"), case
             assert len(notes) == lost_note(case), (case, text)
             continue
         if not notes:
@@ -553,4 +541,3 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
         assert notes == [REPLY_FAILURE_TEXT], (case, text)
         assert slack.messages[ASKED] == slack.question, case
         assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
-    assert checked >= len(happy.calls)

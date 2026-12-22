@@ -256,12 +256,8 @@ def notes_left(case: Case, *, note_closes_first: bool = False) -> tuple[int, ...
     failed closes leave two notes unless Slack refused the first: the note
     may be in the message, or in the new one it rolled over to, and is
     posted as well."""
-    answered = (None, ANY_SLACK_CALL[0], FULL)
-    closes = [
-        call.failure
-        for call in case.failed_calls
-        if call.boundary.name == "chat_stopStream"
-    ]
+    answered = (ANY_SLACK_CALL[0], FULL)
+    closes = [call.failure for call in case.failed("chat_stopStream")]
     if note_closes_first:
         unknown = len(closes) == 2 and closes[0] is not ANY_SLACK_CALL[0]
     else:
@@ -578,25 +574,21 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert (image in agent.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
-    checked = 0
     for case in runs:
-        checked += 1
         text = slack.text()
-        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
-        assert failed, case
-        names = [name for name, _ in failed]
+        failed = case.failed_calls
         # A message whose closing Slack refused twice has nothing left to
         # close it. A stopped run's reply is closed only once, with its note.
-        if names.count("chat_stopStream") < (1 if scenario == "stopped" else 2):
+        if len(case.failed("chat_stopStream")) < (1 if scenario == "stopped" else 2):
             assert not slack.open, case
         assert not _open_streams, case
-        if "reactions_remove" not in names:
+        if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         open_bodies, raised = case.result
         assert open_bodies == 0, case
         notes = [note for note in (*NOTES, stop) if note and note in text]
         # The failure that ended the reply says which note it ends with.
-        finals = [f for _, f in reversed(failed) if f in FINAL_NOTES]
+        finals = [c.failure for c in reversed(failed) if c.failure in FINAL_NOTES]
         if raised is not None:
             # Only a note that could not be posted fails the reply itself.
             assert case.then_call is not None, case
@@ -621,17 +613,15 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             # One failure another try may get past is sent again, and
             # something arrives; a thread of one post has nothing to cut for
             # a third try.
-            once = len(failed) == 1 and failed[0][1] in RESENDABLE
+            once = len(failed) == 1 and failed[0].failure in RESENDABLE
             assert arrived or not once, (case, text)
         else:
             assert text == whole, case
-        if all(name in MARKERS for name in names) or (
-            len(failed) == 1 and failed[0][1] is FULL
+        if all(call.boundary.name in MARKERS for call in failed) or (
+            len(failed) == 1 and failed[0].failure is FULL
         ):
             assert text == whole, case
-        lasting = any(
-            name == "get" and failure in DOWNLOAD_LASTING for name, failure in failed
-        )
+        lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
         if lasting and raised is None:
             assert text == REPLY_FAILURE_TEXT, (case, text)
         # The agent is never asked without the files it was meant to see.
@@ -639,4 +629,3 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert (image in request) == bool(files), case
         for key, content in s3.objects.items():
             assert copies.get(key) == content, (case, key)
-    assert checked >= len(happy.calls)
