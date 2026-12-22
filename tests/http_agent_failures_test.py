@@ -226,12 +226,6 @@ def failed(case: Case) -> list[Failure]:
     return [call.failure for call in case.calls if call.failure is not None]
 
 
-def last_met(case: Case) -> Failure | None:
-    """The failure the last failed call met: the one that ended the reply."""
-    met = failed(case)
-    return met[-1] if met else None
-
-
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
     scenario: str, monkeypatch: pytest.MonkeyPatch
@@ -368,8 +362,9 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
                 assert text == whole, (case, text)
                 continue
             assert len(notes) == 1, (case, text)
+            # The last failure met is the one that ended the reply.
             [note] = notes
-            assert note == ENDING_NOTES.get(last_met(case), REPLY_FAILURE_TEXT), (
+            assert note == ENDING_NOTES.get(failures[-1], REPLY_FAILURE_TEXT), (
                 case,
                 text,
             )

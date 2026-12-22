@@ -49,7 +49,6 @@ from tests.http_agent_failures_test import (
     Ended,
     Stalled,
     failed,
-    last_met,
     serve,
 )
 from tests.reply_failures_test import (
@@ -226,8 +225,9 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
                 assert text == whole, (case, text)
                 continue
             assert len(notes) == 1, (case, text)
+            # The last failure met is the one that ended the reply.
             [note] = notes
-            assert note == ending_notes.get(last_met(case), REPLY_FAILURE_TEXT), (
+            assert note == ending_notes.get(failures[-1], REPLY_FAILURE_TEXT), (
                 case,
                 text,
             )
