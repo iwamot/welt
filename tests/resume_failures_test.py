@@ -129,12 +129,6 @@ class AskingSlack(FakeSlack):
             asked = {key: value for key, value in asked.items() if key != "metadata"}
         return response({"ok": True, "messages": [asked], "has_more": False})
 
-    async def chat_update(self, **kwargs: object) -> AsyncSlackResponse:
-        ts = kwargs.get("ts")
-        assert isinstance(ts, str)
-        self.messages[ts] = str(kwargs.get("text"))
-        return response({"ok": True, "ts": ts})
-
 
 # A question asked as a form: when something happens, and how often.
 FORM = Interrupt(
@@ -285,6 +279,7 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
     )
 
     for case in runs:
+        assert slack.previews_say_the_same(), case
         assert case.failed_call is not None
         failed = case.failed_call.boundary.name
         # A message whose closing Slack refused twice has nothing left to
@@ -426,6 +421,7 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
         assert reply == "Part 0. "
     notices = (*NOTES, RUN_STOPPED_TEXT)
     for case in runs:
+        assert slack.previews_say_the_same(), case
         if len(case.failed("chat_stopStream")) < (2 if when == "at once" else 1):
             assert not slack.open, case
         assert not _open_streams, case
@@ -505,6 +501,7 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
     assert not any(note in shown[ASKED] for note in NOTES)
 
     for case in runs:
+        assert slack.previews_say_the_same(), case
         assert not any(
             call.boundary.name == "invoke_agent_runtime" for call in case.calls
         ), case

@@ -45,7 +45,6 @@ from tests.reply_failures_test import (
     FakeS3,
     FakeSlack,
     read_lines,
-    response,
     sse,
     starts_over,
     text_message,
@@ -97,12 +96,6 @@ class AskingSlack(FakeSlack):
         if kwargs.get("blocks"):
             self.asked = {**kwargs, "ts": posted["ts"], "thread_ts": POST}
         return posted
-
-    async def chat_update(self, **kwargs: object) -> AsyncSlackResponse:
-        ts = kwargs.get("ts")
-        assert isinstance(ts, str)
-        self.messages[ts] = str(kwargs.get("text"))
-        return response({"ok": True, "ts": ts})
 
 
 def approve(blocks: object) -> dict:
@@ -203,6 +196,7 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
     checked = 0
     for case in runs:
         checked += 1
+        assert slack.previews_say_the_same(), case
         assert case.result is None, case
         assert slack.asked, case
         asked = slack.messages[str(slack.asked["ts"])]

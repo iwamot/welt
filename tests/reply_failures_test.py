@@ -57,6 +57,7 @@ from app.bolt_listeners import (
     answer_in_thread,
 )
 from app.env import load_env
+from app.interrupt_logic import build_fallback_text
 
 TEAM = "T0AAA0001"
 CHANNEL = "C0AAA0001"
@@ -106,6 +107,7 @@ class FakeSlack(AsyncWebClient):
     def __init__(self) -> None:
         super().__init__()
         self.messages: dict[str, str] = {}
+        self.previews: dict[str, str] = {}
         self.open: set[str] = set()
         self.reacted = False
         self.files: list[dict[str, object]] = []
@@ -149,6 +151,19 @@ class FakeSlack(AsyncWebClient):
         ts = self._next_ts()
         self.messages[ts] = str(kwargs.get("text"))
         return response({"ok": True, "ts": ts})
+
+    async def chat_update(self, **kwargs: object) -> AsyncSlackResponse:
+        ts, blocks = kwargs.get("ts"), kwargs.get("blocks")
+        assert isinstance(ts, str)
+        assert isinstance(blocks, list)
+        # The thread shows the blocks; the text is for where they cannot be.
+        self.messages[ts] = build_fallback_text(blocks, default="")
+        self.previews[ts] = str(kwargs.get("text"))
+        return response({"ok": True, "ts": ts})
+
+    def previews_say_the_same(self) -> bool:
+        """Whether the text of each updated message says what it shows."""
+        return self.previews.items() <= self.messages.items()
 
     async def reactions_add(self, **_: object) -> AsyncSlackResponse:
         self.reacted = True
