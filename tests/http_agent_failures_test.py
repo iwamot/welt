@@ -27,6 +27,7 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -40,12 +41,11 @@ from botocore.exceptions import (
     ReadTimeoutError,
 )
 from botocore.httpsession import URLLib3Session
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
-from cobito._stream import _open_streams
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
 from footfault import Boundary, Case, Failure, cases, raises, returns
 from slack_sdk.errors import SlackApiError
 
-from app import agent_service, bolt_listeners, http_agent_service
+from app import agent_service, http_agent_service
 from app.bolt_listeners import (
     AGENT_BUSY_TEXT,
     AGENT_UNREACHABLE_TEXT,
@@ -63,6 +63,7 @@ from tests.reply_failures_test import (
     TEAM,
     FakeSlack,
     sse,
+    starts_over,
 )
 
 
@@ -192,19 +193,11 @@ UNAVAILABLE = returns("503", lambda: Refused(503, "ServiceUnavailableException")
 # conflict as one.
 RETRIED = (*SEND_FAILURES, BUSY, CONFLICT, BROKEN, UNAVAILABLE)
 # The same failures going on past every try: the agent has gone away.
-UNREACHABLE_FOR_GOOD = raises(
-    lambda: EndpointConnectionError(endpoint_url=ENDPOINT), lasting=True
-)
-CLOSED_FOR_GOOD = raises(
-    lambda: ConnectionClosedError(endpoint_url=ENDPOINT), lasting=True
-)
-SILENT_FOR_GOOD = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT), lasting=True)
-BUSY_FOR_GOOD = returns(
-    "429", lambda: Refused(429, "ThrottlingException"), lasting=True
-)
-BROKEN_FOR_GOOD = returns(
-    "500", lambda: Refused(500, "RuntimeClientError"), lasting=True
-)
+UNREACHABLE_FOR_GOOD = replace(SEND_FAILURES[0], lasting=True)
+CLOSED_FOR_GOOD = replace(SEND_FAILURES[1], lasting=True)
+SILENT_FOR_GOOD = replace(SEND_FAILURES[2], lasting=True)
+BUSY_FOR_GOOD = replace(BUSY, lasting=True)
+BROKEN_FOR_GOOD = replace(BROKEN, lasting=True)
 # The note a reply ends on when the failure it last met is one of these: the
 # agent was busy, or Welt may not call it, or nothing came back in time. Any
 # other ends it on REPLY_FAILURE_TEXT.
@@ -293,12 +286,6 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
         # then; one left unread, only when Welt closes it.
         return sum(not response.raw.closed for response in responses)
 
-    def before() -> None:
-        slack.reset()
-        responses.clear()
-        _open_streams.clear()
-        bolt_listeners._names = DisplayNames()
-
     cut = len(lines) // 2
     boundaries = [
         Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
@@ -335,7 +322,7 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
         runs = cases(
             lambda: asyncio.run(answer()),
             boundaries,
-            before=before,
+            before=starts_over(slack, responses),
             second_failures=True,
         )
         happy = next(runs)
