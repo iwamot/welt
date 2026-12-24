@@ -26,14 +26,14 @@ from __future__ import annotations
 
 import aiohttp
 import pytest
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
 from cobito._stream import _open_streams
 from footfault import Boundary, Case, Failure, cases
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from app import agent_service, bolt_listeners
+from app import agent_service
 from app.agui_logic import parse_agui_event
 from app.bolt_listeners import (
     AGENT_BUSY_TEXT,
@@ -71,6 +71,7 @@ from tests.reply_failures_test import (
     notes_left,
     response,
     sse,
+    starts_over,
     text_message,
 )
 
@@ -109,10 +110,7 @@ class AskingSlack(FakeSlack):
         super().__init__()
         self.question = question
         self.asked = asked
-
-    def reset(self) -> None:
-        super().reset()
-        self.messages[ASKED] = self.question
+        self.messages[ASKED] = question
 
     async def users_info(self, **kwargs: object) -> AsyncSlackResponse:
         # A time zone away from UTC, so that a date-time read without it
@@ -254,18 +252,12 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         # was left open.
         return sum(not body.closed for body in agent.bodies), raised
 
-    def before() -> None:
-        slack.reset()
-        agent.bodies.clear()
-        _open_streams.clear()
-        bolt_listeners._names = DisplayNames()
-
     update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
     # The thread has no files, so the bucket is never asked.
     runs = cases(
         press,
         [*boundaries(slack, agent, FakeS3()), update],
-        before=before,
+        before=starts_over(slack, agent),
         second_failures=True,
     )
     happy = next(runs)
@@ -415,17 +407,11 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
             raised = error
         return sum(not body.closed for body in agent.bodies), raised
 
-    def before() -> None:
-        slack.reset()
-        agent.bodies.clear()
-        _open_streams.clear()
-        bolt_listeners._names = DisplayNames()
-
     update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
     runs = cases(
         press,
         [*boundaries(slack, agent, FakeS3()), update],
-        before=before,
+        before=starts_over(slack, agent),
         second_failures=True,
     )
     happy = next(runs)
@@ -504,15 +490,11 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
             return error
         return None
 
-    def before() -> None:
-        slack.reset()
-        bolt_listeners._names = DisplayNames()
-
     update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
     runs = cases(
         press,
         [*boundaries(slack, agent, FakeS3()), update],
-        before=before,
+        before=starts_over(slack, agent),
         second_failures=True,
     )
     happy = next(runs)

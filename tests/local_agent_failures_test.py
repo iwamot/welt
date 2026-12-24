@@ -26,15 +26,15 @@ from __future__ import annotations
 import asyncio
 import http.client
 from collections.abc import Mapping
+from dataclasses import replace
 
 import aiohttp
 import pytest
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames
-from cobito._stream import _open_streams
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
 from footfault import Boundary, Failure, cases, raises, returns
 from slack_sdk.errors import SlackApiError
 
-from app import agent_service, bolt_listeners
+from app import agent_service
 from app.bolt_listeners import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT, answer_in_thread
 from app.env import load_env
 from tests.http_agent_failures_test import (
@@ -62,6 +62,7 @@ from tests.reply_failures_test import (
     TEAM,
     FakeSlack,
     sse,
+    starts_over,
 )
 
 SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
@@ -70,9 +71,7 @@ SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 NOT_RUNNING = raises(lambda: ConnectionRefusedError("connection refused"))
 RESET = raises(lambda: ConnectionResetError("connection reset by peer"))
 # The connection dropping on every try: the agent keeps falling over.
-RESET_FOR_GOOD = raises(
-    lambda: ConnectionResetError("connection reset by peer"), lasting=True
-)
+RESET_FOR_GOOD = replace(RESET, lasting=True)
 # How long the agent may say nothing before Welt gives up on it, cut short
 # so that a quiet agent is waited for briefly.
 SILENCE_SECONDS = 0.5
@@ -156,21 +155,13 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
             pass
         return sum(connection.sock is not None for connection in connections)
 
-    def before() -> None:
-        slack.reset()
-        connections.clear()
-        _open_streams.clear()
-        bolt_listeners._names = DisplayNames()
-
     cut = len(lines) // 2
     quiet = returns("quiet midway", lambda: Stalled(lines[:cut], SILENCE_SECONDS * 2))
     ending_notes = {**ENDING_NOTES, quiet: TIMEOUT_TEXT}
     # A reply broken off before anything in it fails as a broken connection,
     # which another try may get past, not as a reply that ended early.
     cut_before = returns("cut before anything", lambda: CutOff([]))
-    cut_before_for_good = returns(
-        "cut before anything", lambda: CutOff([]), lasting=True
-    )
+    cut_before_for_good = replace(cut_before, lasting=True)
     boundaries = [
         Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
         Boundary(
@@ -201,7 +192,7 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
         runs = cases(
             lambda: asyncio.run(answer()),
             boundaries,
-            before=before,
+            before=starts_over(slack, connections),
             second_failures=True,
         )
         happy = next(runs)

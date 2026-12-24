@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Self
 
 import aiohttp
@@ -43,7 +43,7 @@ from botocore.exceptions import (
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises, returns
+from footfault import Boundary, Case, Failure, cases, raises, restores, returns
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -109,11 +109,6 @@ class FakeSlack(AsyncWebClient):
         self.open: set[str] = set()
         self.reacted = False
         self.files: list[dict[str, object]] = []
-
-    def reset(self) -> None:
-        self.messages.clear()
-        self.open.clear()
-        self.reacted = False
 
     def text(self) -> str:
         """What the bot's messages in the thread say, oldest first."""
@@ -477,6 +472,21 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
 }
 
 
+def starts_over(fake: object, *more: object) -> Callable[[], None]:
+    """Make a `before` that leaves the fakes as they are now, and Welt as if it
+    had just started."""
+    put_back = restores(fake, *more)
+
+    def before() -> None:
+        put_back()
+        _open_streams.clear()
+        # The names are kept for the life of the process; every run reads
+        # them again, so its calls line up with the first run's.
+        bolt_listeners._names = DisplayNames()
+
+    return before
+
+
 @pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
@@ -536,18 +546,11 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         # was left open.
         return sum(not body.closed for body in agent.bodies), raised
 
-    def before() -> None:
-        slack.reset()
-        agent.bodies.clear()
-        agent.requests.clear()
-        s3.objects = {}
-        _open_streams.clear()
-        # The names are kept for the life of the process; every run reads
-        # them again, so its calls line up with the first run's.
-        bolt_listeners._names = DisplayNames()
-
     runs = cases(
-        answer, boundaries(slack, agent, s3), before=before, second_failures=True
+        answer,
+        boundaries(slack, agent, s3),
+        before=starts_over(slack, agent, s3),
+        second_failures=True,
     )
     # Each case is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.

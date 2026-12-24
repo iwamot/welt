@@ -19,12 +19,11 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from cobito import DisplayNames
 from footfault import Boundary, cases
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from app import agent_service, bolt_listeners, paused_run_service
+from app import agent_service, paused_run_service
 from app.bolt_listeners import (
     PAUSED_RUN_TOO_LARGE_TEXT,
     RESUME_FAILURE_TEXT,
@@ -48,6 +47,7 @@ from tests.reply_failures_test import (
     read_lines,
     response,
     sse,
+    starts_over,
     text_message,
 )
 
@@ -91,10 +91,6 @@ class AskingSlack(FakeSlack):
     def __init__(self) -> None:
         super().__init__()
         self.asked: dict[str, object] = {}
-
-    def reset(self) -> None:
-        super().reset()
-        self.asked = {}
 
     async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
         posted = await super().chat_postMessage(**kwargs)
@@ -175,13 +171,6 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
             client=slack,
         )
 
-    def before() -> None:
-        slack.reset()
-        agent.bodies.clear()
-        agent.requests.clear()
-        s3.objects = {}
-        bolt_listeners._names = DisplayNames()
-
     boundaries = [
         Boundary(s3, "put_object", failures=S3_FAILURES),
         Boundary(s3, "get_object", failures=S3_FAILURES),
@@ -190,7 +179,11 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
         ),
         Boundary(agent_service, "_iterate_in_thread", answer=read_lines),
     ]
-    runs = cases(lambda: asyncio.run(ask_then_approve()), boundaries, before=before)
+    runs = cases(
+        lambda: asyncio.run(ask_then_approve()),
+        boundaries,
+        before=starts_over(slack, agent, s3),
+    )
     happy = next(runs)
     assert happy.result is None
     asked = slack.messages[str(slack.asked["ts"])]
