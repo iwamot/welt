@@ -216,67 +216,67 @@ url_api = "https://api.github.com/repos/astral-sh/uv/releases/assets/898258082"
 provenance = "github-attestations"
 
 [[tools."aqua:aws/aws-sam-cli"]]
-version = "1.175.0"
+version = "1.176.0"
 backend = "aqua:aws/aws-sam-cli"
-specifiers = ["1.175.0"]
+specifiers = ["1.176.0"]
 unsupported_platforms = [
     "windows-x64",
     "windows-x64-baseline",
 ]
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-arm64"]
-checksum = "sha256:d465d80b5902112993e37d8b0882a49b8c9d1cce744c120aba19e217daf0f62e"
+checksum = "sha256:ceae3f9c81ac1c7fd7531ede500a3e377f16d0f200d6ff928962e94a2dc56cce"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-arm64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137400"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-arm64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925611543"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-arm64-musl"]
-checksum = "sha256:d465d80b5902112993e37d8b0882a49b8c9d1cce744c120aba19e217daf0f62e"
+checksum = "sha256:ceae3f9c81ac1c7fd7531ede500a3e377f16d0f200d6ff928962e94a2dc56cce"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-arm64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137400"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-arm64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925611543"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-x64"]
-checksum = "sha256:395d589b626b7e499679bf7f388a25bf827478f8de4c476771eb4acaa013b819"
+checksum = "sha256:6336cb2bda82e4e7ee4dcf986453fea2b314cdbabc1854595c3539e4061ec1dc"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-x86_64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137151"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-x86_64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925610932"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-x64-baseline"]
-checksum = "sha256:395d589b626b7e499679bf7f388a25bf827478f8de4c476771eb4acaa013b819"
+checksum = "sha256:6336cb2bda82e4e7ee4dcf986453fea2b314cdbabc1854595c3539e4061ec1dc"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-x86_64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137151"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-x86_64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925610932"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-x64-musl"]
-checksum = "sha256:395d589b626b7e499679bf7f388a25bf827478f8de4c476771eb4acaa013b819"
+checksum = "sha256:6336cb2bda82e4e7ee4dcf986453fea2b314cdbabc1854595c3539e4061ec1dc"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-x86_64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137151"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-x86_64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925610932"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:395d589b626b7e499679bf7f388a25bf827478f8de4c476771eb4acaa013b819"
+checksum = "sha256:6336cb2bda82e4e7ee4dcf986453fea2b314cdbabc1854595c3539e4061ec1dc"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-linux-x86_64.zip"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137151"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-linux-x86_64.zip"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925610932"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.macos-arm64"]
-checksum = "sha256:05f461514049b71045e4c76d56f83f49effaa4ca2a49eb76501111acd76db309"
+checksum = "sha256:2cf7df99c30a469b8693a811687027fa36245ae59486ff13f57d1a98ec58b234"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-macos-arm64.pkg"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137808"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-macos-arm64.pkg"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925612275"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.macos-x64"]
-checksum = "sha256:bfe1465efb66c60bfe2bc886e9c620b705978d65974dcc6306d8ce9467813e87"
+checksum = "sha256:9b83e5ecb50655bc5b0715f759058f911f283293191732d2fca33c37339773d2"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-macos-x86_64.pkg"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137645"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-macos-x86_64.pkg"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925611985"
 
 [tools."aqua:aws/aws-sam-cli"."platforms.macos-x64-baseline"]
-checksum = "sha256:bfe1465efb66c60bfe2bc886e9c620b705978d65974dcc6306d8ce9467813e87"
+checksum = "sha256:9b83e5ecb50655bc5b0715f759058f911f283293191732d2fca33c37339773d2"
 checksum_source = "mise-versions"
-url = "https://github.com/aws/aws-sam-cli/releases/download/v1.175.0/aws-sam-cli-macos-x86_64.pkg"
-url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/858137645"
+url = "https://github.com/aws/aws-sam-cli/releases/download/v1.176.0/aws-sam-cli-macos-x86_64.pkg"
+url_api = "https://api.github.com/repos/aws/aws-sam-cli/releases/assets/925611985"
 
 [[tools."aqua:hadolint/hadolint"]]
 version = "2.16.1"
