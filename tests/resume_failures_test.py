@@ -502,9 +502,7 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
 
     for case in runs:
         assert slack.previews_say_the_same(), case
-        assert not any(
-            call.boundary.name == "invoke_agent_runtime" for call in case.calls
-        ), case
+        assert not case.calls_to("invoke_agent_runtime"), case
         if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         text = slack.text()
