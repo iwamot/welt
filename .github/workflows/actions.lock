@@ -13,7 +13,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'iwamot/actions@5b26b6425022ae9b2383d641ea00474e3a235ddc'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
         - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/renovate.yml': []
     '.github/workflows/validate.yml': []
@@ -78,9 +78,9 @@ dependencies:
             - 'docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302'
             - 'docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069'
             - 'sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab'
-    'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
-        ref: 'v5.6.2'
-        commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
+    'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28':
+        ref: 'v5.7.0'
+        commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
         owner_id: 216188
         repo_id: 738284564
     'sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab':
