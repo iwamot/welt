@@ -15,4 +15,4 @@ uv sync
 # Tests import only the pure-logic modules, so byte-compile the I/O modules
 # and entry points too to catch syntax incompatibilities there.
 uv run --no-sync python -m compileall -q app main.py lambda_function.py
-uv run --no-sync pytest
+uv run --no-sync pytest -n auto --dist worksteal
