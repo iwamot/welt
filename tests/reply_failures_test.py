@@ -43,7 +43,17 @@ from botocore.exceptions import (
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises, restores, returns
+from footfault import (
+    Boundary,
+    Case,
+    Failure,
+    cases,
+    check,
+    only_when,
+    raises,
+    restores,
+    returns,
+)
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -592,58 +602,151 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert (image in agent.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
-    for case in runs:
+    def raised(case: Case) -> Exception | None:
+        _, error = case.result
+        return error
+
+    def notes_in_thread() -> list[str]:
         text = slack.text()
-        failed = case.failed_calls
+        return [note for note in (*NOTES, stop) if note and note in text]
+
+    def finals(case: Case):
+        # The failure that ended the reply says which note it ends with.
+        return [
+            c.failure for c in reversed(case.failed_calls) if c.failure in FINAL_NOTES
+        ]
+
+    def ended_on_a_note(case: Case) -> bool:
+        """Whether the reply ended early without raising."""
+        return raised(case) is None and bool(finals(case) or notes_in_thread())
+
+    def expected_note(case: Case) -> str:
+        ended_by = finals(case)
+        expected = FINAL_NOTES[ended_by[0]] if ended_by else REPLY_FAILURE_TEXT
+        # A stopped run still says it was stopped, unless the reply
+        # failed before the agent stopped it.
+        if stop is not None and stop in notes_in_thread() and not ended_by:
+            expected = stop
+        return expected
+
+    def arrived_before(note: str) -> str:
+        return slack.text().replace(f"\n\n{note}", "").replace(note, "")
+
+    def no_message_is_left_open_unless_slack_refused_to_close_it_twice(
+        case: Case,
+    ) -> None:
         # A message whose closing Slack refused twice has nothing left to
         # close it. A stopped run's reply is closed only once, with its note.
-        if len(case.failed("chat_stopStream")) < (1 if scenario == "stopped" else 2):
-            assert not slack.open, case
-        assert not _open_streams, case
-        if not case.failed("reactions_remove"):
-            assert not slack.reacted, case
-        open_bodies, raised = case.result
-        assert open_bodies == 0, case
-        notes = [note for note in (*NOTES, stop) if note and note in text]
-        # The failure that ended the reply says which note it ends with.
-        finals = [c.failure for c in reversed(failed) if c.failure in FINAL_NOTES]
-        if raised is not None:
-            # Only a note that could not be posted fails the reply itself.
-            assert case.then_call is not None, case
-            assert case.then_call.boundary.name == "chat_postMessage", case
-            # A note whose answer was lost is in the thread all the same.
-            assert len(notes) == (case.then_failure is LOST), (case, text)
-            arrived = text
-            for note in notes:
-                arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
-            assert reply.startswith(arrived), (case, text)
-        elif finals or notes:
-            expected = FINAL_NOTES[finals[0]] if finals else REPLY_FAILURE_TEXT
-            # A stopped run still says it was stopped, unless the reply
-            # failed before the agent stopped it.
-            if stop in notes and not finals:
-                expected = stop
-            assert notes == [expected], (case, text)
-            left = notes_left(case, note_closes_first=stop is not None)
-            assert text.count(expected) in left, (case, text)
-            arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
-            assert reply.startswith(arrived), (case, text)
-            # One failure another try may get past is sent again, and
-            # something arrives; a thread of one post has nothing to cut for
-            # a third try.
-            once = len(failed) == 1 and failed[0].failure in RESENDABLE
-            assert arrived or not once, (case, text)
-        else:
-            assert text == whole, case
-        if all(call.boundary.name in MARKERS for call in failed) or (
-            len(failed) == 1 and failed[0].failure is FULL
-        ):
-            assert text == whole, case
+        closes = 1 if scenario == "stopped" else 2
+        only_when(len(case.failed("chat_stopStream")) < closes)
+        assert not slack.open
+
+    def no_stream_is_kept_as_open(case: Case) -> None:
+        assert not _open_streams
+
+    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
+        only_when(not case.failed("reactions_remove"))
+        assert not slack.reacted
+
+    def every_response_from_the_agent_is_closed(case: Case) -> None:
+        open_bodies, _ = case.result
+        assert open_bodies == 0
+
+    def the_reply_raises_only_when_its_note_could_not_be_posted(case: Case) -> None:
+        only_when(raised(case) is not None)
+        assert case.then_call is not None
+        assert case.then_call.boundary.name == "chat_postMessage"
+
+    def a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost(
+        case: Case,
+    ) -> None:
+        only_when(raised(case) is not None)
+        # A note whose answer was lost is in the thread all the same.
+        assert len(notes_in_thread()) == (case.then_failure is LOST), slack.text()
+
+    def a_reply_that_raised_leaves_the_part_that_arrived(case: Case) -> None:
+        only_when(raised(case) is not None)
+        text = slack.text()
+        arrived = text
+        for note in notes_in_thread():
+            arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+        assert reply.startswith(arrived), text
+
+    def a_reply_that_ended_early_holds_the_one_note_that_says_what_ended_it(
+        case: Case,
+    ) -> None:
+        only_when(ended_on_a_note(case))
+        assert notes_in_thread() == [expected_note(case)], slack.text()
+
+    def the_note_is_there_once_or_twice_when_two_closes_got_no_answer(
+        case: Case,
+    ) -> None:
+        only_when(ended_on_a_note(case))
+        text = slack.text()
+        left = notes_left(case, note_closes_first=stop is not None)
+        assert text.count(expected_note(case)) in left, text
+
+    def the_note_follows_the_part_that_arrived(case: Case) -> None:
+        only_when(ended_on_a_note(case))
+        assert reply.startswith(arrived_before(expected_note(case))), slack.text()
+
+    def one_failure_another_try_may_get_past_is_sent_again_and_something_arrives(
+        case: Case,
+    ) -> None:
+        # A thread of one post has nothing to cut for a third try.
+        only_when(ended_on_a_note(case))
+        failed = case.failed_calls
+        only_when(len(failed) == 1 and failed[0].failure in RESENDABLE)
+        assert arrived_before(expected_note(case)), slack.text()
+
+    def a_reply_that_did_not_end_early_is_the_whole_reply(case: Case) -> None:
+        if raised(case) is None and not ended_on_a_note(case):
+            assert slack.text() == whole
+
+    def failed_reactions_or_one_full_message_leave_the_whole_reply(
+        case: Case,
+    ) -> None:
+        failed = case.failed_calls
+        only_when(
+            all(call.boundary.name in MARKERS for call in failed)
+            or (len(failed) == 1 and failed[0].failure is FULL)
+        )
+        assert slack.text() == whole
+
+    def a_download_that_fails_for_good_leaves_only_the_failure_note(
+        case: Case,
+    ) -> None:
         lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
-        if lasting and raised is None:
-            assert text == REPLY_FAILURE_TEXT, (case, text)
-        # The agent is never asked without the files it was meant to see.
+        if lasting and raised(case) is None:
+            text = slack.text()
+            assert text == REPLY_FAILURE_TEXT, text
+
+    def the_agent_is_never_asked_without_the_files_it_was_meant_to_see(
+        case: Case,
+    ) -> None:
         for request in agent.requests:
-            assert (image in request) == bool(files), case
+            assert (image in request) == bool(files)
+
+    def the_bucket_keeps_only_the_image_as_downloaded(case: Case) -> None:
         for key, content in s3.objects.items():
-            assert copies.get(key) == content, (case, key)
+            assert copies.get(key) == content, key
+
+    check(
+        runs,
+        no_message_is_left_open_unless_slack_refused_to_close_it_twice,
+        no_stream_is_kept_as_open,
+        the_reaction_comes_off_unless_taking_it_off_failed,
+        every_response_from_the_agent_is_closed,
+        the_reply_raises_only_when_its_note_could_not_be_posted,
+        a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost,
+        a_reply_that_raised_leaves_the_part_that_arrived,
+        a_reply_that_ended_early_holds_the_one_note_that_says_what_ended_it,
+        the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
+        the_note_follows_the_part_that_arrived,
+        one_failure_another_try_may_get_past_is_sent_again_and_something_arrives,
+        a_reply_that_did_not_end_early_is_the_whole_reply,
+        failed_reactions_or_one_full_message_leave_the_whole_reply,
+        a_download_that_fails_for_good_leaves_only_the_failure_note,
+        the_agent_is_never_asked_without_the_files_it_was_meant_to_see,
+        the_bucket_keeps_only_the_image_as_downloaded,
+    )

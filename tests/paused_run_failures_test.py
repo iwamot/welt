@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from footfault import Boundary, cases
+from footfault import Boundary, Case, cases, check, only_when
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -193,24 +193,44 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
     assert LARGE in resumed
     assert "Written." in slack.text()
 
-    checked = 0
-    for case in runs:
-        checked += 1
-        assert slack.previews_say_the_same(), case
-        assert case.result is None, case
-        assert slack.asked, case
-        asked = slack.messages[str(slack.asked["ts"])]
-        [failed] = [call.boundary.name for call in case.failed_calls]
-        if failed == "put_object":
-            # Asked all the same, saying so; the agent goes on without it.
-            assert PAUSED_RUN_TOO_LARGE_TEXT in asked, case
-            [_, resumed] = agent.requests
-            assert LARGE not in resumed, case
-            assert "Written." in slack.text(), case
-        else:
-            # The run could not be read back: the resume stops there.
-            assert PAUSED_RUN_TOO_LARGE_TEXT not in asked, case
-            assert RESUME_FAILURE_TEXT in asked, case
-            assert len(agent.requests) == 1, case
-            assert "Written." not in slack.text(), case
+    def failed(case: Case[None]) -> str:
+        [name] = [call.boundary.name for call in case.failed_calls]
+        return name
+
+    def the_question() -> str:
+        return slack.messages[str(slack.asked["ts"])]
+
+    def every_preview_says_what_its_message_shows(case: Case[None]):
+        assert slack.previews_say_the_same()
+
+    def asking_and_approving_raise_nothing(case: Case[None]):
+        assert case.result is None
+
+    def the_question_is_asked_all_the_same(case: Case[None]):
+        assert slack.asked
+
+    # Asked all the same, saying so; the agent goes on without it.
+    def a_run_that_could_not_be_kept_is_said_so_and_resumed_without(case: Case[None]):
+        only_when(failed(case) == "put_object")
+        assert PAUSED_RUN_TOO_LARGE_TEXT in the_question()
+        [_, resumed] = agent.requests
+        assert LARGE not in resumed
+        assert "Written." in slack.text()
+
+    # The run could not be read back: the resume stops there.
+    def a_run_that_could_not_be_read_back_stops_the_resume(case: Case[None]):
+        only_when(failed(case) != "put_object")
+        assert PAUSED_RUN_TOO_LARGE_TEXT not in the_question()
+        assert RESUME_FAILURE_TEXT in the_question()
+        assert len(agent.requests) == 1
+        assert "Written." not in slack.text()
+
+    checked = check(
+        runs,
+        every_preview_says_what_its_message_shows,
+        asking_and_approving_raise_nothing,
+        the_question_is_asked_all_the_same,
+        a_run_that_could_not_be_kept_is_said_so_and_resumed_without,
+        a_run_that_could_not_be_read_back_stops_the_resume,
+    )
     assert checked == 2 * len(S3_FAILURES)
