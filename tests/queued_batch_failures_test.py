@@ -22,7 +22,7 @@ import json
 
 import aiohttp
 from cobito import QueuedRequest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, check, raises
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -83,6 +83,47 @@ async def answer(**_: object) -> None:
     pass
 
 
+def opened(case: Case) -> list[object]:
+    return [
+        call.kwargs["markdown_text"]
+        for call in case.calls_to("chat_postMessage")
+        if call.failure is None
+    ]
+
+
+def asked(case: Case) -> list[str]:
+    requests = [
+        call.kwargs["request"] for call in case.calls_to("answer_queued_request")
+    ]
+    return [r.prompt for r in requests if isinstance(r, QueuedRequest)]
+
+
+def each_request_is_answered_once_and_the_first_before_the_second(case: Case) -> None:
+    answered = asked(case)
+    assert answered == [FIRST, SECOND][: len(answered)]
+
+
+def no_request_is_answered_without_its_opening(case: Case) -> None:
+    assert opened(case) == asked(case)
+
+
+def a_request_is_on_the_queue_still_or_it_was_answered(case: Case) -> None:
+    left = case.result
+    assert [REQUESTS[m] for m in left if m in REQUESTS] == [FIRST, SECOND][
+        len(asked(case)) :
+    ]
+
+
+def requests_stay_on_the_queue_just_when_slack_stays_down(case: Case) -> None:
+    left = case.result
+    slack_stays_down = any(
+        call.failure is not None and call.failure.lasting
+        for name in ("auth_test", "chat_postMessage")
+        for call in case.failed(name)
+    )
+    assert bool(left) == slack_stays_down
+
+
 def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
     env = load_env({"AGENT_ARN": AGENT_ARN, "SLACK_BOT_TOKEN": "xoxb-test"})
 
@@ -118,27 +159,10 @@ def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
             ),
         ],
     )
-    for case in runs:
-        left = case.result
-        opened = [
-            call.kwargs["markdown_text"]
-            for call in case.calls_to("chat_postMessage")
-            if call.failure is None
-        ]
-        requests = [
-            call.kwargs["request"] for call in case.calls_to("answer_queued_request")
-        ]
-        asked = [r.prompt for r in requests if isinstance(r, QueuedRequest)]
-        # Once each, and the first before the second.
-        assert asked == [FIRST, SECOND][: len(asked)], case
-        assert opened == asked, case
-        # A request is on the queue still, or it was answered.
-        assert [REQUESTS[m] for m in left if m in REQUESTS] == [FIRST, SECOND][
-            len(asked) :
-        ], case
-        slack_stays_down = any(
-            call.failure is not None and call.failure.lasting
-            for name in ("auth_test", "chat_postMessage")
-            for call in case.failed(name)
-        )
-        assert bool(left) == slack_stays_down, case
+    check(
+        runs,
+        each_request_is_answered_once_and_the_first_before_the_second,
+        no_request_is_answered_without_its_opening,
+        a_request_is_on_the_queue_still_or_it_was_answered,
+        requests_stay_on_the_queue_just_when_slack_stays_down,
+    )
