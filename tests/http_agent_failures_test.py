@@ -23,7 +23,6 @@ dropped connection or a server error, is first sent again shorter.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 import time
@@ -329,7 +328,7 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
     ]
     try:
         runs = cases(
-            lambda: asyncio.run(answer()),
+            answer,
             boundaries,
             before=starts_over(slack, responses),
             second_failures=True,
