@@ -379,11 +379,11 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         # Reading the question's metadata again failed before anything
         # was recorded: the question is left for another press, and the
         # reply's failure note says so in the thread.
-        if ending(case) == "question not read":
-            note, text = the_note(), slack.text()
-            assert note == REPLY_FAILURE_TEXT, text
-            assert slack.messages[ASKED] == slack.question, text
-            assert reply_text(slack) == note, text
+        only_when(ending(case) == "question not read")
+        note, text = the_note(), slack.text()
+        assert note == REPLY_FAILURE_TEXT, text
+        assert slack.messages[ASKED] == slack.question, text
+        assert reply_text(slack) == note, text
 
     def a_note_that_cannot_go_under_the_question_is_posted_as_the_replys(
         case: Case,
@@ -442,7 +442,12 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         a_press_that_leaves_no_note_leaves_the_answer_and_the_whole_reply,
         a_press_that_failed_without_raising_leaves_one_note,
         the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
-        a_question_that_could_not_be_read_again_is_left_for_another_press,
+        # A press that carries the metadata has nothing to read again.
+        *(
+            [a_question_that_could_not_be_read_again_is_left_for_another_press]
+            if metadata == "fetched"
+            else []
+        ),
         a_note_that_cannot_go_under_the_question_is_posted_as_the_replys,
         a_resume_that_failed_puts_its_note_under_the_question_and_opens_no_reply,
         the_note_under_the_question_says_why_the_resume_failed,

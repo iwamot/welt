@@ -274,14 +274,12 @@ def test_a_failed_request_to_the_local_agent_leaves_the_reply_or_a_note(
             case: Case,
         ) -> None:
             only_when(not slack_failed(case))
-            notes = notes_in_thread()
-            only_when(len(notes) == 1)
-            [note] = notes
-            text = slack.text()
-            arrived = text.replace(f"\n\n{note}", "").replace(note, "")
             failures = failed(case)
-            once = len(failures) == 1 and failures[0] in (BROKEN, RESET, cut_before)
-            assert arrived or not once, text
+            only_when(len(failures) == 1 and failures[0] in (BROKEN, RESET, cut_before))
+            text = arrived = slack.text()
+            for note in notes_in_thread():
+                arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+            assert arrived, text
 
         check(
             runs,
