@@ -700,8 +700,8 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert arrived_before(expected_note(case)), slack.text()
 
     def a_reply_that_did_not_end_early_is_the_whole_reply(case: Case) -> None:
-        if raised(case) is None and not ended_on_a_note(case):
-            assert slack.text() == whole
+        only_when(raised(case) is None and not ended_on_a_note(case))
+        assert slack.text() == whole
 
     def failed_reactions_or_one_full_message_leave_the_whole_reply(
         case: Case,
@@ -717,9 +717,9 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         case: Case,
     ) -> None:
         lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
-        if lasting and raised(case) is None:
-            text = slack.text()
-            assert text == REPLY_FAILURE_TEXT, text
+        only_when(lasting and raised(case) is None)
+        text = slack.text()
+        assert text == REPLY_FAILURE_TEXT, text
 
     def the_agent_is_never_asked_without_the_files_it_was_meant_to_see(
         case: Case,
@@ -744,9 +744,15 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
         the_note_follows_the_part_that_arrived,
         one_failure_another_try_may_get_past_is_sent_again_and_something_arrives,
-        a_reply_that_did_not_end_early_is_the_whole_reply,
+        # A run the agent stops always ends early.
+        *([] if stop else [a_reply_that_did_not_end_early_is_the_whole_reply]),
         failed_reactions_or_one_full_message_leave_the_whole_reply,
-        a_download_that_fails_for_good_leaves_only_the_failure_note,
+        # With no file, nothing is downloaded.
+        *(
+            [a_download_that_fails_for_good_leaves_only_the_failure_note]
+            if files
+            else []
+        ),
         the_agent_is_never_asked_without_the_files_it_was_meant_to_see,
         the_bucket_keeps_only_the_image_as_downloaded,
     )
