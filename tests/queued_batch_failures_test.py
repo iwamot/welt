@@ -16,7 +16,6 @@ thread, so its request is not delivered again.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 
@@ -143,7 +142,7 @@ def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
         return waiting
 
     runs = cases(
-        lambda: asyncio.run(deliver()),
+        deliver,
         [
             Boundary(
                 AsyncWebClient, "auth_test", answer=auth_test, failures=ANY_SLACK_CALL

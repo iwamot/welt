@@ -16,8 +16,6 @@ failed, and the agent is not asked again.
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 from footfault import Boundary, Case, cases, check, only_when
 from slack_bolt.context.base_context import BaseContext
@@ -173,7 +171,7 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
         Boundary(agent_service, "_iterate_in_thread", answer=read_lines),
     ]
     runs = cases(
-        lambda: asyncio.run(ask_then_approve()),
+        ask_then_approve,
         boundaries,
         before=starts_over(slack, agent, s3),
     )
