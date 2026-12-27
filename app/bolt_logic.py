@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 
+from cobito import is_retried_request
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
 
@@ -18,6 +20,29 @@ INTERRUPT_ACTION_PATTERN = re.compile("^" + re.escape(INTERRUPT_ACTION_PREFIX))
 # when Send is pressed. It is outside the prefix above, so the change of a
 # field never reaches the listener that answers.
 FORM_FIELD_ACTION_ID = "welt_form_field"
+
+
+# Why Slack delivers an event again when the delivery before never reached the
+# listeners: it was not answered with a 200, or did not arrive at all. The other
+# reasons, a time-out above all, leave open that the work was handed off.
+_UNHANDLED_REASONS = frozenset(
+    {"http_error", "connection_failed", "ssl_error", "too_many_redirects"}
+)
+
+
+def is_handled_delivery(headers: Mapping[str, Sequence[str]]) -> bool:
+    """
+    Tell whether an earlier delivery of an event may have been handled.
+
+    Args:
+        headers (Mapping[str, Sequence[str]]): The request headers.
+
+    Returns:
+        bool: True for a retried delivery, unless Slack's reason for it says
+            that the one before failed.
+    """
+    reasons = headers.get("x-slack-retry-reason") or [""]
+    return is_retried_request(headers) and reasons[0] not in _UNHANDLED_REASONS
 
 
 def should_skip_event(body: dict, payload: dict) -> bool:

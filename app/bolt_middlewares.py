@@ -5,12 +5,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-from cobito import is_retried_request
 from slack_bolt import BoltResponse
 from slack_bolt.request import BoltRequest
 from slack_bolt.request.async_request import AsyncBoltRequest
 
-from app.bolt_logic import should_skip_event
+from app.bolt_logic import is_handled_delivery, should_skip_event
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +34,7 @@ def _skip_response(
         BoltResponse | None: The empty 200 to answer the delivery with, or
             None to let it through to the listeners.
     """
-    if is_retried_request(headers):
+    if is_handled_delivery(headers):
         logger.debug(
             "Skipped the following middleware and listeners for this retried delivery"
         )
@@ -94,7 +93,9 @@ def before_authorize_http(
     HTTP, Slack retries a delivery whose ack misses the 3-second window,
     which a Lambda cold start can. The first delivery has already handed the
     real work to the lazy invocation by then, so a retry would just produce
-    a duplicate reply.
+    a duplicate reply. A delivery that failed instead, as when Slack's
+    credentials could not be read, handed nothing off, so its retry is let
+    through.
 
     Args:
         request (BoltRequest): The incoming request.

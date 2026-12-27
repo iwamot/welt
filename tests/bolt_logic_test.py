@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 from slack_bolt.context.base_context import BaseContext
 
@@ -7,6 +9,7 @@ from app.bolt_logic import (
     INTERRUPT_ACTION_PATTERN,
     INTERRUPT_ACTION_PREFIX,
     extract_user_id_from_context,
+    is_handled_delivery,
     should_skip_event,
 )
 
@@ -90,3 +93,35 @@ def test_extract_user_id_from_context(actor_user_id, user_id, expected):
     result = extract_user_id_from_context(context)
 
     assert result == expected
+
+
+# Slack's reasons for delivering an event again, and whether the delivery
+# before may have been handled.
+RETRY_REASONS = {
+    "http_timeout": True,
+    "unknown_error": True,
+    "http_error": False,
+    "connection_failed": False,
+    "ssl_error": False,
+    "too_many_redirects": False,
+    # Socket Mode's, and none at all.
+    "timeout": True,
+    None: True,
+}
+
+
+def test_a_delivery_is_handled_when_the_one_before_it_may_have_been():
+    for number, (reason, handled) in product(
+        (None, "0", "1", "2", "3"), RETRY_REASONS.items()
+    ):
+        headers = {
+            name: [value]
+            for name, value in (
+                ("x-slack-retry-num", number),
+                ("x-slack-retry-reason", reason),
+            )
+            if value is not None
+        }
+        retried = number not in (None, "0")
+
+        assert is_handled_delivery(headers) == (retried and handled), headers
