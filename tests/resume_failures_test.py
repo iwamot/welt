@@ -39,7 +39,6 @@ from itertools import product
 
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
-from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -81,6 +80,7 @@ from tests.reply_failures_test import (
     notes_left,
     patches,
     response,
+    shutdown_finds_nothing_to_close,
     sse,
     text_message,
 )
@@ -624,7 +624,7 @@ def test_one_failed_call_leaves_what_the_press_brings_or_one_note_and_nothing_op
             assert not slack.open
 
     def no_stream_is_kept_as_open(result: Result) -> None:
-        assert not _open_streams
+        assert shutdown_finds_nothing_to_close(slack)
 
     def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
         if not result.failed_calls(to=slack.reactions_remove):
