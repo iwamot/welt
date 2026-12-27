@@ -363,8 +363,9 @@ async def answer_in_thread(
     )
     streamer = None
     waiting = None
-    file_cache = open_file_cache(env.file_bucket, team_id)
+    file_cache = None
     try:
+        file_cache = open_file_cache(env.file_bucket, team_id)
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
         thread = await read_replies()
@@ -798,8 +799,9 @@ async def respond_to_interrupt_action(
     streamer = None
     waiting = None
     events: AsyncGenerator[RenderEvent, None] | None = None
-    file_cache = open_file_cache(env.file_bucket, context.team_id)
+    file_cache = None
     try:
+        file_cache = open_file_cache(env.file_bucket, context.team_id)
         action_id = payload.get("action_id")
         if not isinstance(action_id, str):
             logger.warning(
