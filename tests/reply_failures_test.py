@@ -27,6 +27,7 @@ only the image as downloaded.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator, Iterator
@@ -199,17 +200,23 @@ def markdown(chunks: object) -> str:
 
 
 class Body:
-    """The streamed body of an agent's response."""
+    """The streamed body of an agent's response.
+
+    The event loop closes what was left open when it ends, in tasks of its own.
+    That is too late, so only the task that reads the body can close it.
+    """
 
     def __init__(self, lines: list[bytes]) -> None:
         self.lines = lines
         self.closed = False
+        self._reader: asyncio.Task[object] | None = None
 
     def iter_lines(self) -> Iterator[bytes]:
+        self._reader = asyncio.current_task()
         return iter(self.lines)
 
     def close(self) -> None:
-        self.closed = True
+        self.closed |= asyncio.current_task() is self._reader
 
 
 class Agent:
@@ -219,8 +226,11 @@ class Agent:
         self.lines: list[bytes] = []
         self.bodies: list[Body] = []
         self.requests: list[str] = []
+        # The user each request says it is for.
+        self.askers: list[object] = []
 
     def invoke(self, **kwargs: object) -> dict[str, object]:
+        self.askers.append(kwargs.get("runtimeUserId"))
         self.requests.append(str(kwargs.get("payload")))
         body = Body(self.lines)
         self.bodies.append(body)
@@ -437,17 +447,18 @@ QUESTION = {
 }
 
 # A form whose schema is more than a question's metadata can keep.
+LARGE_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        f"field_{n}": {"type": "string", "title": f"Field {n}" + "." * 200}
+        for n in range(25)
+    },
+}
 LARGE_FORM = {
     "id": "i-2",
     "reason": "details",
     "message": "Fill in the details.",
-    "responseSchema": {
-        "type": "object",
-        "properties": {
-            f"field_{n}": {"type": "string", "title": f"Field {n}" + "." * 200}
-            for n in range(25)
-        },
-    },
+    "responseSchema": LARGE_SCHEMA,
 }
 
 SCENARIOS: dict[str, list[dict[str, object]]] = {
@@ -528,31 +539,24 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert isinstance(messages, list)
         return messages
 
-    async def answer() -> tuple[int, Exception | None]:
-        raised = None
-        try:
-            await answer_in_thread(
-                env=env,
-                client=slack,
-                channel_id=CHANNEL,
-                team_id=TEAM,
-                bot_user_id=BOT,
-                bot_token=env.slack_bot_token,
-                bot_scopes=["files:read"],
-                recipient_user_id=PERSON,
-                runtime_user_id=PERSON,
-                reply_thread_ts=POST,
-                waiting_ts=POST,
-                read_replies=read_replies,
-            )
-        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
-            raised = error
-        # Counted while the loop still runs: once it ends, it closes what
-        # was left open.
-        return sum(not body.closed for body in agent.bodies), raised
-
     runs = run(
-        answer, patches(slack, agent, s3), reset=[slack, agent, s3, just_started]
+        answer_in_thread,
+        kwargs={
+            "env": env,
+            "client": slack,
+            "channel_id": CHANNEL,
+            "team_id": TEAM,
+            "bot_user_id": BOT,
+            "bot_token": env.slack_bot_token,
+            "bot_scopes": ["files:read"],
+            "recipient_user_id": PERSON,
+            "runtime_user_id": PERSON,
+            "reply_thread_ts": POST,
+            "waiting_ts": POST,
+            "read_replies": read_replies,
+        },
+        patches=patches(slack, agent, s3),
+        reset=[slack, agent, s3, just_started],
     )
     # Each run is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
@@ -574,15 +578,10 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     ):
         assert happy.calls(to=function)
     assert not any(note in reply for note in (*NOTES, RUN_STOPPED_TEXT))
-    assert len(agent.bodies) == 1
-    assert happy.return_value == (0, None)
+    assert [body.closed for body in agent.bodies] == [True]
     copies = dict(s3.objects)
     assert (image in agent.requests[0]) == bool(files)
     assert len(copies) == len(files)
-
-    def raised(result: Result) -> Exception | None:
-        _, error = result.return_value
-        return error
 
     def notes_in_thread() -> list[str]:
         text = slack.text()
@@ -598,7 +597,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
 
     def ended_on_a_note(result: Result) -> bool:
         """Whether the reply ended early without raising."""
-        return raised(result) is None and bool(finals(result) or notes_in_thread())
+        return result.raised is None and bool(finals(result) or notes_in_thread())
 
     def expected_note(result: Result) -> str:
         ended_by = finals(result)
@@ -629,22 +628,20 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert not slack.reacted
 
     def every_response_from_the_agent_is_closed(result: Result) -> None:
-        open_bodies, _ = result.return_value
-        assert open_bodies == 0
+        assert all(body.closed for body in agent.bodies)
 
     def the_reply_raises_only_when_its_note_could_not_be_posted(result: Result) -> None:
-        if raised(result) is not None:
-            assert result.failed_calls()[-1] is not None
+        if result.raised is not None:
             assert result.failed_calls(to=slack.chat_postMessage)
 
     def a_reply_that_raised_leaves_no_note(
         result: Result,
     ) -> None:
-        if raised(result) is not None:
+        if result.raised is not None:
             assert not notes_in_thread(), slack.text()
 
     def a_reply_that_raised_leaves_the_part_that_arrived(result: Result) -> None:
-        if raised(result) is not None:
+        if result.raised is not None:
             text = slack.text()
             arrived = text
             for note in notes_in_thread():
@@ -679,7 +676,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
                 assert arrived_before(expected_note(result)), slack.text()
 
     def a_reply_that_did_not_end_early_is_the_whole_reply(result: Result) -> None:
-        if raised(result) is None and not ended_on_a_note(result):
+        if result.raised is None and not ended_on_a_note(result):
             assert slack.text() == whole
 
     def failed_reactions_or_one_full_message_leave_the_whole_reply(
@@ -698,7 +695,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             call.failure in DOWNLOAD_LASTING
             for call in result.failed_calls(to=aiohttp.ClientSession.get)
         )
-        if lasting and raised(result) is None:
+        if lasting and result.raised is None:
             text = slack.text()
             assert text == REPLY_FAILURE_TEXT, text
 
@@ -707,6 +704,10 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     ) -> None:
         for request in agent.requests:
             assert (image in request) == bool(files)
+
+    def the_agent_is_told_who_asked(result: Result) -> None:
+        for asker in agent.askers:
+            assert asker == f"slack:{TEAM}:{PERSON}"
 
     def the_bucket_keeps_only_the_image_as_downloaded(result: Result) -> None:
         for key, content in s3.objects.items():
@@ -738,4 +739,5 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             else []
         ),
         the_agent_is_never_asked_without_the_files_it_was_meant_to_see,
+        the_agent_is_told_who_asked,
     )

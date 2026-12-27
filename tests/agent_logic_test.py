@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from itertools import product
 
-import pytest
-
 from app.agent_logic import (
     build_qualifier_kwargs,
     build_runtime_session_id,
@@ -15,115 +13,17 @@ from app.agent_logic import (
     split_endpoint_arn,
 )
 
-
-def test_thread_session_id_uses_team_channel_and_thread():
-    result = build_runtime_session_id(
-        team_id="T0123456789", channel_id="C0123456789", thread_ts="1712345678.123456"
-    )
-
-    assert result == "slack_T0123456789_C0123456789_1712345678-123456"
-
-
-def test_dm_session_id_uses_thread_and_placeholder_team():
-    result = build_runtime_session_id(
-        team_id=None, channel_id="D0123456789", thread_ts="1712345678.123456"
-    )
-
-    assert result == "slack_-_D0123456789_1712345678-123456"
-
-
-def test_session_id_shorter_than_api_minimum_is_padded():
-    result = build_runtime_session_id(team_id=None, channel_id="D1", thread_ts="1.2")
-
-    assert result == "slack_-_D1_1-2".ljust(33, "_")
-    assert len(result) >= 33
-
-
-def test_user_id_combines_team_and_user():
-    assert (
-        build_runtime_user_id(team_id="T0123456789", user_id="U0123456789")
-        == "slack:T0123456789:U0123456789"
-    )
-
-
-def test_user_id_without_team_uses_placeholder():
-    assert build_runtime_user_id(team_id=None, user_id="U1") == "slack:-:U1"
-
-
-def test_qualifier_becomes_an_invoke_argument():
-    assert build_qualifier_kwargs("prod") == {"qualifier": "prod"}
-
-
-def test_no_qualifier_leaves_the_invoke_argument_out():
-    assert build_qualifier_kwargs(None) == {}
-
-
-def test_harness_arn_is_detected():
-    assert is_harness_arn(
-        "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/MyHarness-XyZ1234567"
-    )
-
-
-def test_runtime_arn_is_not_a_harness():
-    assert not is_harness_arn(
-        "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
-    )
-
-
-def test_malformed_arn_is_not_a_harness():
-    assert not is_harness_arn("harness/short")
-
-
-def test_arn_region_is_extracted():
-    result = parse_arn_region(
-        "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
-    )
-
-    assert result == "us-west-2"
-
-
-def test_arn_with_empty_region_has_no_region():
-    assert (
-        parse_arn_region("arn:aws:bedrock-agentcore::123456789012:runtime/my_agent")
-        is None
-    )
-
-
-def test_malformed_arn_has_no_region():
-    assert parse_arn_region("runtime/short") is None
-
-
-_HARNESS_ARN = (
-    "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/MyHarness-XyZ1234567"
-)
-_RUNTIME_ARN = (
-    "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
-)
-
-
-def test_an_endpoint_arn_splits_into_the_resource_and_the_endpoint():
-    resources = (_RUNTIME_ARN, "runtime/short", "")
-    for resource, endpoint in product(resources, ("DEFAULT", "prod_1", "")):
-        arn = f"{resource}/runtime-endpoint/{endpoint}"
-        if endpoint:
-            assert split_endpoint_arn(arn) == (resource, endpoint)
-        else:
-            # Naming no endpoint is not naming an empty one.
-            assert split_endpoint_arn(arn) == (arn, None)
-    for resource in (*resources, _HARNESS_ARN):
-        assert split_endpoint_arn(resource) == (resource, None)
-    # A harness's endpoint is no Runtime endpoint.
-    harness_endpoint = f"{_HARNESS_ARN}/harness-endpoint/DEFAULT"
-    assert split_endpoint_arn(harness_endpoint) == (harness_endpoint, None)
-    # A harness ARN names a harness with or without its endpoint, so the
-    # boot refuses both.
-    assert is_harness_arn(harness_endpoint)
+TEAMS = (None, "T0123456789", "T1", "E0ABCDEFGHIJ")
+RESOURCES = ("runtime/my_agent-abcdefghij", "harness/MyHarness-XyZ1234567")
+ENDPOINTS = ("", "/runtime-endpoint/prod", "/harness-endpoint/DEFAULT")
+# What is no ARN names neither a region nor a harness.
+NOT_ARNS = ("", "runtime/short", "harness/short", "a:b:c", "::::", "us-west-2")
 
 
 def test_session_ids_fit_invoke_agent_runtime_and_keep_threads_apart():
     keys = list(
         product(
-            (None, "T0123456789", "T1", "E0ABCDEFGHIJ"),
+            TEAMS,
             ("C0123456789", "D0123456789", "D1", "G1"),
             ("1712345678.123456", "1.2", "1712345678.000100", "0.0"),
         )
@@ -134,24 +34,72 @@ def test_session_ids_fit_invoke_agent_runtime_and_keep_threads_apart():
             team_id=team_id, channel_id=channel_id, thread_ts=thread_ts
         )
         assert 33 <= len(result) <= 256, result
+        # Each part can be read in it, and only padding follows them.
+        assert result.rstrip("_").split("_") == [
+            "slack",
+            team_id or "-",
+            channel_id,
+            "-".join(thread_ts.split(".")),
+        ]
         results.add(result)
     # One thread is one conversation, and no two threads share one.
     assert len(results) == len(keys)
 
 
-def test_a_turn_on_nobodys_behalf_names_no_user():
-    assert build_user_kwargs("slack:T1:U1") == {"runtimeUserId": "slack:T1:U1"}
-    assert build_user_kwargs(None) == {}
+def test_user_ids_name_the_team_and_the_user_and_keep_users_apart():
+    keys = list(product(TEAMS, ("U0123456789", "U1", "W1")))
+    results = set()
+    for team_id, user_id in keys:
+        result = build_runtime_user_id(team_id=team_id, user_id=user_id)
+        assert result.split(":") == ["slack", team_id or "-", user_id]
+        results.add(result)
+    assert len(results) == len(keys)
 
 
-@pytest.mark.parametrize(
-    "statuses,expected",
-    [
-        ((409, 429), "busy"),
-        ((401, 403, 404), "unreachable"),
-        ((None, 200, 400, 402, 413, 424, 500, 502, 503, 504), None),
-    ],
-)
-def test_only_a_status_that_settles_the_cause_is_classified(statuses, expected):
-    for status in statuses:
+def test_an_argument_is_left_out_just_when_there_is_none():
+    for value in ("prod", "DEFAULT", "slack:T1:U1"):
+        assert build_qualifier_kwargs(value) == {"qualifier": value}
+        assert build_user_kwargs(value) == {"runtimeUserId": value}
+    assert build_qualifier_kwargs(None) == build_user_kwargs(None) == {}
+
+
+def test_an_arn_names_its_region_and_whether_it_is_a_harness():
+    for partition, region, resource, endpoint in product(
+        ("aws", "aws-cn"), ("us-west-2", "ap-northeast-1", ""), RESOURCES, ENDPOINTS
+    ):
+        arn = (
+            f"arn:{partition}:bedrock-agentcore:{region}:123456789012:"
+            f"{resource}{endpoint}"
+        )
+        assert parse_arn_region(arn) == (region or None)
+        # With its endpoint or without, so the boot refuses both.
+        assert is_harness_arn(arn) == (resource == RESOURCES[1])
+    for text in NOT_ARNS:
+        assert parse_arn_region(text) is None
+        assert not is_harness_arn(text)
+
+
+def test_an_endpoint_arn_splits_into_the_resource_and_the_endpoint():
+    prefix = "arn:aws:bedrock-agentcore:us-west-2:123456789012:"
+    resources = (*(prefix + resource for resource in RESOURCES), *NOT_ARNS)
+    for resource, endpoint in product(resources, ("DEFAULT", "prod_1", "")):
+        arn = f"{resource}/runtime-endpoint/{endpoint}"
+        # Naming no endpoint is not naming an empty one.
+        expected = (resource, endpoint) if endpoint else (arn, None)
+        assert split_endpoint_arn(arn) == expected
+        # A harness's endpoint is no Runtime endpoint.
+        for other in (resource, f"{resource}/harness-endpoint/{endpoint}"):
+            assert split_endpoint_arn(other) == (other, None)
+
+
+def test_only_a_status_that_settles_the_cause_is_classified():
+    settled = {
+        409: "busy",
+        429: "busy",
+        401: "unreachable",
+        403: "unreachable",
+        404: "unreachable",
+    }
+    for status in (None, *range(100, 600)):
+        expected = settled.get(status) if status is not None else None
         assert classify_refusal(status) == expected

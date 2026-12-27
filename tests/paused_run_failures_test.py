@@ -1,226 +1,53 @@
-"""What a paused run too large for its question leaves when its bucket fails.
-
-The agent stops on a question after a tool call whose arguments are too large
-for the question's metadata, so Welt keeps the run in PAUSED_RUN_BUCKET, and
-the metadata says where. `answer_in_thread` asks the question, and
-`respond_to_interrupt_action` then runs for a press of its Approve button,
-reading the run back to resume the agent. The bucket is the fake of
-`reply_failures_test`, as is Slack, and each run fails one call to the
-bucket, in every way it can fail.
-
-Keeping the run failing does not stop the question: it is asked all the same,
-saying it is too large to keep, and the agent resumes without the run.
-Reading it back failing stops the resume: the question says the resume
-failed, and the agent is not asked again.
-"""
+"""What keeping a paused run in PAUSED_RUN_BUCKET, and reading it back, give
+when the bucket fails. The bucket is the fake of `reply_failures_test`."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from footfault import Patch, Result, check, run
-from slack_bolt.context.base_context import BaseContext
-from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from app import agent_service, paused_run_service
-from app.bolt_listeners import (
-    PAUSED_RUN_TOO_LARGE_TEXT,
-    RESUME_FAILURE_TEXT,
-    answer_in_thread,
-    respond_to_interrupt_action,
-)
-from app.env import load_env
-from tests.reply_failures_test import (
-    AGENT_ARN,
-    BOT,
-    CHANNEL,
-    PERSON,
-    POST,
-    QUESTION,
-    RUN,
-    S3_FAILURES,
-    TEAM,
-    Agent,
-    FakeS3,
-    FakeSlack,
-    just_started,
-    read_lines,
-    sse,
-    text_message,
-)
+from app import paused_run_service
+from app.paused_run_service import load_messages, store_messages
+from tests.reply_failures_test import S3_FAILURES, FakeS3
 
-# The tool call's arguments: more than a message's metadata holds.
-LARGE = "x" * 20_000
-ASKING = sse(
-    {"type": "RUN_STARTED", **RUN},
-    *text_message("m1", "I need your approval."),
-    {
-        "type": "MESSAGES_SNAPSHOT",
-        "messages": [
-            {
-                "id": "m2",
-                "role": "assistant",
-                "toolCalls": [
-                    {
-                        "id": "c1",
-                        "type": "function",
-                        "function": {"name": "write_file", "arguments": LARGE},
-                    }
-                ],
-            }
-        ],
-    },
-    {
-        "type": "RUN_FINISHED",
-        **RUN,
-        "outcome": {"type": "interrupt", "interrupts": [QUESTION]},
-    },
-)
-RESUMED = sse(
-    {"type": "RUN_STARTED", **RUN},
-    *text_message("m3", "Written."),
-    {"type": "RUN_FINISHED", **RUN},
+BUCKET = "runs"
+MESSAGES = (
+    {"id": "a-1", "role": "assistant", "toolCalls": [{"id": "c-1"}]},
+    {"id": "r-1", "role": "tool", "toolCallId": "c-0", "content": "日本"},
 )
 
 
-class AskingSlack(FakeSlack):
-    """Slack keeping the question's message as the bot posted it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.asked: dict[str, object] = {}
-
-    async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
-        posted = await super().chat_postMessage(**kwargs)
-        if kwargs.get("blocks"):
-            self.asked = {**kwargs, "ts": posted["ts"], "thread_ts": POST}
-        return posted
-
-
-def approve(blocks: object) -> dict:
-    """The Approve button among a question's blocks."""
-    assert isinstance(blocks, list)
-    return next(
-        element
-        for block in blocks
-        if block.get("type") == "actions"
-        for element in block["elements"]
-        if element["text"]["text"] == "Approve"
-    )
-
-
-def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    env = load_env(
-        {
-            "AGENT_ARN": AGENT_ARN,
-            "SLACK_BOT_TOKEN": "xoxb-test",
-            "PAUSED_RUN_BUCKET": "runs",
-        }
-    )
-    agent_service.init_client(region_name="us-west-2")
-    slack = AskingSlack()
-    agent = Agent()
+@pytest.fixture
+def s3(monkeypatch: pytest.MonkeyPatch) -> FakeS3:
     s3 = FakeS3()
     monkeypatch.setattr(paused_run_service, "_client", lambda: s3)
-    context = BaseContext(
-        channel_id=CHANNEL,
-        team_id=TEAM,
-        user_id=PERSON,
-        bot_user_id=BOT,
-        bot_token=None,
+    return s3
+
+
+def a_failure_is_raised(result: Result) -> None:
+    assert [result.raised] == [failure.effect for failure in result.failures()]
+
+
+def test_store_messages_gives_a_key_only_for_messages_that_are_kept(s3: FakeS3):
+    runs = run(
+        store_messages,
+        args=[BUCKET, MESSAGES],
+        patches=[Patch(s3.put_object, failures=S3_FAILURES)],
+        reset=[s3],
     )
+    key = next(runs).return_value
+    assert json.loads(s3.objects[key]) == [*MESSAGES]
+    check(runs, a_failure_is_raised)
 
-    async def read_replies() -> list[dict]:
-        response = await slack.conversations_replies(channel=CHANNEL, ts=POST)
-        messages = response["messages"]
-        assert isinstance(messages, list)
-        return messages
 
-    async def ask_then_approve() -> None:
-        agent.lines = ASKING
-        await answer_in_thread(
-            env=env,
-            client=slack,
-            channel_id=CHANNEL,
-            team_id=TEAM,
-            bot_user_id=BOT,
-            bot_token=env.slack_bot_token,
-            bot_scopes=[],
-            recipient_user_id=PERSON,
-            runtime_user_id=PERSON,
-            reply_thread_ts=POST,
-            waiting_ts=POST,
-            read_replies=read_replies,
-        )
-        agent.lines = RESUMED
-        await respond_to_interrupt_action(
-            env=env,
-            context=context,
-            body={"message": slack.asked, "state": {"values": {}}},
-            payload=approve(slack.asked["blocks"]),
-            client=slack,
-        )
-
-    patches = [
-        Patch(s3.put_object, failures=S3_FAILURES),
-        Patch(s3.get_object, failures=S3_FAILURES),
-        Patch(agent_service._get_client().invoke_agent_runtime, fake=agent.invoke),
-        Patch(agent_service._iterate_in_thread, fake=read_lines),
-    ]
-    runs = run(ask_then_approve, patches, reset=[slack, agent, s3, just_started])
-    happy = next(runs)
-    assert happy.return_value is None
-    asked = slack.messages[str(slack.asked["ts"])]
-    assert PAUSED_RUN_TOO_LARGE_TEXT not in asked
-    assert RESUME_FAILURE_TEXT not in asked
-    # The run is in the bucket, and the metadata says only where.
-    metadata = slack.asked["metadata"]
-    assert isinstance(metadata, dict)
-    assert set(metadata["event_payload"]) >= {"agui_messages_key"}
-    assert "agui_messages" not in metadata["event_payload"]
-    assert len(s3.objects) == 1
-    # The agent is asked again with the run it stopped on, and goes on.
-    [_, resumed] = agent.requests
-    assert LARGE in resumed
-    assert "Written." in slack.text()
-
-    def the_question() -> str:
-        return slack.messages[str(slack.asked["ts"])]
-
-    def every_preview_says_what_its_message_shows(result: Result[None]):
-        assert slack.previews_say_the_same()
-
-    def asking_and_approving_raise_nothing(result: Result[None]):
-        assert result.return_value is None
-
-    def the_question_is_asked_all_the_same(result: Result[None]):
-        assert slack.asked
-
-    # Asked all the same, saying so; the agent goes on without it.
-    def a_run_that_could_not_be_kept_is_said_so_and_resumed_without(
-        result: Result[None],
-    ):
-        if result.failed_calls(to=s3.put_object):
-            assert PAUSED_RUN_TOO_LARGE_TEXT in the_question()
-            [_, resumed] = agent.requests
-            assert LARGE not in resumed
-            assert "Written." in slack.text()
-
-    # The run could not be read back: the resume stops there.
-    def a_run_that_could_not_be_read_back_stops_the_resume(result: Result[None]):
-        if not result.failed_calls(to=s3.put_object):
-            assert PAUSED_RUN_TOO_LARGE_TEXT not in the_question()
-            assert RESUME_FAILURE_TEXT in the_question()
-            assert len(agent.requests) == 1
-            assert "Written." not in slack.text()
-
-    checked = check(
-        runs,
-        every_preview_says_what_its_message_shows,
-        asking_and_approving_raise_nothing,
-        the_question_is_asked_all_the_same,
-        a_run_that_could_not_be_kept_is_said_so_and_resumed_without,
-        a_run_that_could_not_be_read_back_stops_the_resume,
+def test_load_messages_gives_every_message_or_raises(s3: FakeS3):
+    s3.objects["paused"] = json.dumps(MESSAGES).encode()
+    runs = run(
+        load_messages,
+        args=[BUCKET, "paused"],
+        patches=[Patch(s3.get_object, failures=S3_FAILURES)],
     )
-    assert checked == 2 * len(S3_FAILURES)
+    assert next(runs).return_value == MESSAGES
+    check(runs, a_failure_is_raised)

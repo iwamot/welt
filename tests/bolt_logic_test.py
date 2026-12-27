@@ -2,97 +2,76 @@ from __future__ import annotations
 
 from itertools import product
 
-import pytest
 from slack_bolt.context.base_context import BaseContext
 
 from app.bolt_logic import (
     INTERRUPT_ACTION_PATTERN,
-    INTERRUPT_ACTION_PREFIX,
     extract_user_id_from_context,
     is_handled_delivery,
     should_skip_event,
 )
+from app.bolt_middlewares import _skip_response
 
-
-@pytest.mark.parametrize(
-    "action_id, expected",
-    [
-        (INTERRUPT_ACTION_PREFIX + "0", True),
-        (INTERRUPT_ACTION_PREFIX, True),
-        ("other_action", False),
-        ("x_" + INTERRUPT_ACTION_PREFIX + "0", False),
-        ("", False),
-    ],
+EVENT = {"type": "event_callback", "event": {"type": "message"}}
+# Every other body: no event, an empty one, and what is no event delivery.
+NOT_EVENTS = (
+    {"type": "event_callback", "event": {}},
+    {"type": "event_callback"},
+    {"type": "block_actions", "event": {"type": "message"}},
+    {},
 )
-def test_interrupt_action_pattern(action_id: str, expected: bool):
-    assert (INTERRUPT_ACTION_PATTERN.search(action_id) is not None) is expected
-
-
-@pytest.mark.parametrize(
-    "body, payload, expected",
-    [
-        (
-            {"type": "event_callback", "event": {"type": "message"}},
-            {"type": "message", "subtype": "message_changed"},
-            True,
-        ),
-        (
-            {"type": "event_callback", "event": {"type": "message"}},
-            {"type": "message", "subtype": "message_deleted"},
-            True,
-        ),
-        (
-            {"type": "event_callback", "event": {"type": "message"}},
-            {"type": "message", "subtype": "message_replied"},
-            False,
-        ),
-        (
-            {"type": "event_callback", "event": {"type": "reaction_added"}},
-            {"type": "reaction_added", "subtype": "message_changed"},
-            False,
-        ),
-        (
-            {"type": "event_callback", "event": {}},
-            {"type": "message", "subtype": "message_changed"},
-            False,
-        ),
-        (
-            {"type": "event_callback"},
-            {"type": "message", "subtype": "message_changed"},
-            False,
-        ),
-        (
-            {"type": "block_actions", "event": {"type": "message"}},
-            {"type": "message", "subtype": "message_changed"},
-            False,
-        ),
-        (
-            None,
-            {"type": "message", "subtype": "message_changed"},
-            False,
-        ),
-    ],
+TYPES = ("message", "reaction_added", "app_mention", None)
+SUBTYPES = (
+    "message_changed",
+    "message_deleted",
+    "message_replied",
+    "file_share",
+    "bot_message",
+    None,
 )
-def test_should_skip_event(body, payload, expected):
-    result = should_skip_event(body, payload)
-
-    assert result == expected
 
 
-@pytest.mark.parametrize(
-    "actor_user_id, user_id, expected",
-    [
-        ("U_ACTOR", "U_USER", "U_ACTOR"),
-        (None, "U_USER", "U_USER"),
-        (None, None, None),
-    ],
-)
-def test_extract_user_id_from_context(actor_user_id, user_id, expected):
-    context = BaseContext(actor_user_id=actor_user_id, user_id=user_id)
+def test_only_welts_own_buttons_answer_a_question():
+    for before, prefix, after in product(
+        ("", "x_", "\n", " "), ("welt_interrupt_", "welt_form_field", ""), ("", "0")
+    ):
+        ours = not before and prefix == "welt_interrupt_"
+        found = INTERRUPT_ACTION_PATTERN.search(before + prefix + after)
+        assert (found is not None) == ours
 
-    result = extract_user_id_from_context(context)
 
-    assert result == expected
+def test_only_the_edit_or_deletion_of_a_message_is_skipped():
+    for body, kind, subtype in product((EVENT, *NOT_EVENTS), TYPES, SUBTYPES):
+        payload = {"type": kind, "subtype": subtype, "text": "message_changed"}
+        expected = (body, kind) == (EVENT, "message") and subtype in SUBTYPES[:2]
+        assert should_skip_event(body, payload) == expected
+
+
+def test_a_delivery_is_answered_empty_when_handled_or_skipped():
+    retries: list[tuple[dict[str, list[str]], bool]] = [
+        ({}, False),
+        ({"content-type": ["application/json"]}, False),
+        ({"x-slack-retry-num": ["1"]}, True),
+        ({"x-slack-retry-num": ["1"], "x-slack-retry-reason": ["http_timeout"]}, True),
+        # The delivery before never got to the listeners.
+        ({"x-slack-retry-num": ["1"], "x-slack-retry-reason": ["http_error"]}, False),
+    ]
+    for (headers, handled), subtype in product(retries, SUBTYPES):
+        response = _skip_response(
+            headers, EVENT, {"type": "message", "subtype": subtype}
+        )
+        if handled or subtype in SUBTYPES[:2]:
+            assert response is not None
+            assert (response.status, response.body) == (200, "")
+        else:
+            assert response is None
+
+
+def test_the_user_is_the_actor_when_slack_names_one():
+    for actor, user in product(("U_ACTOR", None), ("U_USER", None)):
+        named = [each for each in (actor, user) if each is not None]
+        context = BaseContext(actor_user_id=actor, user_id=user)
+        assert extract_user_id_from_context(context) == next(iter(named), None)
 
 
 # Slack's reasons for delivering an event again, and whether the delivery
