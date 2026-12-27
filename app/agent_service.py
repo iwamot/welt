@@ -30,49 +30,19 @@ from uuid import uuid4
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import (
-    ClientError,
-    EndpointConnectionError,
-    ReadTimeoutError,
-)
 
 from app.agent_logic import (
+    LocalAgentError,
     build_qualifier_kwargs,
     build_user_kwargs,
-    classify_refusal,
+    name_failure,
 )
-from app.agui_logic import AguiRunReader, build_run_input
+from app.agui_logic import RunState, build_run_input, end_run, read_event
 from app.converse_logic import Message
 from app.http_agent_service import HttpAgentClient
 from app.stream_logic import RenderEvent, parse_sse_data_line, split_lines
 
 logger = logging.getLogger(__name__)
-
-
-class AgentSilenceTimeout(Exception):
-    """The agent sent nothing for long enough that the read timeout fired."""
-
-
-class AgentBusy(Exception):
-    """The agent refused the invocation for now, after the retries."""
-
-
-class AgentUnreachable(Exception):
-    """Welt may not call the agent, or the agent is not there."""
-
-
-class LocalAgentError(Exception):
-    """The local agent answered with a status other than success."""
-
-    def __init__(self, status: int) -> None:
-        """
-        Keep the status.
-
-        Args:
-            status (int): The HTTP status.
-        """
-        super().__init__(f"The local agent answered {status}")
-        self.status = status
 
 
 _client = None
@@ -213,7 +183,10 @@ def stream_agent_events(
         payload=payload,
         session_id=session_id,
         user_id=user_id,
-        reader=AguiRunReader(ids if last_is_posted else ids[:-1], sent_ids=ids),
+        state=RunState(
+            known_ids=frozenset(ids if last_is_posted else ids[:-1]),
+            sent_ids=frozenset(ids),
+        ),
     )
 
 
@@ -267,9 +240,9 @@ def stream_agent_resume_events(
         user_id=user_id,
         # A run that stops again shows what was held before as well, and it
         # is held again with the rest.
-        reader=AguiRunReader(
-            [message["id"] for message in from_thread],
-            sent_ids=[message["id"] for message in payload["messages"]],
+        state=RunState(
+            known_ids=frozenset(message["id"] for message in from_thread),
+            sent_ids=frozenset(message["id"] for message in payload["messages"]),
         ),
     )
 
@@ -281,16 +254,16 @@ def _stream_payload(
     payload: dict,
     session_id: str,
     user_id: str | None,
-    reader: AguiRunReader,
+    state: RunState,
 ) -> AsyncGenerator[RenderEvent, None]:
     """Send a payload to wherever the agent is, and stream what it replies."""
     if agent_arn is None and _http_client is not None:
         events = _stream_http_events(
-            payload=payload, session_id=session_id, user_id=user_id, reader=reader
+            payload=payload, session_id=session_id, user_id=user_id, state=state
         )
     elif agent_arn is None:
         events = _stream_local_events(
-            payload=payload, session_id=session_id, reader=reader
+            payload=payload, session_id=session_id, state=state
         )
     else:
         events = _stream_runtime_events(
@@ -299,7 +272,7 @@ def _stream_payload(
             payload=payload,
             session_id=session_id,
             user_id=user_id,
-            reader=reader,
+            state=state,
         )
     return _name_failures(events)
 
@@ -307,33 +280,18 @@ def _stream_payload(
 async def _name_failures(
     events: AsyncGenerator[RenderEvent, None],
 ) -> AsyncGenerator[RenderEvent, None]:
-    # A read timeout means the stream went quiet, which is not always a
-    # stalled connection: a model that thinks before it speaks sends nothing
-    # while it does. Naming that case as its own exception is what lets a
-    # caller say so instead of reporting a broken reply. Wrapping all invoke
-    # paths here keeps the two timeout flavours — boto3's and the socket's —
-    # in one place, and only the agent's stream runs inside this scope, so a
-    # bare TimeoutError here (which asyncio raises too) can only be a read.
+    # Wrapping all invoke paths here names their failures in one place, and
+    # only the agent's stream runs inside this scope, so a bare TimeoutError
+    # here (which asyncio raises too) can only be a read.
     try:
         async with aclosing(events):
             async for render_event in events:
                 yield render_event
-    except (ReadTimeoutError, TimeoutError) as error:
-        raise AgentSilenceTimeout from error
-    except (EndpointConnectionError, ConnectionRefusedError) as error:
-        raise AgentUnreachable from error
-    except (ClientError, LocalAgentError) as error:
-        status = (
-            error.status
-            if isinstance(error, LocalAgentError)
-            else error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        )
-        match classify_refusal(status):
-            case "busy":
-                raise AgentBusy from error
-            case "unreachable":
-                raise AgentUnreachable from error
-        raise
+    except Exception as error:
+        named = name_failure(error)
+        if named is None:
+            raise
+        raise named from error
 
 
 async def _stream_runtime_events(
@@ -343,7 +301,7 @@ async def _stream_runtime_events(
     payload: dict,
     session_id: str,
     user_id: str | None,
-    reader: AguiRunReader,
+    state: RunState,
 ) -> AsyncGenerator[RenderEvent, None]:
     payload_bytes = json.dumps(payload).encode("utf-8")
 
@@ -362,14 +320,14 @@ async def _stream_runtime_events(
     stream = response["response"]
     try:
         lines: Iterator[bytes] = stream.iter_lines()
-        async for render_event in _render_events_from_sse_lines(lines, reader):
+        async for render_event in _render_events_from_sse_lines(lines, state):
             yield render_event
     finally:
         stream.close()
 
 
 async def _stream_http_events(
-    *, payload: dict, session_id: str, user_id: str | None, reader: AguiRunReader
+    *, payload: dict, session_id: str, user_id: str | None, state: RunState
 ) -> AsyncGenerator[RenderEvent, None]:
     if _http_client is None:
         raise RuntimeError("agent_service.init_client() must be called at startup")
@@ -377,14 +335,14 @@ async def _stream_http_events(
         _http_client.invoke, payload=payload, session_id=session_id, user_id=user_id
     )
     try:
-        async for event in _render_events_from_sse_lines(stream.iter_lines(), reader):
+        async for event in _render_events_from_sse_lines(stream.iter_lines(), state):
             yield event
     finally:
         stream.close()
 
 
 async def _stream_local_events(
-    *, payload: dict, session_id: str, reader: AguiRunReader
+    *, payload: dict, session_id: str, state: RunState
 ) -> AsyncGenerator[RenderEvent, None]:
     connection = http.client.HTTPConnection(
         LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
@@ -424,7 +382,7 @@ async def _stream_local_events(
         # no one. read1 raises IncompleteRead there instead.
         chunks = iter(lambda: response.read1(_LOCAL_READ_SIZE), b"")
         async for render_event in _render_events_from_sse_lines(
-            split_lines(chunks), reader
+            split_lines(chunks), state
         ):
             yield render_event
     finally:
@@ -432,7 +390,7 @@ async def _stream_local_events(
 
 
 async def _render_events_from_sse_lines(
-    lines: Iterator[bytes], reader: AguiRunReader
+    lines: Iterator[bytes], state: RunState
 ) -> AsyncIterator[RenderEvent]:
     async for line in _iterate_in_thread(lines):
         decoded_line = line.decode("utf-8")
@@ -444,9 +402,10 @@ async def _render_events_from_sse_lines(
             if decoded_line.strip():
                 logger.debug("Ignoring unparseable SSE line: %.200s", decoded_line)
             continue
-        for render_event in reader(event):
+        state, rendered = read_event(state, event)
+        for render_event in rendered:
             yield render_event
-    for render_event in reader.end():
+    for render_event in end_run(state):
         yield render_event
 
 

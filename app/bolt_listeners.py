@@ -53,14 +53,14 @@ from cobito import (
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_client import AsyncWebClient
 
-from app.agent_logic import build_runtime_session_id, build_runtime_user_id
-from app.agent_service import (
+from app.agent_logic import (
     AgentBusy,
     AgentSilenceTimeout,
     AgentUnreachable,
-    stream_agent_events,
-    stream_agent_resume_events,
+    build_runtime_session_id,
+    build_runtime_user_id,
 )
+from app.agent_service import stream_agent_events, stream_agent_resume_events
 from app.agui_logic import build_thread_id
 from app.bolt_logic import (
     extract_user_id_from_context,
@@ -85,19 +85,25 @@ from app.interrupt_logic import (
     fits_metadata,
     form_needs_time_zone,
     has_room_for_answers,
+    has_room_for_open_calls,
     initial_collection_state,
     is_fully_answered,
-    parse_action_answer,
     parse_collection_state,
+    read_asked_message,
     read_form_answer,
+    read_press,
     record_answer,
-    replace_answered_blocks,
-    replace_answered_form,
+    show_answer,
     show_form_answer_problems,
 )
 from app.paused_run_service import load_messages, store_messages
+from app.reply_logic import (
+    RunStoppedError,
+    build_reply_error,
+    may_resend,
+    refusal_text,
+)
 from app.stream_logic import (
-    FinalStreamError,
     HeldMessages,
     Interrupt,
     RenderEvent,
@@ -120,30 +126,13 @@ HISTORY_EVENT_TYPE = "welt_history"
 # The failures to invoke an agent that the conversation has no part in.
 _REFUSALS = (AgentBusy, AgentUnreachable)
 
-
-class AgentReplyError(Exception):
-    """The agent's stream reported an error instead of completing the reply."""
-
-
-class FinalReplyError(AgentReplyError):
-    """An agent error that sending the conversation again cannot help."""
-
-
-class RunStoppedError(FinalReplyError):
-    """The agent's own side stopped the run before its reply was complete."""
-
-
 # Fixed texts of Welt's own messages — deliberately not configurable, so
 # the frame around the conversation reads the same on every deployment. The
 # failure, timeout, and shutdown notes are cobito's, shared with every app
-# built on it.
+# built on it, and those for an agent that refuses are in `reply_logic`.
 RESUME_FAILURE_TEXT = (
     ":warning: Could not resume the agent. The approval may have "
     "expired or already been answered — ask again if needed."
-)
-AGENT_BUSY_TEXT = ":warning: The agent is busy right now. Please try again in a moment."
-AGENT_UNREACHABLE_TEXT = (
-    ":warning: Could not reach the agent. Please tell whoever runs this bot."
 )
 RUN_STOPPED_TEXT = ":warning: The agent stopped before it finished."
 # Only some agents need what did not fit, and Welt cannot tell which.
@@ -164,10 +153,6 @@ FORM_TOO_LARGE_TEXT = (
     ":warning: The agent asked with a form too large for Slack to keep with "
     "the question, so it cannot be answered here."
 )
-
-
-def _refusal_text(error: AgentBusy | AgentUnreachable) -> str:
-    return AGENT_BUSY_TEXT if isinstance(error, AgentBusy) else AGENT_UNREACHABLE_TEXT
 
 
 async def respond_to_new_post(
@@ -390,8 +375,7 @@ async def answer_in_thread(
         # A failure before the agent sent anything is resent: once as it
         # was, then without the oldest turns (see `cobito.send_with_resend`).
         # One after it started is not, since the agent may already have run
-        # tools, and neither is Welt's own silence timeout or an agent that is
-        # busy or unreachable, which no overflow causes.
+        # tools.
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
@@ -440,11 +424,7 @@ async def answer_in_thread(
             send,
             bot_user_id=bot_user_id,
             event_type=HISTORY_EVENT_TYPE,
-            resendable=lambda error: (
-                not isinstance(
-                    error, (AgentSilenceTimeout, FinalReplyError, *_REFUSALS)
-                )
-            ),
+            resendable=may_resend,
             # A RUN_ERROR is how an agent reports the failure itself — a
             # conversation its model refused among them — so it does not count
             # as the agent having started on the reply.
@@ -467,7 +447,7 @@ async def answer_in_thread(
             channel_id=channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
-            text=_refusal_text(error),
+            text=refusal_text(error),
         )
     except RunStoppedError:
         logger.warning("The agent stopped the run (session: %s)", session_id)
@@ -648,7 +628,7 @@ async def stream_reply_with_interrupt_prompt(
             channel=channel_id, thread_ts=thread_ts, text=FORM_TOO_LARGE_TEXT
         )
         return
-    question_metadata = build_collection_metadata(state)
+    question_metadata = _build_question_metadata(state)
     kept = question_metadata["event_payload"].keys()
     if held and not kept & {"agui_messages", "agui_messages_key"}:
         blocks = add_overflow_notice(blocks, PAUSED_RUN_TOO_LARGE_TEXT)
@@ -659,6 +639,24 @@ async def stream_reply_with_interrupt_prompt(
         blocks=blocks,
         metadata=question_metadata,
     )
+
+
+def _build_question_metadata(state: CollectionState) -> dict:
+    """
+    Build a question's metadata, and log when the paused calls are left out.
+
+    Args:
+        state (CollectionState): The collection state to carry.
+
+    Returns:
+        dict: The `metadata` argument for chat.postMessage / chat.update.
+    """
+    if not has_room_for_open_calls(state):
+        logger.warning(
+            "The paused calls do not fit the message's metadata, so an agent "
+            "that keeps no paused run cannot resume"
+        )
+    return build_collection_metadata(state)
 
 
 async def stream_agent_reply_to_slack(
@@ -698,14 +696,7 @@ async def stream_agent_reply_to_slack(
     held: tuple[dict, ...] = ()
     async for event in events:
         if isinstance(event, StreamError):
-            if isinstance(event, RunStopped):
-                raise RunStoppedError(event.message)
-            error = (
-                FinalReplyError
-                if isinstance(event, FinalStreamError)
-                else AgentReplyError
-            )
-            raise error(f"The agent reported an error: {event.message}")
+            raise build_reply_error(event)
         if isinstance(event, Interrupt):
             interrupts.append(event)
             continue
@@ -766,27 +757,19 @@ async def respond_to_interrupt_action(
     if user_id is None:
         raise ValueError("User ID could not be determined from context")
 
-    message = body.get("message")
-    # No thread to key a session on, so these two carry the channel and the
+    asked = read_asked_message(body)
+    # No thread to key a session on, so this one carries the channel and the
     # presser instead: the press was dropped, and the one person who knows
     # what was clicked is the one who clicked it.
-    if not isinstance(message, dict):
+    if isinstance(asked, str):
         logger.warning(
-            "Ignoring a button press that carried no message (channel: %s, user: %s)",
+            "Ignoring a button press %s (channel: %s, user: %s)",
+            asked,
             context.channel_id,
             user_id,
         )
         return
-    message_ts = message.get("ts")
-    thread_ts = message.get("thread_ts")
-    if not isinstance(message_ts, str) or not isinstance(thread_ts, str):
-        logger.warning(
-            "Ignoring a button press without message timestamps "
-            "(channel: %s, user: %s)",
-            context.channel_id,
-            user_id,
-        )
-        return
+    message_ts, thread_ts = asked.ts, asked.thread_ts
 
     # Built here rather than at the resume invoke below so the log lines in
     # this handler — the ignored presses and the failure path included —
@@ -802,28 +785,13 @@ async def respond_to_interrupt_action(
     file_cache = None
     try:
         file_cache = open_file_cache(env.file_bucket, context.team_id)
-        action_id = payload.get("action_id")
-        if not isinstance(action_id, str):
+        press = read_press(asked.message, payload)
+        if isinstance(press, str):
             logger.warning(
-                "Ignoring a button press without an action id (session: %s)",
-                session_id,
+                "Ignoring a button press %s (session: %s)", press, session_id
             )
             return
-        pressed = parse_action_answer(payload)
-        if pressed is None:
-            logger.warning(
-                "Ignoring a button press with an unreadable answer (session: %s)",
-                session_id,
-            )
-            return
-        interrupt_id, choice, source = pressed
-        original_blocks = message.get("blocks")
-        if not isinstance(original_blocks, list):
-            logger.warning(
-                "Ignoring a button press whose message has no blocks (session: %s)",
-                session_id,
-            )
-            return
+        interrupt_id, choice, source = press.interrupt_id, press.choice, press.source
         # Marking the button message right away is the fastest visible
         # acknowledgment of the press, which softens the double-press
         # window the docstring describes.
@@ -832,7 +800,7 @@ async def respond_to_interrupt_action(
         )
         await waiting.add()
 
-        state = parse_collection_state(message)
+        state = parse_collection_state(asked.message)
         if state is None:
             # Some surfaces omit metadata from the block_actions payload;
             # re-fetch the message with metadata included.
@@ -870,14 +838,14 @@ async def respond_to_interrupt_action(
                 return
             if isinstance(read, list):
                 shown = show_form_answer_problems(
-                    original_blocks, state, interrupt_id=interrupt_id, problems=read
+                    press.blocks, state, interrupt_id=interrupt_id, problems=read
                 )
                 await client.chat_update(
                     channel=context.channel_id,
                     ts=message_ts,
                     text=build_fallback_text(shown, default=INTERRUPT_PROMPT_TEXT),
                     blocks=shown,
-                    metadata=build_collection_metadata(state),
+                    metadata=_build_question_metadata(state),
                 )
                 return
             choice = read
@@ -923,30 +891,15 @@ async def respond_to_interrupt_action(
         )
 
         presser_name = await fetch_display_name(client=client, user_id=user_id)
-        if source in ("form", "cancel"):
-            replaced_blocks = replace_answered_form(
-                original_blocks,
-                state,
-                interrupt_id=interrupt_id,
-                presser_name=presser_name,
-                answer=choice,
-            )
-        else:
-            replaced_blocks = replace_answered_blocks(
-                original_blocks,
-                action_id=action_id,
-                presser_name=presser_name,
-                answer=choice,
-            )
-        shown_blocks = (
-            replaced_blocks if replaced_blocks is not None else original_blocks
+        shown_blocks = show_answer(
+            press, state, presser_name=presser_name, answer=choice
         )
         await client.chat_update(
             channel=context.channel_id,
             ts=message_ts,
             text=build_fallback_text(shown_blocks, default=INTERRUPT_PROMPT_TEXT),
             blocks=shown_blocks,
-            metadata=build_collection_metadata(updated),
+            metadata=_build_question_metadata(updated),
         )
 
         if not is_fully_answered(updated):
@@ -981,7 +934,7 @@ async def respond_to_interrupt_action(
             notice_text = TIMEOUT_TEXT
         except _REFUSALS as error:
             logger.exception("Failed to invoke the agent (session: %s)", session_id)
-            notice_text = _refusal_text(error)
+            notice_text = refusal_text(error)
         except Exception:
             logger.exception("Failed to resume the agent (session: %s)", session_id)
         if first is None or isinstance(first, StreamError):
@@ -999,7 +952,7 @@ async def respond_to_interrupt_action(
                 ts=message_ts,
                 text=build_fallback_text(noticed_blocks, default=INTERRUPT_PROMPT_TEXT),
                 blocks=noticed_blocks,
-                metadata=build_collection_metadata(updated),
+                metadata=_build_question_metadata(updated),
             )
             return
         streamer = RotatingChatStream(

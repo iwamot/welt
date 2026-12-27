@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import socket
 import time
@@ -20,6 +19,8 @@ from botocore.retries.standard import (
     RetryPolicy,
     StandardRetryConditions,
 )
+
+from app.agent_logic import build_invoke_headers
 
 
 class HttpAgentClient:
@@ -69,10 +70,6 @@ class HttpAgentClient:
     ) -> StreamingBody:
         """Send a turn or interrupt response and return its open SSE body."""
         payload_bytes = json.dumps(payload).encode("utf-8")
-        # Lambda Web Functions take the payload hash from this header rather
-        # than reading the body, and reject a signed request without it; to
-        # any other SigV4 service it is the hash the signature covers anyway.
-        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
         attempt = 0
         while True:
             attempt += 1
@@ -80,18 +77,9 @@ class HttpAgentClient:
                 method="POST",
                 url=self._url,
                 data=payload_bytes,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
-                    "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
-                    "X-Amz-Content-SHA256": payload_hash,
-                    # A turn on nobody's behalf names no user.
-                    **(
-                        {}
-                        if user_id is None
-                        else {"X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id}
-                    ),
-                },
+                headers=build_invoke_headers(
+                    payload_bytes, session_id=session_id, user_id=user_id
+                ),
             )
             if self._signing is not None and self._credentials is not None:
                 service, region = self._signing

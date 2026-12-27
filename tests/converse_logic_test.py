@@ -11,6 +11,7 @@ from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     ContentBlock,
     Message,
+    _uniquely_named,
     build_document_block,
     build_file_block,
     build_image_block,
@@ -444,6 +445,26 @@ def test_document_names_are_unique_without_changing_attachment_contents():
                     )
                 assert result == expected
                 assert (replies, blocks) == before
+
+
+def test_a_block_is_renamed_only_when_its_name_is_taken():
+    names = ("one", "one (2)", "a" * DOCUMENT_NAME_MAX_LENGTH)
+    for name, size in product(names, range(4)):
+        for used in product((*names, "other"), repeat=size):
+            taken = set(used)
+            block = build_document_block(
+                document_format="pdf", name=name, data_base64="aW1n"
+            )
+            before = deepcopy((block, taken))
+            named = _uniquely_named(block, taken)
+            document = named.get("document")
+            assert isinstance(document, dict)
+            assert document["name"] not in taken
+            assert document == {**block["document"], "name": document["name"]}
+            assert (document["name"] == name) == (name not in taken)
+            assert (block, taken) == before
+    text: ContentBlock = {"text": "one"}
+    assert _uniquely_named(text, {"one"}) == text
 
 
 def test_a_file_becomes_the_block_of_its_modality():

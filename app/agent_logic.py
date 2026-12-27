@@ -3,16 +3,50 @@
 This module decides *where* a conversation goes and *as whom*: the Runtime
 and endpoint the configured ARN names, the runtimeSessionId that keys the
 conversation (one Slack thread = one session), and the runtimeUserId that
-carries the verified Slack identity. The request payload lives in
-`agui_logic`, built from the conversation `converse_logic` reads.
+carries the verified Slack identity. It also names the ways an invocation
+fails. The request payload lives in `agui_logic`, built from the
+conversation `converse_logic` reads.
 """
 
 from __future__ import annotations
 
+import hashlib
 from typing import Literal
+
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 # InvokeAgentRuntime takes a runtimeSessionId of 33 to 256 characters.
 RUNTIME_SESSION_ID_MIN_LENGTH = 33
+
+
+class AgentSilenceTimeout(Exception):
+    """The agent sent nothing for long enough that the read timeout fired."""
+
+
+class AgentBusy(Exception):
+    """The agent refused the invocation for now, after the retries."""
+
+
+class AgentUnreachable(Exception):
+    """Welt may not call the agent, or the agent is not there."""
+
+
+class LocalAgentError(Exception):
+    """The local agent answered with a status other than success."""
+
+    def __init__(self, status: int) -> None:
+        """
+        Keep the status.
+
+        Args:
+            status (int): The HTTP status.
+        """
+        super().__init__(f"The local agent answered {status}")
+        self.status = status
 
 
 def build_runtime_session_id(
@@ -102,6 +136,72 @@ def classify_refusal(status: int | None) -> Literal["busy", "unreachable"] | Non
     if status in (401, 403, 404):
         return "unreachable"
     return None
+
+
+def name_failure(error: Exception) -> Exception | None:
+    """
+    Name what ended the agent's stream, where a caller can act on it.
+
+    A read timeout means the stream went quiet, which is not always a
+    stalled connection: a model that thinks before it speaks sends nothing
+    while it does. Naming that case is what lets a caller say so instead of
+    reporting a broken reply. The timeout comes in two flavours, boto3's and
+    the socket's.
+
+    Args:
+        error (Exception): What reading the agent's stream raised.
+
+    Returns:
+        Exception | None: `AgentSilenceTimeout`, `AgentBusy`, or
+            `AgentUnreachable`, to raise from the error; None for any other
+            failure, which stays what it is.
+    """
+    if isinstance(error, (ReadTimeoutError, TimeoutError)):
+        return AgentSilenceTimeout()
+    if isinstance(error, (EndpointConnectionError, ConnectionRefusedError)):
+        return AgentUnreachable()
+    if isinstance(error, LocalAgentError):
+        status = error.status
+    elif isinstance(error, ClientError):
+        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    else:
+        return None
+    match classify_refusal(status):
+        case "busy":
+            return AgentBusy()
+        case "unreachable":
+            return AgentUnreachable()
+    return None
+
+
+def build_invoke_headers(
+    payload: bytes, *, session_id: str, user_id: str | None
+) -> dict[str, str]:
+    """
+    Build the headers of an invocation sent over HTTP.
+
+    Lambda Web Functions take the payload hash from its header rather than
+    reading the body, and reject a signed request without it; to any other
+    SigV4 service it is the hash the signature covers anyway.
+
+    Args:
+        payload (bytes): The request body.
+        session_id (str): The runtimeSessionId.
+        user_id (str | None): The runtimeUserId, or None for a turn on
+            nobody's behalf, which names no user.
+
+    Returns:
+        dict[str, str]: The headers, before any signing.
+    """
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
+        "X-Amz-Content-SHA256": hashlib.sha256(payload).hexdigest(),
+    }
+    if user_id is None:
+        return headers
+    return {**headers, "X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id}
 
 
 def build_user_kwargs(user_id: str | None) -> dict[str, str]:

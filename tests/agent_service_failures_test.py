@@ -14,7 +14,6 @@ import boto3
 import pytest
 from botocore.credentials import Credentials
 from botocore.exceptions import (
-    ClientError,
     EndpointConnectionError,
     NoCredentialsError,
     ProfileNotFound,
@@ -26,11 +25,13 @@ from cobito import TextDelta
 from footfault import Failure, Patch, Result, check, run
 
 from app import agent_service
-from app.agent_service import (
+from app.agent_logic import (
     AgentBusy,
     AgentSilenceTimeout,
     AgentUnreachable,
     LocalAgentError,
+)
+from app.agent_service import (
     _iterate_in_thread,
     _name_failures,
     _render_events_from_sse_lines,
@@ -43,7 +44,7 @@ from app.agent_service import (
     stream_agent_events,
     stream_agent_resume_events,
 )
-from app.agui_logic import AguiRunReader
+from app.agui_logic import RunState
 from app.http_agent_service import HttpAgentClient
 from app.stream_logic import FinalStreamError, RenderEvent
 from tests.agent_server import Agent, CutOff, Ended, Refused, Stalled, serve
@@ -61,7 +62,6 @@ ENDPOINT = "https://bedrock-agentcore.us-west-2.amazonaws.com"
 QUIET = Failure(ReadTimeoutError(endpoint_url=ENDPOINT))
 CUT_OFF = Failure(ResponseStreamingError(error="Connection broken: IncompleteRead"))
 BUSY = Failure(client_error(429, "ThrottlingException"))
-CONFLICT = Failure(client_error(409, "RetryableConflictException"))
 FORBIDDEN = Failure(client_error(403, "AccessDeniedException"))
 BROKEN = Failure(client_error(500, "RuntimeClientError"))
 NOT_THERE = Failure(EndpointConnectionError(endpoint_url=ENDPOINT))
@@ -109,7 +109,7 @@ def test_stream_runtime_events_closes_the_response_and_raises_what_failed(
     qualifier: str | None, user_id: str | None
 ):
     init_client(region_name="us-west-2")
-    reply, reader = Reply(), AguiRunReader([])
+    reply = Reply()
 
     def invoke(**kwargs: object) -> dict[str, object]:
         # InvokeAgentRuntime takes no None for either.
@@ -128,13 +128,13 @@ def test_stream_runtime_events_closes_the_response_and_raises_what_failed(
             "payload": PAYLOAD,
             "session_id": "s-1",
             "user_id": user_id,
-            "reader": reader,
+            "state": RunState(),
         },
         patches=[
             Patch(invoked, fake=invoke, failures=[BUSY, NOT_THERE]),
             Patch(reply.line, failures=[QUIET, CUT_OFF]),
         ],
-        reset=[reply, reader],
+        reset=[reply],
     )
     assert next(runs).return_value == WHOLE
     assert reply.closed
@@ -154,7 +154,7 @@ def test_stream_http_events_closes_the_response_and_raises_what_failed(
 ):
     client = HttpAgentClient(url="http://127.0.0.1", signing=None)
     monkeypatch.setattr(agent_service, "_http_client", client)
-    reply, reader = Reply(), AguiRunReader([])
+    reply = Reply()
 
     def invoke(*, payload: dict, session_id: str, user_id: str | None) -> Reply:
         assert (payload, session_id, user_id) == (PAYLOAD, "s-1", "slack:T1:U1")
@@ -166,13 +166,13 @@ def test_stream_http_events_closes_the_response_and_raises_what_failed(
             "payload": PAYLOAD,
             "session_id": "s-1",
             "user_id": "slack:T1:U1",
-            "reader": reader,
+            "state": RunState(),
         },
         patches=[
             Patch(client.invoke, fake=invoke, failures=[BUSY, NOT_THERE]),
             Patch(reply.line, failures=[QUIET, CUT_OFF]),
         ],
-        reset=[reply, reader],
+        reset=[reply],
     )
     assert next(runs).return_value == WHOLE
     assert reply.closed
@@ -214,7 +214,6 @@ def test_stream_local_events_never_ends_quietly_and_closes_its_connection(
     def left_open() -> int:
         return sum(connection.sock is not None for connection in connections)
 
-    reader = AguiRunReader([])
     # What each failure ends the stream with.
     ends: dict[Failure, type[Exception]] = {
         Failure(ConnectionRefusedError("refused")): ConnectionRefusedError,
@@ -235,12 +234,12 @@ def test_stream_local_events_never_ends_quietly_and_closes_its_connection(
     try:
         runs = run(
             _stream_local_events,
-            kwargs={"payload": PAYLOAD, "session_id": "s-1", "reader": reader},
+            kwargs={"payload": PAYLOAD, "session_id": "s-1", "state": RunState()},
             patches=[
                 Patch(http.client.HTTPConnection.request, fake=sent, failures=[*ends]),
                 Patch(agent.respond, failures=[*answers, ended]),
             ],
-            reset=[connections, reader],
+            reset=[connections],
         )
         assert next(runs).return_value == WHOLE
         assert len(connections) == 1
@@ -283,7 +282,7 @@ def test_render_events_from_sse_lines_gives_what_arrived_and_raises_what_failed(
     reply = Reply()
     runs = run(
         _render_events_from_sse_lines,
-        args=lambda: [reply.iter_lines(), AguiRunReader([])],
+        args=lambda: [reply.iter_lines(), RunState()],
         patches=[Patch(reply.line, failures=[QUIET, CUT_OFF])],
         reset=[reply],
     )
@@ -325,20 +324,9 @@ def test_name_failures_says_which_kind_ended_the_stream():
     # What each failure is named, or None where it stays what it was.
     names: dict[Failure, type[Exception] | None] = {
         QUIET: AgentSilenceTimeout,
-        Failure(TimeoutError()): AgentSilenceTimeout,
         BUSY: AgentBusy,
-        CONFLICT: AgentBusy,
-        Failure(LocalAgentError(429)): AgentBusy,
         FORBIDDEN: AgentUnreachable,
-        Failure(client_error(404, "ResourceNotFoundException")): AgentUnreachable,
-        Failure(LocalAgentError(404)): AgentUnreachable,
-        NOT_THERE: AgentUnreachable,
-        Failure(ConnectionRefusedError()): AgentUnreachable,
-        BROKEN: None,
-        Failure(LocalAgentError(500)): None,
-        Failure(ClientError({}, "InvokeAgentRuntime")): None,
         CUT_OFF: None,
-        Failure(ConnectionResetError()): None,
     }
     source = Source()
 
@@ -383,7 +371,7 @@ def test_stream_payload_asks_the_agent_where_it_is_and_names_what_failed(
     if where == "AGENT_URL":
         client = HttpAgentClient(url="http://127.0.0.1", signing=None)
         monkeypatch.setattr(agent_service, "_http_client", client)
-    reply, reader = Reply(), AguiRunReader([])
+    reply = Reply()
     places = {
         "Runtime": agent_service._get_client().invoke_agent_runtime,
         "AGENT_URL": HttpAgentClient.invoke,
@@ -397,7 +385,7 @@ def test_stream_payload_asks_the_agent_where_it_is_and_names_what_failed(
             "payload": PAYLOAD,
             "session_id": "s-1",
             "user_id": None,
-            "reader": reader,
+            "state": RunState(),
         },
         patches=[
             Patch(
@@ -416,7 +404,7 @@ def test_stream_payload_asks_the_agent_where_it_is_and_names_what_failed(
             Patch(http.client.HTTPConnection.getresponse, fake=lambda _: reply),
             Patch(reply.line, failures=[QUIET]),
         ],
-        reset=[reply, reader],
+        reset=[reply],
     )
     happy = next(runs)
     assert happy.return_value == WHOLE

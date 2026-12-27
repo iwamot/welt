@@ -12,10 +12,12 @@ from app.interrupt_logic import (
     ANSWER_SOURCES,
     DEFAULT_OPTIONS,
     Answer,
+    AskedMessage,
     CollectionState,
     InterruptInput,
     InterruptOption,
     InterruptPrompt,
+    Press,
     add_overflow_notice,
     append_context_notice,
     build_agui_answers,
@@ -26,16 +28,20 @@ from app.interrupt_logic import (
     fits_metadata,
     form_needs_time_zone,
     has_room_for_answers,
+    has_room_for_open_calls,
     initial_collection_state,
     is_fully_answered,
     open_calls,
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
+    read_asked_message,
     read_form_answer,
+    read_press,
     record_answer,
     replace_answered_blocks,
     replace_answered_form,
+    show_answer,
     show_form_answer_problems,
 )
 from app.stream_logic import CANCELLED, Interrupt
@@ -865,6 +871,25 @@ def test_answers_have_room_up_to_the_limit_whatever_else_is_held():
             assert has_room_for_answers(state) == fits
 
 
+def test_only_the_calls_that_wait_need_room():
+    # What else is held gives way, however large.
+    large = {"id": "a", "role": "user", "content": "x" * 5000}
+    answered = {"id": "r-1", "role": "tool", "toolCallId": "c-1", "content": "x"}
+    for size, others, waits in product(
+        (0, 2000, 5000), ((), (large,)), (True, False, None)
+    ):
+        call = {
+            "id": "a-1",
+            "role": "assistant",
+            "toolCalls": [_call("c-1", "t" * size)],
+        }
+        calls = () if waits is None else (call,) if waits else (call, answered)
+        state = replace(EMPTY, agui_messages=(*others, *calls))
+        before = deepcopy(state)
+        assert has_room_for_open_calls(state) == (not waits or size < 5000)
+        assert state == before
+
+
 def test_the_overflow_notice_goes_last_where_there_is_room():
     for count, text in product(range(51), ("too large", "日本 <b>")):
         blocks: list[dict] = [{"type": "divider"} for _ in range(count)]
@@ -946,6 +971,57 @@ def test_a_forms_buttons_name_their_question_and_which_was_pressed():
                 "value": json.dumps({"iid": interrupt_id}),
             }
             assert parse_action_answer(action) == (interrupt_id, None, source)
+
+
+def test_a_press_without_its_message_or_its_timestamps_says_which():
+    whole = {"ts": "2.0", "thread_ts": "1.0", "text": "Go?"}
+    assert read_asked_message({"message": whole, "user": {}}) == AskedMessage(
+        message=whole, ts="2.0", thread_ts="1.0"
+    )
+    for message in (None, "x", []):
+        assert read_asked_message({"message": message}) == "that carried no message"
+    assert read_asked_message({}) == "that carried no message"
+    for name, wrong in product(("ts", "thread_ts"), (None, 1.0)):
+        lacking = {key: value for key, value in whole.items() if key != name}
+        for message in (lacking, {**lacking, name: wrong}):
+            read = read_asked_message({"message": message})
+            assert read == "without message timestamps"
+
+
+def test_a_press_is_read_whole_or_says_the_first_thing_wrong_with_it():
+    button = json.dumps({"iid": "i-1", "v": "y"})
+    form = json.dumps({"iid": "i-1"})
+    blocks = [{"type": "divider"}]
+    # Each widget's action_id, type, and value, and what it answers with.
+    widgets = (
+        ("welt_interrupt_0_0", "button", button, "y", "option"),
+        ("welt_interrupt_input_i-1", "plain_text_input", "Tokyo", "Tokyo", "input"),
+        ("welt_interrupt_form_send_0", "button", form, None, "form"),
+        ("welt_interrupt_form_cancel_0", "button", form, None, "cancel"),
+    )
+    for (action_id, kind, value, choice, source), named, readable, held in product(
+        widgets, (True, False), (True, False), (True, False)
+    ):
+        action = {
+            "type": kind,
+            **({"action_id": action_id} if named else {}),
+            "value": value if readable else "",
+        }
+        message: dict[str, object] = {
+            "text": "Go?",
+            **({"blocks": blocks} if held else {}),
+        }
+        before = deepcopy((message, action))
+        press = read_press(message, action)
+        assert (message, action) == before
+        if not named:
+            assert press == "without an action id"
+        elif not readable:
+            assert press == "with an unreadable answer"
+        elif not held:
+            assert press == "whose message has no blocks"
+        else:
+            assert press == Press(action_id, "i-1", choice, source, blocks)
 
 
 # --- replace_answered_blocks ----------------------------------------------------
@@ -1252,3 +1328,36 @@ def test_a_form_becomes_a_receipt_saying_what_was_sent_and_by_whom():
             )
             == before
         )
+
+
+def test_an_answer_shows_in_place_of_whatever_widget_was_pressed():
+    blocks = build_interrupt_blocks(ASKED)
+    before = deepcopy(blocks)
+    presses: list[tuple[Press, object, str]] = [
+        (Press("welt_interrupt_1_0", "i-2", True, "option", blocks), True, "Approve"),
+        (
+            Press("welt_interrupt_form_send_0", "i-1", None, "form", blocks),
+            {"name": "Ann", "size": 2},
+            "Ann",
+        ),
+        (
+            Press("welt_interrupt_form_cancel_0", "i-1", None, "cancel", blocks),
+            None,
+            "Cancelled",
+        ),
+    ]
+    for press, answer, says in presses:
+        shown = show_answer(press, FORMS, presser_name="iwamot", answer=answer)
+        # One receipt is new, and what it replaced was the question's own.
+        [receipt] = [block for block in shown if block not in before]
+        assert says in json.dumps(receipt)
+        assert "iwamot" in json.dumps(receipt)
+        assert press.action_id in json.dumps(before)
+        assert press.action_id not in json.dumps(shown)
+        kept = [block for block in before if block in shown]
+        assert [block for block in shown if block is not receipt] == kept
+        assert blocks == before
+        # Without the question's widgets, there is nothing to replace.
+        again = replace(press, blocks=[blocks[0]])
+        given = show_answer(again, FORMS, presser_name="iwamot", answer=answer)
+        assert given == [blocks[0]]

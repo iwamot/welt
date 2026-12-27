@@ -18,7 +18,14 @@ from cobito import (
     ToolUse,
 )
 
-from app.agui_logic import build_run_input, build_thread_id, parse_agui_event
+from app.agui_logic import (
+    RunState,
+    build_run_input,
+    build_thread_id,
+    end_run,
+    parse_agui_event,
+    read_event,
+)
 from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     FILE_BLOCK_OVERHEAD_BYTES,
@@ -30,6 +37,7 @@ from app.converse_logic import (
 from app.stream_logic import (
     CANCELLED,
     FinalStreamError,
+    HeldMessages,
     Interrupt,
     RunStopped,
     StreamError,
@@ -490,3 +498,171 @@ def test_every_argument_shows_however_long_another_is():
             assert "more characters" in text
     too_many = json.dumps({f"a{n}": "x" * 99 for n in range(99)})
     assert _approval_text(too_many).endswith("99 arguments, too many to show here")
+
+
+# --- reading a run event by event ----------------------------------------------
+
+ASKED = {"id": "m-0", "role": "user", "content": "@alice: delete it"}
+CALLED = {
+    "id": "a-1",
+    "role": "assistant",
+    "toolCalls": [_call("c-1", "delete_file", '{"path": "/srv/a"}')],
+}
+THOUGHT = {"id": "r-1", "role": "reasoning", "content": "hmm"}
+TOOL = {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"}
+FINISH = {"type": "RUN_FINISHED"}
+STOP = {
+    "type": "RUN_FINISHED",
+    "outcome": {
+        "type": "interrupt",
+        "interrupts": [{"id": "i-1", "reason": "x", "toolCallId": "c-1"}],
+    },
+}
+
+
+def _snapshot(*messages: dict) -> dict:
+    return {"type": "MESSAGES_SNAPSHOT", "messages": list(messages)}
+
+
+def _read(state: RunState, *events: dict) -> tuple[RunState, list]:
+    """Read events in turn, each leaving what it was given as it was."""
+    rendered: list = []
+    for event in events:
+        before = deepcopy((state, event))
+        after, shown = read_event(state, event)
+        assert (state, event) == before
+        state = after
+        rendered += shown
+    return state, rendered
+
+
+def _shown(*events: dict) -> str:
+    """What a finished run shows: its text, and a bar for each task."""
+    state, rendered = _read(RunState(), *events, FINISH)
+    assert end_run(state) == []
+    return "".join(
+        each.text if isinstance(each, TextDelta) else "|" for each in rendered
+    )
+
+
+def test_an_event_reads_alike_alone_and_in_a_run():
+    # Nothing is held, and no text came before.
+    for event, expected in EVENTS:
+        state, rendered = _read(RunState(), event)
+        assert rendered == expected
+        ended = event.get("type") in ("RUN_FINISHED", "RUN_ERROR")
+        assert (end_run(state) == []) == ended
+
+
+def test_a_text_message_that_follows_an_ended_one_starts_on_a_line_of_its_own():
+    def written(name: str, *texts: str) -> tuple[list[dict], ...]:
+        """The ways to stream a message."""
+        content = [
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text}
+            for text in texts
+        ]
+        opening, *rest = texts
+        return (
+            [*content, {"type": "TEXT_MESSAGE_END", "messageId": name}],
+            # Only the chunk that opens a message has to name it.
+            [
+                {"type": "TEXT_MESSAGE_CHUNK", "messageId": name, "delta": opening},
+                *({"type": "TEXT_MESSAGE_CHUNK", "delta": text} for text in rest),
+            ],
+        )
+
+    # A sub-agent at work, whose text ends none of the reply's.
+    inner = [
+        {**event, "subagentRunId": "s"}
+        for way in written("s", "It is 9.")
+        for event in way
+    ] + [{"type": "TEXT_MESSAGE_END", "messageId": "s", "subagentRunId": "s"}]
+    for one, two, between in product(
+        written("a", "O", "ne"), written("b", "T", "wo"), ([], inner)
+    ):
+        # A message streamed in chunks is ended only by the next chunk.
+        if one[-1]["type"] != "TEXT_MESSAGE_END" and two[0]["type"] != one[0]["type"]:
+            continue
+        assert _shown(*one, *between, *two) == "One\n\nTwo"
+        assert _shown(*one, *between, TOOL, *two) == "One|Two"
+        assert _shown(TOOL, *one, *between, *two) == "|One\n\nTwo"
+        assert _shown(*one[:1], *between, *one[1:]) == "One"
+
+
+def test_messages_streamed_side_by_side_are_not_scattered_over_lines():
+    a, b = (
+        [
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text}
+            for text in texts
+        ]
+        for name, texts in (("a", ("O", "ne")), ("b", ("T", "wo")))
+    )
+    for mixed in ([a[0], b[0], a[1], b[1]], [a[0], b[0], b[1], a[1]]):
+        assert _shown(*mixed) == "".join(event["delta"] for event in mixed)
+
+
+def test_the_last_reply_shows_once_whether_or_not_it_was_streamed():
+    reply = {"id": "z", "role": "assistant", "content": "OK"}
+    for before, streamed_as, extra in product(
+        ("", "Looking. OK?"), (None, "z", "another"), ([], [THOUGHT])
+    ):
+        events: list[dict] = []
+        for name, text in (("a", before), (streamed_as, "OK")):
+            if name is not None and text:
+                events += [
+                    {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text},
+                    {"type": "TEXT_MESSAGE_END", "messageId": name},
+                ]
+        expected = f"{before}\n\nOK" if before else "OK"
+        # Only the last snapshot counts.
+        snapshots = [_snapshot(ASKED), _snapshot(ASKED, reply, *extra)]
+        assert _shown(*events, *snapshots) == expected
+
+
+def test_what_is_no_reply_of_the_run_is_not_shown_as_one():
+    earlier = {"id": "a-0", "role": "assistant", "content": "Hello."}
+    sent = RunState(sent_ids=frozenset({"m-0", "a-0"}))
+    for state, messages in (
+        (RunState(), []),
+        (RunState(), [earlier, ASKED]),
+        (RunState(), [ASKED, CALLED]),
+        # What the run was sent is not its reply, even at the end.
+        (sent, [ASKED, earlier]),
+    ):
+        _, rendered = _read(state, _snapshot(*messages), FINISH)
+        assert rendered == []
+
+
+def test_a_run_that_stops_on_a_question_holds_what_the_thread_does_not_show():
+    messages = [ASKED, THOUGHT, CALLED]
+    for shown, known in product(
+        ([], messages[:1], messages),
+        (frozenset[str](), frozenset({"m-0"}), frozenset({"m-0", "a-1"})),
+    ):
+        state = RunState(known_ids=known)
+        events = [_snapshot(*shown)] if shown else []
+        new = tuple(
+            each for each in shown if each is not THOUGHT and each["id"] not in known
+        )
+        _, rendered = _read(state, *events, STOP)
+        *held, question = rendered
+        assert held == ([HeldMessages(new)] if new else [])
+        # The question says which call it is about, once a snapshot showed it.
+        about = "Approve call to delete_file?\n\n- **path**: `/srv/a`"
+        assert _asks(question) == (about if CALLED in shown else "x")
+        # Without a question, nothing is held.
+        assert _read(state, *events, FINISH)[1] == []
+
+
+def test_a_stream_that_ends_before_its_run_ends_with_an_error():
+    text = {"type": "TEXT_MESSAGE_CONTENT", "messageId": "a", "delta": "Ha"}
+    started = ([], [{"error": "boom"}], [{"type": "RUN_STARTED"}, text])
+    ends = ([], [FINISH], [STOP], [{"type": "RUN_ERROR", "message": "x"}])
+    for events, end in product(started, ends):
+        state, _ = _read(RunState(), *events, *end)
+        given = end_run(state)
+        if end:
+            assert given == []
+        else:
+            [error] = given
+            assert isinstance(error, FinalStreamError)
