@@ -49,7 +49,6 @@ with the fields (`form`), and Cancel closes the question unanswered
 from __future__ import annotations
 
 import json
-import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -69,8 +68,6 @@ from slack_as_markdown import blocks_as_markdown
 
 from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PREFIX
 from app.stream_logic import CANCELLED, Interrupt
-
-logger = logging.getLogger(__name__)
 
 # The metadata event type marking a message as Welt's interrupt collector.
 METADATA_EVENT_TYPE = "welt_interrupt"
@@ -590,6 +587,80 @@ def parse_action_answer(action: object) -> tuple[str, object, str] | None:
     return interrupt_id, choice, "option"
 
 
+@dataclass(frozen=True)
+class AskedMessage:
+    """The message a press came from, which holds the questions."""
+
+    message: dict
+    ts: str
+    thread_ts: str
+
+
+def read_asked_message(body: Mapping[str, object]) -> AskedMessage | str:
+    """
+    Read which message a press came from.
+
+    Args:
+        body (Mapping[str, object]): The full block_actions payload.
+
+    Returns:
+        AskedMessage | str: The message, or what the press lacks, to follow
+            "a button press" in the log.
+    """
+    message = body.get("message")
+    if not isinstance(message, dict):
+        return "that carried no message"
+    ts = message.get("ts")
+    thread_ts = message.get("thread_ts")
+    if not isinstance(ts, str) or not isinstance(thread_ts, str):
+        return "without message timestamps"
+    return AskedMessage(message=message, ts=ts, thread_ts=thread_ts)
+
+
+@dataclass(frozen=True)
+class Press:
+    """A press of one of Welt's widgets, and the blocks it was pressed in."""
+
+    action_id: str
+    interrupt_id: str
+    # The answer; None for a form's buttons, whose answer is in the state.
+    choice: object
+    # The widget it came from, one of `ANSWER_SOURCES`.
+    source: str
+    blocks: list[dict]
+
+
+def read_press(message: Mapping[str, object], action: dict) -> Press | str:
+    """
+    Read which question a press answers, and with what.
+
+    Args:
+        message (Mapping[str, object]): The message the press came from.
+        action (dict): The pressed action from the block_actions payload.
+
+    Returns:
+        Press | str: The press, or what is wrong with it, to follow "a button
+            press" in the log.
+    """
+    action_id = action.get("action_id")
+    if not isinstance(action_id, str):
+        return "without an action id"
+    pressed = parse_action_answer(action)
+    if pressed is None:
+        return "with an unreadable answer"
+    interrupt_id, choice, source = pressed
+    blocks = message.get("blocks")
+    if not isinstance(blocks, list):
+        return "whose message has no blocks"
+    return Press(
+        action_id=action_id,
+        interrupt_id=interrupt_id,
+        choice=choice,
+        source=source,
+        blocks=blocks,
+    )
+
+
 def _form_button_interrupt(value: object) -> str | None:
     """Read the interrupt id a form's button carries, or None."""
     if not isinstance(value, str):
@@ -748,7 +819,8 @@ def build_collection_metadata(state: CollectionState) -> dict:
 
     Slack drops metadata over its size limit altogether, so the held
     messages give way first: to the calls that still wait for a result, which
-    are what a resume cannot do without, and then to nothing.
+    are what a resume cannot do without, and then to nothing
+    (`has_room_for_open_calls`).
 
     Args:
         state (CollectionState): The collection state to carry.
@@ -760,11 +832,6 @@ def build_collection_metadata(state: CollectionState) -> dict:
         metadata = _collection_metadata(replace(state, agui_messages=messages))
         if metadata_bytes(metadata) <= METADATA_MAX_BYTES:
             return metadata
-    if state.agui_messages:
-        logger.warning(
-            "The paused calls do not fit the message's metadata, so an agent "
-            "that keeps no paused run cannot resume"
-        )
     return _collection_metadata(replace(state, agui_messages=()))
 
 
@@ -797,6 +864,22 @@ def fits_metadata(state: CollectionState) -> bool:
         bool: True when no held message has to give way.
     """
     return metadata_bytes(_collection_metadata(state)) <= METADATA_MAX_BYTES
+
+
+def has_room_for_open_calls(state: CollectionState) -> bool:
+    """
+    Tell whether a message's metadata can carry the calls a resume needs.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when the held calls that wait for a result fit, or none
+            are held.
+    """
+    return not state.agui_messages or fits_metadata(
+        replace(state, agui_messages=open_calls(state.agui_messages))
+    )
 
 
 def has_room_for_answers(state: CollectionState) -> bool:
@@ -1236,6 +1319,39 @@ def replace_answered_blocks(
         )
         inserted = True
     return updated
+
+
+def show_answer(
+    press: Press, state: CollectionState, *, presser_name: str, answer: object
+) -> list:
+    """
+    Show in a button message what its pressed question was answered with.
+
+    Args:
+        press (Press): The press, with the message's current blocks.
+        state (CollectionState): The collection state.
+        presser_name (str): The answerer's display name.
+        answer (object): The answer: for Send, the fields that were filled.
+
+    Returns:
+        list: The blocks with the question's widgets replaced by its receipt,
+            or as they are when they do not hold the pressed widget.
+    """
+    if press.source in ("form", "cancel"):
+        return replace_answered_form(
+            press.blocks,
+            state,
+            interrupt_id=press.interrupt_id,
+            presser_name=presser_name,
+            answer=answer,
+        )
+    replaced = replace_answered_blocks(
+        press.blocks,
+        action_id=press.action_id,
+        presser_name=presser_name,
+        answer=answer,
+    )
+    return press.blocks if replaced is None else replaced
 
 
 def build_fallback_text(blocks: Sequence, *, default: str) -> str:

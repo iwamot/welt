@@ -3,49 +3,15 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable
 
 from slack_bolt import BoltResponse
 from slack_bolt.request import BoltRequest
 from slack_bolt.request.async_request import AsyncBoltRequest
 
-from app.bolt_logic import is_handled_delivery, should_skip_event
+from app.bolt_logic import describe_skipped_delivery
 
 logger = logging.getLogger(__name__)
-
-
-def _skip_response(
-    headers: Mapping[str, Sequence[str]], body: dict, payload: dict
-) -> BoltResponse | None:
-    """
-    Judge whether a delivery is one to answer without running the listeners.
-
-    Shared by the two middlewares below, which differ in what makes Slack
-    redeliver an event, not in what Welt does about it. Keeping the judgment
-    in one place is what keeps a condition added later from reaching only
-    the entry point its author happened to be working on.
-
-    Args:
-        headers (Mapping[str, Sequence[str]]): The request headers.
-        body (dict): The request body.
-        payload (dict): The request payload.
-
-    Returns:
-        BoltResponse | None: The empty 200 to answer the delivery with, or
-            None to let it through to the listeners.
-    """
-    if is_handled_delivery(headers):
-        logger.debug(
-            "Skipped the following middleware and listeners for this retried delivery"
-        )
-        return BoltResponse(status=200, body="")
-    if should_skip_event(body, payload):
-        logger.debug(
-            "Skipped the following middleware and listeners "
-            f"for this message event (subtype: {payload.get('subtype')})"
-        )
-        return BoltResponse(status=200, body="")
-    return None
 
 
 async def before_authorize(
@@ -73,9 +39,10 @@ async def before_authorize(
     Returns:
         BoltResponse | None: A response if the event is skipped, else None.
     """
-    skipped = _skip_response(request.headers, body, payload)
+    skipped = describe_skipped_delivery(request.headers, body, payload)
     if skipped is not None:
-        return skipped
+        logger.debug("Skipped the following middleware and listeners for %s", skipped)
+        return BoltResponse(status=200, body="")
     await next_()
     return None
 
@@ -106,8 +73,9 @@ def before_authorize_http(
     Returns:
         BoltResponse | None: A response if the request is skipped, else None.
     """
-    skipped = _skip_response(request.headers, body, payload)
+    skipped = describe_skipped_delivery(request.headers, body, payload)
     if skipped is not None:
-        return skipped
+        logger.debug("Skipped the following middleware and listeners for %s", skipped)
+        return BoltResponse(status=200, body="")
     next_()
     return None

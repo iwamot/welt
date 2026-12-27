@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TypeGuard
 
@@ -188,8 +189,9 @@ def _build_media_part(kind: str, file_format: str, source: FileSource) -> dict:
     }
 
 
-class AguiRunReader:
-    """Reads the events of one run, with what only its snapshots show.
+@dataclass(frozen=True)
+class RunState:
+    """What has been read of one run, with what only its snapshots show.
 
     AG-UI keeps the conversation with the client: a run shows it in
     MESSAGES_SNAPSHOT events, and the next run is sent it back. Welt reads
@@ -199,120 +201,145 @@ class AguiRunReader:
     stream is in the snapshot alone as well.
     """
 
-    def __init__(
-        self, known_ids: Collection[str], *, sent_ids: Collection[str] = ()
-    ) -> None:
-        """
-        Args:
-            sent_ids (Collection[str]): The IDs of all the messages the run
-                was sent, which are not its reply.
-            known_ids (Collection[str]): The IDs of the messages the thread
-                will give again when the run resumes.
-        """
-        self._known_ids = known_ids
-        self._sent_ids = frozenset(sent_ids)
-        self._conversation: list[dict] = []
-        self._streamed = ""
-        self._text_id: str | None = None
-        self._text_closed = False
-        self._ended = False
+    # The IDs of the messages the thread will give again when the run resumes.
+    known_ids: frozenset[str] = frozenset()
+    # The IDs of all the messages the run was sent, which are not its reply.
+    sent_ids: frozenset[str] = frozenset()
+    # The conversation, as the last snapshot showed it.
+    conversation: tuple[dict, ...] = ()
+    # The reply's text so far.
+    streamed: str = ""
+    # The text message being streamed, and whether it has ended. None when a
+    # task shows after the last one.
+    text_id: str | None = None
+    text_closed: bool = False
+    # Whether the run said it ended.
+    ended: bool = False
 
-    def __call__(self, event: dict) -> list[RenderEvent]:
-        """
-        Read one event.
 
-        Args:
-            event (dict): One decoded event of the run.
+def read_event(state: RunState, event: dict) -> tuple[RunState, list[RenderEvent]]:
+    """
+    Read one event of a run.
 
-        Returns:
-            list[RenderEvent]: What `parse_agui_event` finds, with a blank
-                line between text messages. At the end of the run, the last
-                reply goes ahead of it if it was not streamed, and so do the
-                messages to hold if it stopped on questions.
-        """
-        if event.get("type") == "MESSAGES_SNAPSHOT":
-            self._conversation = [
-                message
-                for message in event["messages"]
-                if message["role"] in _HELD_ROLES
-            ]
-        calls = {
-            call["id"]: call
-            for message in self._conversation
-            for call in message.get("toolCalls") or []
-        }
-        # Agents at work side by side interleave their messages, and a break at
-        # every switch would only scatter them, so one comes only after a
-        # message has ended. A chunk ends it by opening the next. A
-        # sub-agent's text is not the reply, so it ends none of it.
-        of_reply = event.get("subagentRunId") is None
-        if of_reply and event.get("type") == "TEXT_MESSAGE_END":
-            self._text_closed = True
-        elif of_reply and event.get("type") == "TEXT_MESSAGE_CHUNK" and self._text_id:
-            self._text_closed |= event.get("messageId", self._text_id) != self._text_id
-        rendered = [
-            self._with_gap(each, event.get("messageId"))
-            for each in parse_agui_event(event, calls)
-        ]
-        self._ended |= event.get("type") in ("RUN_FINISHED", "RUN_ERROR")
-        if event.get("type") != "RUN_FINISHED":
-            return rendered
-        ahead: list[RenderEvent] = []
-        if reply := self._unstreamed_reply():
-            self._text_closed = True
-            ahead.append(self._with_gap(TextDelta(text=reply), "unstreamed"))
-        if any(isinstance(each, Interrupt) for each in rendered):
-            added = tuple(
-                message
-                for message in self._conversation
-                if message["id"] not in self._known_ids
-            )
-            if added:
-                ahead.append(HeldMessages(added))
-        return [*ahead, *rendered]
+    Args:
+        state (RunState): What has been read of the run so far.
+        event (dict): One decoded event of the run.
 
-    def end(self) -> list[RenderEvent]:
-        """
-        Read the end of the stream.
-
-        Returns:
-            list[RenderEvent]: An error if the run never said it ended, which
-                is how a reply that broke off looks, and an agent that does
-                not speak AG-UI; nothing otherwise.
-        """
-        if self._ended:
-            return []
-        return [FinalStreamError("the stream ended before the AG-UI run did")]
-
-    def _with_gap(self, event: RenderEvent, message_id: str | None) -> RenderEvent:
-        """Start a text message that follows another on a line of its own."""
-        if isinstance(event, ToolUse | Thinking):
-            # The task shows between the texts.
-            self._text_id = None
-        if not isinstance(event, TextDelta):
-            return event
-        # A chunk that names no message goes on with the one before it.
-        message_id = message_id or self._text_id
-        follows = (
-            self._text_closed
-            and self._text_id is not None
-            and message_id != self._text_id
+    Returns:
+        tuple[RunState, list[RenderEvent]]: The state with the event read,
+            and what `parse_agui_event` finds, with a blank line between text
+            messages. At the end of the run, the last reply goes ahead of it
+            if it was not streamed, and so do the messages to hold if it
+            stopped on questions.
+    """
+    kind = event.get("type")
+    if kind == "MESSAGES_SNAPSHOT":
+        shown = tuple(
+            message for message in event["messages"] if message["role"] in _HELD_ROLES
         )
-        self._streamed += event.text
-        self._text_id = message_id
-        self._text_closed = False
-        return TextDelta(text=f"\n\n{event.text}") if follows else event
+        state = replace(state, conversation=shown)
+    if _ends_text(state, event):
+        state = replace(state, text_closed=True)
+    calls = {
+        call["id"]: call
+        for message in state.conversation
+        for call in message.get("toolCalls") or []
+    }
+    rendered: list[RenderEvent] = []
+    for each in parse_agui_event(event, calls):
+        state, spaced = _with_gap(state, each, event.get("messageId"))
+        rendered.append(spaced)
+    if kind in ("RUN_FINISHED", "RUN_ERROR"):
+        state = replace(state, ended=True)
+    if kind != "RUN_FINISHED":
+        return state, rendered
+    ahead: list[RenderEvent] = []
+    if reply := _unstreamed_reply(state):
+        state, spaced = _with_gap(
+            replace(state, text_closed=True), TextDelta(text=reply), "unstreamed"
+        )
+        ahead.append(spaced)
+    if any(isinstance(each, Interrupt) for each in rendered):
+        added = tuple(
+            message
+            for message in state.conversation
+            if message["id"] not in state.known_ids
+        )
+        if added:
+            ahead.append(HeldMessages(added))
+    return state, [*ahead, *rendered]
 
-    def _unstreamed_reply(self) -> str | None:
-        """Find the reply the run ended on, if its text was not streamed."""
-        if not self._conversation:
-            return None
-        last = self._conversation[-1]
-        text = last.get("content")
-        if last["role"] != "assistant" or last["id"] in self._sent_ids or not text:
-            return None
-        # The IDs a message is streamed and shown under can differ.
-        return None if self._streamed.rstrip().endswith(text.strip()) else text
+
+def end_run(state: RunState) -> list[RenderEvent]:
+    """
+    Read the end of a run's stream.
+
+    Args:
+        state (RunState): What was read of the run.
+
+    Returns:
+        list[RenderEvent]: An error if the run never said it ended, which
+            is how a reply that broke off looks, and an agent that does
+            not speak AG-UI; nothing otherwise.
+    """
+    if state.ended:
+        return []
+    return [FinalStreamError("the stream ended before the AG-UI run did")]
+
+
+def _ends_text(state: RunState, event: dict) -> bool:
+    """
+    Tell whether an event ends the text message being streamed.
+
+    Agents at work side by side interleave their messages, and a break at
+    every switch would only scatter them, so one comes only after a message
+    has ended. A chunk ends it by opening the next. A sub-agent's text is not
+    the reply, so it ends none of it.
+    """
+    if event.get("subagentRunId") is not None:
+        return False
+    if event.get("type") == "TEXT_MESSAGE_END":
+        return True
+    return (
+        event.get("type") == "TEXT_MESSAGE_CHUNK"
+        and bool(state.text_id)
+        and event.get("messageId", state.text_id) != state.text_id
+    )
+
+
+def _with_gap(
+    state: RunState, event: RenderEvent, message_id: str | None
+) -> tuple[RunState, RenderEvent]:
+    """Start a text message that follows another on a line of its own."""
+    if isinstance(event, ToolUse | Thinking):
+        # The task shows between the texts.
+        return replace(state, text_id=None), event
+    if not isinstance(event, TextDelta):
+        return state, event
+    # A chunk that names no message goes on with the one before it.
+    message_id = message_id or state.text_id
+    follows = (
+        state.text_closed and state.text_id is not None and message_id != state.text_id
+    )
+    read = replace(
+        state,
+        streamed=state.streamed + event.text,
+        text_id=message_id,
+        text_closed=False,
+    )
+    return read, TextDelta(text=f"\n\n{event.text}") if follows else event
+
+
+def _unstreamed_reply(state: RunState) -> str | None:
+    """Find the reply the run ended on, if its text was not streamed."""
+    if not state.conversation:
+        return None
+    last = state.conversation[-1]
+    text = last.get("content")
+    if last["role"] != "assistant" or last["id"] in state.sent_ids or not text:
+        return None
+    # The IDs a message is streamed and shown under can differ.
+    return None if state.streamed.rstrip().endswith(text.strip()) else text
 
 
 def parse_agui_event(

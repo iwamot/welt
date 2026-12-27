@@ -47,8 +47,6 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from app import agent_service
 from app.agui_logic import parse_agui_event
 from app.bolt_listeners import (
-    AGENT_BUSY_TEXT,
-    AGENT_UNREACHABLE_TEXT,
     ANSWER_TOO_LONG_TEXT,
     RESUME_FAILURE_TEXT,
     RUN_STOPPED_TEXT,
@@ -61,6 +59,7 @@ from app.interrupt_logic import (
     build_interrupt_blocks,
     initial_collection_state,
 )
+from app.reply_logic import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT
 from app.stream_logic import Interrupt
 from tests.reply_failures_test import (
     AGENT_ARN,

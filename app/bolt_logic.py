@@ -63,6 +63,33 @@ def should_skip_event(body: dict, payload: dict) -> bool:
     )
 
 
+def describe_skipped_delivery(
+    headers: Mapping[str, Sequence[str]], body: dict, payload: dict
+) -> str | None:
+    """
+    Judge whether a delivery is one to answer without running the listeners.
+
+    Shared by the middlewares of both entry points, which differ in what
+    makes Slack redeliver an event, not in what Welt does about it. Keeping
+    the judgment in one place is what keeps a condition added later from
+    reaching only the entry point its author happened to be working on.
+
+    Args:
+        headers (Mapping[str, Sequence[str]]): The request headers.
+        body (dict): The request body.
+        payload (dict): The request payload.
+
+    Returns:
+        str | None: What the delivery is, for the log, or None to let it
+            through to the listeners.
+    """
+    if is_handled_delivery(headers):
+        return "this retried delivery"
+    if should_skip_event(body, payload):
+        return f"this message event (subtype: {payload.get('subtype')})"
+    return None
+
+
 def extract_user_id_from_context(context: BaseContext) -> str | None:
     """
     Extract the user ID from a Bolt context object.

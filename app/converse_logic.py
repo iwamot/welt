@@ -8,7 +8,7 @@ blocks carry base64 in the `bytes` slot, as AG-UI's data sources do.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Literal, TypedDict, TypeGuard
 
 from cobito import FileToFetch, build_reply_text, is_bot_reply
@@ -164,23 +164,25 @@ def _with_unique_document_names(messages: list[Message]) -> list[Message]:
             blocks that keep their name are returned as they came.
     """
     taken: set[str] = set()
-    return [
-        {
-            "role": message["role"],
-            "content": [_uniquely_named(block, taken) for block in message["content"]],
-        }
-        for message in messages
-    ]
+    renamed: list[Message] = []
+    for message in messages:
+        content: list[ContentBlock] = []
+        for block in message["content"]:
+            named = _uniquely_named(block, taken)
+            if _is_document_block(named):
+                taken.add(named["document"]["name"])
+            content.append(named)
+        renamed.append({"role": message["role"], "content": content})
+    return renamed
 
 
-def _uniquely_named(block: ContentBlock, taken: set[str]) -> ContentBlock:
+def _uniquely_named(block: ContentBlock, taken: Collection[str]) -> ContentBlock:
     """
     Rename a document block if its name is already taken.
 
     Args:
         block (ContentBlock): The content block to name.
-        taken (set[str]): The document names used so far, extended with the
-            name this block ends up under.
+        taken (Collection[str]): The document names used so far.
 
     Returns:
         ContentBlock: The block, renamed only if its name was taken; blocks
@@ -190,7 +192,6 @@ def _uniquely_named(block: ContentBlock, taken: set[str]) -> ContentBlock:
         return block
     document = block["document"]
     name = _unique_document_name(document["name"], taken)
-    taken.add(name)
     if name == document["name"]:
         return block
     return {
@@ -215,13 +216,13 @@ def _is_document_block(block: ContentBlock) -> TypeGuard[DocumentBlock]:
     return "document" in block
 
 
-def _unique_document_name(name: str, taken: set[str]) -> str:
+def _unique_document_name(name: str, taken: Collection[str]) -> str:
     """
     Find a document name that is free, counting up from the given one.
 
     Args:
         name (str): The document's own name.
-        taken (set[str]): The document names used so far.
+        taken (Collection[str]): The document names used so far.
 
     Returns:
         str: The name itself when free, else it with the first free ` (n)`

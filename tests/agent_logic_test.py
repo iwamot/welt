@@ -1,14 +1,27 @@
 from __future__ import annotations
 
+import hashlib
 from itertools import product
 
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
+
 from app.agent_logic import (
+    AgentBusy,
+    AgentSilenceTimeout,
+    AgentUnreachable,
+    LocalAgentError,
+    build_invoke_headers,
     build_qualifier_kwargs,
     build_runtime_session_id,
     build_runtime_user_id,
     build_user_kwargs,
     classify_refusal,
     is_harness_arn,
+    name_failure,
     parse_arn_region,
     split_endpoint_arn,
 )
@@ -103,3 +116,53 @@ def test_only_a_status_that_settles_the_cause_is_classified():
     for status in (None, *range(100, 600)):
         expected = settled.get(status) if status is not None else None
         assert classify_refusal(status) == expected
+
+
+def _refused(status: int) -> ClientError:
+    return ClientError(
+        {"ResponseMetadata": {"HTTPStatusCode": status}}, "InvokeAgentRuntime"
+    )
+
+
+def test_a_failure_is_named_by_what_a_caller_can_do_about_it():
+    # A refusal is named alike whether it comes from AWS or this machine.
+    refusals = {
+        **dict.fromkeys((409, 429), AgentBusy),
+        **dict.fromkeys((401, 403, 404), AgentUnreachable),
+        **dict.fromkeys((400, 424, 500, 502, 503), None),
+    }
+    names: list[tuple[Exception, type[Exception] | None]] = [
+        *(
+            (refuse(status), name)
+            for refuse, (status, name) in product(
+                (_refused, LocalAgentError), refusals.items()
+            )
+        ),
+        (ReadTimeoutError(endpoint_url="https://aws"), AgentSilenceTimeout),
+        (TimeoutError(), AgentSilenceTimeout),
+        (EndpointConnectionError(endpoint_url="https://aws"), AgentUnreachable),
+        (ConnectionRefusedError(), AgentUnreachable),
+        (ClientError({}, "InvokeAgentRuntime"), None),
+        (ConnectionResetError(), None),
+        (ValueError(), None),
+    ]
+    for error, name in names:
+        named = name_failure(error)
+        assert (None if named is None else type(named)) == name, error
+
+
+def test_an_invocation_names_its_session_its_payload_and_only_a_known_user():
+    for payload, session_id, user_id in product(
+        (b"", b"{}", "日本".encode()), ("s-1", "s-2"), (None, "slack:T1:U1")
+    ):
+        headers = build_invoke_headers(payload, session_id=session_id, user_id=user_id)
+        prefix = "X-Amzn-Bedrock-AgentCore-Runtime-"
+        assert (
+            headers.pop("X-Amz-Content-SHA256") == hashlib.sha256(payload).hexdigest()
+        )
+        assert headers.pop(f"{prefix}Session-Id") == session_id
+        assert headers.pop(f"{prefix}User-Id", None) == user_id
+        assert headers == {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }

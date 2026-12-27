@@ -6,11 +6,11 @@ from slack_bolt.context.base_context import BaseContext
 
 from app.bolt_logic import (
     INTERRUPT_ACTION_PATTERN,
+    describe_skipped_delivery,
     extract_user_id_from_context,
     is_handled_delivery,
     should_skip_event,
 )
-from app.bolt_middlewares import _skip_response
 
 EVENT = {"type": "event_callback", "event": {"type": "message"}}
 # Every other body: no event, an empty one, and what is no event delivery.
@@ -47,7 +47,7 @@ def test_only_the_edit_or_deletion_of_a_message_is_skipped():
         assert should_skip_event(body, payload) == expected
 
 
-def test_a_delivery_is_answered_empty_when_handled_or_skipped():
+def test_a_delivery_is_skipped_when_handled_or_an_edit_and_says_which():
     retries: list[tuple[dict[str, list[str]], bool]] = [
         ({}, False),
         ({"content-type": ["application/json"]}, False),
@@ -57,14 +57,15 @@ def test_a_delivery_is_answered_empty_when_handled_or_skipped():
         ({"x-slack-retry-num": ["1"], "x-slack-retry-reason": ["http_error"]}, False),
     ]
     for (headers, handled), subtype in product(retries, SUBTYPES):
-        response = _skip_response(
+        skipped = describe_skipped_delivery(
             headers, EVENT, {"type": "message", "subtype": subtype}
         )
-        if handled or subtype in SUBTYPES[:2]:
-            assert response is not None
-            assert (response.status, response.body) == (200, "")
+        if handled:
+            assert skipped == "this retried delivery"
+        elif subtype in SUBTYPES[:2]:
+            assert skipped == f"this message event (subtype: {subtype})"
         else:
-            assert response is None
+            assert skipped is None
 
 
 def test_the_user_is_the_actor_when_slack_names_one():

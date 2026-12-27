@@ -10,13 +10,10 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
