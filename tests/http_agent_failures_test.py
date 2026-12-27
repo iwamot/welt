@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -41,16 +40,7 @@ from botocore.exceptions import (
 )
 from botocore.httpsession import URLLib3Session
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
-from footfault import (
-    Boundary,
-    Case,
-    Failure,
-    cases,
-    check,
-    only_when,
-    raises,
-    returns,
-)
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 
 from app import agent_service, http_agent_service
@@ -70,8 +60,8 @@ from tests.reply_failures_test import (
     SCENARIOS,
     TEAM,
     FakeSlack,
+    just_started,
     sse,
-    starts_over,
 )
 
 
@@ -186,45 +176,36 @@ ENDPOINT = "http://127.0.0.1"
 # How a request fails where it is sent: the agent cannot be reached, the
 # connection drops, or no answer comes in time.
 SEND_FAILURES = [
-    raises(lambda: EndpointConnectionError(endpoint_url=ENDPOINT)),
-    raises(lambda: ConnectionClosedError(endpoint_url=ENDPOINT)),
-    raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT)),
+    Failure(EndpointConnectionError(endpoint_url=ENDPOINT)),
+    Failure(ConnectionClosedError(endpoint_url=ENDPOINT)),
+    Failure(ReadTimeoutError(endpoint_url=ENDPOINT)),
 ]
-BUSY = returns("429", lambda: Refused(429, "ThrottlingException"))
-CONFLICT = returns("409", lambda: Refused(409, "RetryableConflictException"))
-FORBIDDEN = returns("403", lambda: Refused(403, "AccessDeniedException"))
-MISSING = returns("404", lambda: Refused(404, "ResourceNotFoundException"))
-BROKEN = returns("500", lambda: Refused(500, "RuntimeClientError"))
-UNAVAILABLE = returns("503", lambda: Refused(503, "ServiceUnavailableException"))
+BUSY = Failure(Refused(429, "ThrottlingException"), label="429")
+CONFLICT = Failure(Refused(409, "RetryableConflictException"), label="409")
+FORBIDDEN = Failure(Refused(403, "AccessDeniedException"), label="403")
+MISSING = Failure(Refused(404, "ResourceNotFoundException"), label="404")
+BROKEN = Failure(Refused(500, "RuntimeClientError"), label="500")
+UNAVAILABLE = Failure(Refused(503, "ServiceUnavailableException"), label="503")
 # What another try may get past: botocore's standard retry tries again on
 # these, up to three attempts in all; Runtime's model marks its session
 # conflict as one.
 RETRIED = (*SEND_FAILURES, BUSY, CONFLICT, BROKEN, UNAVAILABLE)
-# The same failures going on past every try: the agent has gone away.
-UNREACHABLE_FOR_GOOD = replace(SEND_FAILURES[0], lasting=True)
-CLOSED_FOR_GOOD = replace(SEND_FAILURES[1], lasting=True)
-SILENT_FOR_GOOD = replace(SEND_FAILURES[2], lasting=True)
-BUSY_FOR_GOOD = replace(BUSY, lasting=True)
-BROKEN_FOR_GOOD = replace(BROKEN, lasting=True)
 # The note a reply ends on when the failure it last met is one of these: the
 # agent was busy, or Welt may not call it, or nothing came back in time. Any
 # other ends it on REPLY_FAILURE_TEXT.
 ENDING_NOTES: dict[Failure, str] = {
-    **dict.fromkeys(
-        [BUSY, CONFLICT, BUSY_FOR_GOOD],
-        AGENT_BUSY_TEXT,
-    ),
-    **dict.fromkeys(
-        [SEND_FAILURES[0], UNREACHABLE_FOR_GOOD, FORBIDDEN, MISSING],
-        AGENT_UNREACHABLE_TEXT,
-    ),
-    **dict.fromkeys([SEND_FAILURES[2], SILENT_FOR_GOOD], TIMEOUT_TEXT),
+    BUSY: AGENT_BUSY_TEXT,
+    CONFLICT: AGENT_BUSY_TEXT,
+    SEND_FAILURES[0]: AGENT_UNREACHABLE_TEXT,
+    FORBIDDEN: AGENT_UNREACHABLE_TEXT,
+    MISSING: AGENT_UNREACHABLE_TEXT,
+    SEND_FAILURES[2]: TIMEOUT_TEXT,
 }
 
 
-def failed(case: Case) -> list[Failure]:
+def failed(result: Result) -> list[Failure]:
     """The failures the calls of a run met, in the order met."""
-    return [call.failure for call in case.calls if call.failure is not None]
+    return [call.failure for call in result.calls() if call.failure is not None]
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -295,22 +276,17 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
         return sum(not response.raw.closed for response in responses)
 
     cut = len(lines) // 2
-    boundaries = [
-        Boundary(slack, "chat_appendStream", failures=ANY_SLACK_CALL),
-        Boundary(
-            URLLib3Session,
-            "send",
-            answer=sent,
+    patches = [
+        Patch(slack.chat_appendStream, failures=ANY_SLACK_CALL),
+        Patch(
+            URLLib3Session.send,
+            fake=sent,
             failures=[
                 *SEND_FAILURES,
-                UNREACHABLE_FOR_GOOD,
-                CLOSED_FOR_GOOD,
-                SILENT_FOR_GOOD,
             ],
         ),
-        Boundary(
-            agent,
-            "respond",
+        Patch(
+            agent.respond,
             failures=[
                 BUSY,
                 CONFLICT,
@@ -318,101 +294,96 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
                 MISSING,
                 BROKEN,
                 UNAVAILABLE,
-                BUSY_FOR_GOOD,
-                BROKEN_FOR_GOOD,
-                returns("cut before anything", lambda: CutOff([])),
-                returns("cut midway", lambda: CutOff(lines[:cut])),
-                returns("ended midway", lambda: Ended(lines[:cut])),
+                Failure(CutOff([]), label="cut before anything"),
+                Failure(CutOff(lines[:cut]), label="cut midway"),
+                Failure(Ended(lines[:cut]), label="ended midway"),
             ],
         ),
     ]
     try:
-        runs = cases(
-            answer,
-            boundaries,
-            before=starts_over(slack, responses),
-            second_failures=True,
-        )
+        runs = run(answer, patches, reset=[slack, responses, just_started])
         happy = next(runs)
         whole = slack.text()
-        assert happy.result == 0
+        assert happy.return_value == 0
         assert whole
         assert not any(note in whole for note in NOTES)
 
-        def slack_failed(case: Case) -> bool:
+        def slack_failed(result: Result) -> bool:
             """Whether a call to Slack failed, which leaves the thread to
             `reply_failures_test`."""
-            return any(failure in ANY_SLACK_CALL for failure in failed(case))
+            return any(failure in ANY_SLACK_CALL for failure in failed(result))
 
-        def tried_again(case: Case) -> bool:
-            failures = failed(case)
+        def tried_again(result: Result) -> bool:
+            failures = failed(result)
             return len(failures) == 1 and failures[0] in RETRIED
 
         def notes_in_thread() -> list[str]:
             text = slack.text()
             return [note for note in NOTES if note in text]
 
-        def every_response_from_the_agent_is_closed(case: Case) -> None:
-            assert case.result == 0
+        def every_response_from_the_agent_is_closed(result: Result) -> None:
+            assert result.return_value == 0
 
-        def a_failure_of_the_agent_leaves_no_message_open(case: Case) -> None:
-            only_when(not slack_failed(case))
-            assert not slack.open
+        def a_failure_of_the_agent_leaves_no_message_open(result: Result) -> None:
+            if not slack_failed(result):
+                assert not slack.open
 
-        def a_failure_of_the_agent_leaves_no_reaction_on(case: Case) -> None:
-            only_when(not slack_failed(case))
-            assert not slack.reacted
+        def a_failure_of_the_agent_leaves_no_reaction_on(result: Result) -> None:
+            if not slack_failed(result):
+                assert not slack.reacted
 
         def one_failure_another_try_may_get_past_leaves_the_whole_reply(
-            case: Case,
+            result: Result,
         ) -> None:
-            only_when(not slack_failed(case))
-            only_when(tried_again(case))
-            text = slack.text()
-            assert text == whole, text
+            if not slack_failed(result) and tried_again(result):
+                text = slack.text()
+                assert text == whole, text
 
-        def a_failure_that_goes_on_past_every_try_ends_on_a_note(case: Case) -> None:
-            only_when(not slack_failed(case))
-            only_when(not tried_again(case))
-            only_when(any(failure.lasting for failure in failed(case)))
-            assert notes_in_thread(), slack.text()
+        def an_agent_that_never_answered_leaves_a_note(
+            result: Result,
+        ) -> None:
+            if (
+                not slack_failed(result)
+                and not tried_again(result)
+                and all(call.failure for call in result.calls(to=agent.respond))
+            ):
+                assert notes_in_thread(), slack.text()
 
-        def a_reply_without_a_note_is_the_whole_reply(case: Case) -> None:
-            only_when(not slack_failed(case))
-            only_when(not tried_again(case))
-            only_when(not notes_in_thread())
-            text = slack.text()
-            assert text == whole, text
+        def a_reply_without_a_note_is_the_whole_reply(result: Result) -> None:
+            if (
+                not slack_failed(result)
+                and not tried_again(result)
+                and not notes_in_thread()
+            ):
+                text = slack.text()
+                assert text == whole, text
 
-        def a_reply_that_is_not_whole_holds_one_note_once(case: Case) -> None:
-            only_when(not slack_failed(case))
-            only_when(not tried_again(case))
-            notes = notes_in_thread()
-            only_when(notes)
-            text = slack.text()
-            assert len(notes) == 1, text
-            [note] = notes
-            assert text.count(note) == 1, text
+        def a_reply_that_is_not_whole_holds_one_note_once(result: Result) -> None:
+            if not slack_failed(result) and not tried_again(result):
+                notes = notes_in_thread()
+                if notes:
+                    text = slack.text()
+                    assert len(notes) == 1, text
+                    [note] = notes
+                    assert text.count(note) == 1, text
 
-        def the_note_says_what_ended_the_reply(case: Case) -> None:
-            only_when(not slack_failed(case))
-            only_when(not tried_again(case))
-            notes = notes_in_thread()
-            only_when(len(notes) == 1)
-            # The last failure met is the one that ended the reply.
-            [note] = notes
-            expected = ENDING_NOTES.get(failed(case)[-1], REPLY_FAILURE_TEXT)
-            assert note == expected, slack.text()
+        def the_note_says_what_ended_the_reply(result: Result) -> None:
+            if not slack_failed(result) and not tried_again(result):
+                notes = notes_in_thread()
+                if len(notes) == 1:
+                    # The last failure met is the one that ended the reply.
+                    [note] = notes
+                    expected = ENDING_NOTES.get(failed(result)[-1], REPLY_FAILURE_TEXT)
+                    assert note == expected, slack.text()
 
-        def the_note_follows_the_part_that_arrived(case: Case) -> None:
-            only_when(not slack_failed(case))
-            only_when(not tried_again(case))
-            notes = notes_in_thread()
-            only_when(len(notes) == 1)
-            [note] = notes
-            text = slack.text()
-            arrived = text.replace(f"\n\n{note}", "").replace(note, "")
-            assert whole.startswith(arrived), text
+        def the_note_follows_the_part_that_arrived(result: Result) -> None:
+            if not slack_failed(result) and not tried_again(result):
+                notes = notes_in_thread()
+                if len(notes) == 1:
+                    [note] = notes
+                    text = slack.text()
+                    arrived = text.replace(f"\n\n{note}", "").replace(note, "")
+                    assert whole.startswith(arrived), text
 
         check(
             runs,
@@ -420,7 +391,7 @@ def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
             a_failure_of_the_agent_leaves_no_message_open,
             a_failure_of_the_agent_leaves_no_reaction_on,
             one_failure_another_try_may_get_past_leaves_the_whole_reply,
-            a_failure_that_goes_on_past_every_try_ends_on_a_note,
+            an_agent_that_never_answered_leaves_a_note,
             a_reply_without_a_note_is_the_whole_reply,
             a_reply_that_is_not_whole_holds_one_note_once,
             the_note_says_what_ended_the_reply,

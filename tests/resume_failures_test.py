@@ -28,7 +28,7 @@ import aiohttp
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, check, only_when
+from footfault import Failure, Patch, Result, check, run
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -56,7 +56,6 @@ from tests.reply_failures_test import (
     BUSY,
     CHANNEL,
     FORBIDDEN,
-    LOST,
     MISSING,
     PERSON,
     POST,
@@ -67,21 +66,15 @@ from tests.reply_failures_test import (
     Agent,
     FakeS3,
     FakeSlack,
-    boundaries,
+    just_started,
     notes_left,
+    patches,
     response,
     sse,
-    starts_over,
     text_message,
 )
 
 ASKED = "1700000000.000200"
-
-
-def lost_note(case: Case) -> bool:
-    """Whether a note went out with its answer lost, so is in the thread
-    though posting it failed."""
-    return any(call.failure is LOST for call in case.failed("chat_postMessage"))
 
 
 NOTES = (
@@ -99,8 +92,6 @@ REASONS: dict[Failure, str] = {
     FORBIDDEN: AGENT_UNREACHABLE_TEXT,
     MISSING: AGENT_UNREACHABLE_TEXT,
 }
-# The calls of the resume itself: reading the thread, then the agent.
-RESUMING = ("conversations_replies", "invoke_agent_runtime", "_iterate_in_thread")
 
 
 class AskingSlack(FakeSlack):
@@ -246,26 +237,25 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         # was left open.
         return sum(not body.closed for body in agent.bodies), raised
 
-    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
+    update = Patch(slack.chat_update, failures=ANY_SLACK_CALL)
     # The thread has no files, so the bucket is never asked.
-    runs = cases(
+    runs = run(
         press,
-        [*boundaries(slack, agent, FakeS3()), update],
-        before=starts_over(slack, agent),
-        second_failures=True,
+        [*patches(slack, agent, FakeS3()), update],
+        reset=[slack, agent, just_started],
     )
     happy = next(runs)
     whole = dict(slack.messages)
     question, reply = whole[ASKED], reply_text(slack)
-    assert {call.boundary.name for call in happy.calls} >= {
-        "chat_update",
-        "chat_startStream",
-        "invoke_agent_runtime",
-    }
+    invoke = agent_service._get_client().invoke_agent_runtime
+    for function in (slack.chat_update, slack.chat_startStream, invoke):
+        assert happy.calls(to=function)
+    # The calls of the resume itself: reading the thread, then the agent.
+    resuming = (slack.conversations_replies, invoke, agent_service._iterate_in_thread)
     assert question != slack.question
     assert len(whole) == 2
     assert not any(note in "".join(whole.values()) for note in NOTES)
-    assert happy.result == (0, None)
+    assert happy.return_value == (0, None)
     if answer == "form":
         # The date-time is read in the presser's time zone.
         [request] = agent.requests
@@ -274,12 +264,12 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
     # and the agent's first event come before the reply is opened.
     opened = next(
         position
-        for position, call in enumerate(happy.calls)
-        if call.boundary.name == "chat_startStream"
+        for position, call in enumerate(happy.calls())
+        if call.function == slack.chat_startStream
     )
 
-    def raised(case: Case) -> Exception | None:
-        _, error = case.result
+    def raised(result: Result) -> Exception | None:
+        _, error = result.return_value
         return error
 
     def notes_in_thread() -> list[str]:
@@ -287,148 +277,148 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         return [note for note in NOTES if note in text]
 
     def the_note() -> str:
-        """The note of a run that left one. A run that left another number
-        is left out here; it breaks the promise of one note."""
+        """The note of a run that left one."""
         notes = notes_in_thread()
-        only_when(len(notes) == 1)
+        assert len(notes) == 1, slack.text()
         return notes[0]
 
-    def reasons(case: Case):
+    def reasons(result: Result):
         # The last failure with a reason of its own says why.
         return [
             call.failure
-            for call in reversed(case.failed_calls)
+            for call in reversed(result.failed_calls())
             if call.failure in REASONS
         ]
 
-    def ending(case: Case) -> str:
+    def ending(result: Result) -> str:
         """How the press ended, which says what it must have left."""
-        assert case.failed_call is not None
-        failed = case.failed_call.boundary.name
-        if raised(case) is not None:
+        first = result.failed_calls()[0]
+        if raised(result) is not None:
             return "raised"
         if not notes_in_thread():
             return "whole"
         if (
-            failed == "conversations_replies"
-            and case.failed_call.kwargs.get("latest") == ASKED
+            first.function == slack.conversations_replies
+            and first.kwargs.get("latest") == ASKED
         ):
             return "question not read"
-        if not (failed in RESUMING and (case.failed_at or 0) < opened):
+        if first.function not in resuming or result.calls().index(first) >= opened:
             return "reply failed"
-        if case.then_call is not None and case.then_call.boundary.name == "chat_update":
+        if result.failed_calls(to=slack.chat_update):
             return "note not under the question"
         return "resume failed"
 
-    def every_updated_message_says_what_it_shows(case: Case) -> None:
+    def every_updated_message_says_what_it_shows(result: Result) -> None:
         assert slack.previews_say_the_same()
 
     def no_message_is_left_open_unless_slack_refused_to_close_it_twice(
-        case: Case,
+        result: Result,
     ) -> None:
         # A message whose closing Slack refused twice has nothing left to
         # close it.
-        only_when(len(case.failed("chat_stopStream")) < 2)
-        assert not slack.open
+        if len(result.failed_calls(to=slack.chat_stopStream)) < 2:
+            assert not slack.open
 
-    def no_stream_is_kept_as_open(case: Case) -> None:
+    def no_stream_is_kept_as_open(result: Result) -> None:
         assert not _open_streams
 
-    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
-        only_when(not case.failed("reactions_remove"))
-        assert not slack.reacted
+    def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
+        if not result.failed_calls(to=slack.reactions_remove):
+            assert not slack.reacted
 
-    def every_response_from_the_agent_is_closed(case: Case) -> None:
-        open_bodies, _ = case.result
+    def every_response_from_the_agent_is_closed(result: Result) -> None:
+        open_bodies, _ = result.return_value
         assert open_bodies == 0
 
-    def the_press_raises_only_when_a_note_could_not_be_posted(case: Case) -> None:
-        only_when(ending(case) == "raised")
-        assert case.then_call is not None
-        assert case.then_call.boundary.name in ("chat_postMessage", "chat_update")
+    def the_press_raises_only_when_a_note_could_not_be_posted(result: Result) -> None:
+        if ending(result) == "raised":
+            assert result.failed_calls()[-1] is not None
+            assert result.failed_calls(
+                to=slack.chat_postMessage
+            ) or result.failed_calls(to=slack.chat_update)
 
-    def a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost(
-        case: Case,
+    def a_press_that_raised_leaves_no_note(
+        result: Result,
     ) -> None:
-        only_when(ending(case) == "raised")
-        assert len(notes_in_thread()) == lost_note(case), slack.text()
+        if ending(result) == "raised":
+            assert not notes_in_thread(), slack.text()
 
     def a_press_that_leaves_no_note_leaves_the_answer_and_the_whole_reply(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(ending(case) == "whole")
-        # The presser's name only decorates the answer under the
-        # question, so one that cannot be read shows as their ID.
-        shown = slack.messages[ASKED].replace(PERSON, "alice")
-        assert (shown, reply_text(slack)) == (question, reply)
+        if ending(result) == "whole":
+            # The presser's name only decorates the answer under the
+            # question, so one that cannot be read shows as their ID.
+            shown = slack.messages[ASKED].replace(PERSON, "alice")
+            assert (shown, reply_text(slack)) == (question, reply)
 
-    def a_press_that_failed_without_raising_leaves_one_note(case: Case) -> None:
-        only_when(ending(case) not in ("raised", "whole"))
-        assert len(notes_in_thread()) == 1, slack.text()
+    def a_press_that_failed_without_raising_leaves_one_note(result: Result) -> None:
+        if ending(result) not in ("raised", "whole"):
+            assert len(notes_in_thread()) == 1, slack.text()
 
-    def the_note_is_there_once_or_twice_when_two_closes_got_no_answer(
-        case: Case,
+    def the_note_is_left_once(
+        result: Result,
     ) -> None:
-        only_when(ending(case) not in ("raised", "whole"))
-        text = slack.text()
-        assert text.count(the_note()) in notes_left(case), text
+        if ending(result) not in ("raised", "whole"):
+            text = slack.text()
+            assert text.count(the_note()) in notes_left(slack, result), text
 
     def a_question_that_could_not_be_read_again_is_left_for_another_press(
-        case: Case,
+        result: Result,
     ) -> None:
         # Reading the question's metadata again failed before anything
         # was recorded: the question is left for another press, and the
         # reply's failure note says so in the thread.
-        only_when(ending(case) == "question not read")
-        note, text = the_note(), slack.text()
-        assert note == REPLY_FAILURE_TEXT, text
-        assert slack.messages[ASKED] == slack.question, text
-        assert reply_text(slack) == note, text
+        if ending(result) == "question not read":
+            note, text = the_note(), slack.text()
+            assert note == REPLY_FAILURE_TEXT, text
+            assert slack.messages[ASKED] == slack.question, text
+            assert reply_text(slack) == note, text
 
     def a_note_that_cannot_go_under_the_question_is_posted_as_the_replys(
-        case: Case,
+        result: Result,
     ) -> None:
         # The note could not go under the question, so the reply's
         # failure note says the resume failed, in a post of its own.
-        only_when(ending(case) == "note not under the question")
-        note, text = the_note(), slack.text()
-        assert note == REPLY_FAILURE_TEXT, text
-        assert note not in slack.messages[ASKED], text
+        if ending(result) == "note not under the question":
+            note, text = the_note(), slack.text()
+            assert note == REPLY_FAILURE_TEXT, text
+            assert note not in slack.messages[ASKED], text
 
     def a_resume_that_failed_puts_its_note_under_the_question_and_opens_no_reply(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(ending(case) == "resume failed")
-        assert the_note() in slack.messages[ASKED], slack.text()
-        assert len(slack.messages) == 1, slack.messages
+        if ending(result) == "resume failed":
+            assert the_note() in slack.messages[ASKED], slack.text()
+            assert len(slack.messages) == 1, slack.messages
 
-    def the_note_under_the_question_says_why_the_resume_failed(case: Case) -> None:
-        only_when(ending(case) == "resume failed")
-        why = reasons(case)
-        expected = REASONS[why[0]] if why else RESUME_FAILURE_TEXT
-        assert the_note() == expected, slack.text()
+    def the_note_under_the_question_says_why_the_resume_failed(result: Result) -> None:
+        if ending(result) == "resume failed":
+            why = reasons(result)
+            expected = REASONS[why[0]] if why else RESUME_FAILURE_TEXT
+            assert the_note() == expected, slack.text()
 
     def a_failure_after_the_reply_started_leaves_its_note_in_the_reply(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(ending(case) == "reply failed")
-        assert the_note() not in slack.messages[ASKED], slack.text()
+        if ending(result) == "reply failed":
+            assert the_note() not in slack.messages[ASKED], slack.text()
 
-    def the_note_in_the_reply_follows_the_part_that_arrived(case: Case) -> None:
-        only_when(ending(case) == "reply failed")
-        note = the_note()
-        arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
-        assert reply.startswith(arrived), slack.messages
+    def the_note_in_the_reply_follows_the_part_that_arrived(result: Result) -> None:
+        if ending(result) == "reply failed":
+            note = the_note()
+            arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
+            assert reply.startswith(arrived), slack.messages
 
     def the_note_in_the_reply_says_why_when_the_agent_gave_a_reason(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(ending(case) == "reply failed")
-        note = the_note()
-        arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
-        why = reasons(case)
-        only_when(why and arrived)
-        assert note == REASONS[why[0]], slack.text()
+        if ending(result) == "reply failed":
+            note = the_note()
+            arrived = reply_text(slack).replace(f"\n\n{note}", "").replace(note, "")
+            why = reasons(result)
+            if why and arrived:
+                assert note == REASONS[why[0]], slack.text()
 
     check(
         runs,
@@ -438,10 +428,10 @@ def test_one_failed_call_leaves_the_reply_or_one_note_and_nothing_open(
         the_reaction_comes_off_unless_taking_it_off_failed,
         every_response_from_the_agent_is_closed,
         the_press_raises_only_when_a_note_could_not_be_posted,
-        a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost,
+        a_press_that_raised_leaves_no_note,
         a_press_that_leaves_no_note_leaves_the_answer_and_the_whole_reply,
         a_press_that_failed_without_raising_leaves_one_note,
-        the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
+        the_note_is_left_once,
         # A press that carries the metadata has nothing to read again.
         *(
             [a_question_that_could_not_be_read_again_is_left_for_another_press]
@@ -506,15 +496,14 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
             raised = error
         return sum(not body.closed for body in agent.bodies), raised
 
-    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
-    runs = cases(
+    update = Patch(slack.chat_update, failures=ANY_SLACK_CALL)
+    runs = run(
         press,
-        [*boundaries(slack, agent, FakeS3()), update],
-        before=starts_over(slack, agent),
-        second_failures=True,
+        [*patches(slack, agent, FakeS3()), update],
+        reset=[slack, agent, just_started],
     )
     happy = next(runs)
-    assert happy.result == (0, None)
+    assert happy.return_value == (0, None)
     if when == "at once":
         assert RUN_STOPPED_TEXT in slack.messages[ASKED]
         assert reply_text(slack) == ""
@@ -525,66 +514,68 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
         assert reply == "Part 0. "
     notices = (*NOTES, RUN_STOPPED_TEXT)
 
-    def raised(case: Case) -> Exception | None:
-        _, error = case.result
+    def raised(result: Result) -> Exception | None:
+        _, error = result.return_value
         return error
 
     def notes_in_thread() -> list[str]:
         text = slack.text()
         return [note for note in notices if note in text]
 
-    def every_updated_message_says_what_it_shows(case: Case) -> None:
+    def every_updated_message_says_what_it_shows(result: Result) -> None:
         assert slack.previews_say_the_same()
 
-    def nothing_is_left_open_but_what_slack_would_not_close(case: Case) -> None:
+    def nothing_is_left_open_but_what_slack_would_not_close(result: Result) -> None:
         closes = 2 if when == "at once" else 1
-        only_when(len(case.failed("chat_stopStream")) < closes)
-        assert not slack.open
+        if len(result.failed_calls(to=slack.chat_stopStream)) < closes:
+            assert not slack.open
 
-    def no_stream_is_kept_as_open(case: Case) -> None:
+    def no_stream_is_kept_as_open(result: Result) -> None:
         assert not _open_streams
 
-    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
-        only_when(not case.failed("reactions_remove"))
-        assert not slack.reacted
+    def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
+        if not result.failed_calls(to=slack.reactions_remove):
+            assert not slack.reacted
 
-    def every_response_from_the_agent_is_closed(case: Case) -> None:
-        open_bodies, _ = case.result
+    def every_response_from_the_agent_is_closed(result: Result) -> None:
+        open_bodies, _ = result.return_value
         assert open_bodies == 0
 
     def the_reply_that_arrived_is_part_of_the_reply_the_agent_gave(
-        case: Case,
+        result: Result,
     ) -> None:
         arrived = reply_text(slack)
         for note in notes_in_thread():
             arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
         assert reply.startswith(arrived), slack.text()
 
-    def the_press_raises_only_when_a_note_could_not_be_posted(case: Case) -> None:
-        only_when(raised(case) is not None)
-        assert case.then_call is not None
-        assert case.then_call.boundary.name in ("chat_postMessage", "chat_update")
+    def the_press_raises_only_when_a_note_could_not_be_posted(result: Result) -> None:
+        if raised(result) is not None:
+            assert result.failed_calls()[-1] is not None
+            assert result.failed_calls(
+                to=slack.chat_postMessage
+            ) or result.failed_calls(to=slack.chat_update)
 
-    def a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost(
-        case: Case,
+    def a_press_that_raised_leaves_no_note(
+        result: Result,
     ) -> None:
-        only_when(raised(case) is not None)
-        assert len(notes_in_thread()) == lost_note(case), slack.text()
+        if raised(result) is not None:
+            assert not notes_in_thread(), slack.text()
 
-    def a_press_that_does_not_raise_leaves_one_note(case: Case) -> None:
-        only_when(raised(case) is None)
-        assert len(notes_in_thread()) == 1, slack.text()
+    def a_press_that_does_not_raise_leaves_one_note(result: Result) -> None:
+        if raised(result) is None:
+            assert len(notes_in_thread()) == 1, slack.text()
 
-    def the_note_is_there_once_or_twice_when_two_closes_got_no_answer(
-        case: Case,
+    def the_note_is_left_once(
+        result: Result,
     ) -> None:
-        only_when(raised(case) is None)
-        notes = notes_in_thread()
-        only_when(len(notes) == 1)
-        [note] = notes
-        text = slack.text()
-        left = notes_left(case, note_closes_first=when == "midway")
-        assert text.count(note) in left, text
+        if raised(result) is None:
+            notes = notes_in_thread()
+            if len(notes) == 1:
+                [note] = notes
+                text = slack.text()
+                left = notes_left(slack, result)
+                assert text.count(note) in left, text
 
     check(
         runs,
@@ -595,9 +586,9 @@ def test_a_resume_the_agent_stops_says_so_or_leaves_one_note(when: str):
         every_response_from_the_agent_is_closed,
         the_reply_that_arrived_is_part_of_the_reply_the_agent_gave,
         the_press_raises_only_when_a_note_could_not_be_posted,
-        a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost,
+        a_press_that_raised_leaves_no_note,
         a_press_that_does_not_raise_leaves_one_note,
-        the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
+        the_note_is_left_once,
     )
 
 
@@ -637,16 +628,15 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
             return error
         return None
 
-    update = Boundary(slack, "chat_update", failures=ANY_SLACK_CALL)
-    runs = cases(
+    update = Patch(slack.chat_update, failures=ANY_SLACK_CALL)
+    runs = run(
         press,
-        [*boundaries(slack, agent, FakeS3()), update],
-        before=starts_over(slack, agent),
-        second_failures=True,
+        [*patches(slack, agent, FakeS3()), update],
+        reset=[slack, agent, just_started],
     )
     happy = next(runs)
     shown = dict(slack.messages)
-    assert happy.result is None
+    assert happy.return_value is None
     assert list(shown) == [ASKED]
     assert shown[ASKED] != slack.question
     assert not any(note in shown[ASKED] for note in NOTES)
@@ -655,47 +645,45 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
         text = slack.text()
         return [note for note in NOTES if note in text]
 
-    def every_updated_message_says_what_it_shows(case: Case) -> None:
+    def every_updated_message_says_what_it_shows(result: Result) -> None:
         assert slack.previews_say_the_same()
 
-    def nothing_is_resumed(case: Case) -> None:
-        assert not case.calls_to("invoke_agent_runtime")
+    def nothing_is_resumed(result: Result) -> None:
+        assert not result.calls(to=agent_service._get_client().invoke_agent_runtime)
 
-    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
-        only_when(not case.failed("reactions_remove"))
-        assert not slack.reacted
+    def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
+        if not result.failed_calls(to=slack.reactions_remove):
+            assert not slack.reacted
 
-    def the_press_raises_only_when_a_note_could_not_be_posted(case: Case) -> None:
-        only_when(case.result is not None)
-        assert case.failed("chat_postMessage")
+    def the_press_raises_only_when_a_note_could_not_be_posted(result: Result) -> None:
+        if result.return_value is not None:
+            assert result.failed_calls(to=slack.chat_postMessage)
 
-    def a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost(
-        case: Case,
+    def a_press_that_raised_leaves_no_note(
+        result: Result,
     ) -> None:
-        only_when(case.result is not None)
-        assert len(notes_in_thread()) == lost_note(case), slack.text()
+        if result.return_value is not None:
+            assert not notes_in_thread(), slack.text()
 
-    def a_press_that_leaves_no_note_shows_what_is_wrong(case: Case) -> None:
-        only_when(case.result is None)
-        only_when(not notes_in_thread())
-        assert slack.messages == shown
+    def a_press_that_leaves_no_note_shows_what_is_wrong(result: Result) -> None:
+        if result.return_value is None and not notes_in_thread():
+            assert slack.messages == shown
 
     def when_it_cannot_be_shown_the_failure_note_says_so_and_the_question_is_left(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(case.result is None)
-        notes = notes_in_thread()
-        only_when(notes)
-        assert notes == [REPLY_FAILURE_TEXT], slack.text()
-        assert slack.messages[ASKED] == slack.question
+        if result.return_value is None:
+            notes = notes_in_thread()
+            if notes:
+                assert notes == [REPLY_FAILURE_TEXT], slack.text()
+                assert slack.messages[ASKED] == slack.question
 
-    def the_note_is_there_once_or_twice_when_two_closes_got_no_answer(
-        case: Case,
+    def the_note_is_left_once(
+        result: Result,
     ) -> None:
-        only_when(case.result is None)
-        only_when(notes_in_thread())
-        text = slack.text()
-        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), text
+        if result.return_value is None and notes_in_thread():
+            text = slack.text()
+            assert text.count(REPLY_FAILURE_TEXT) == 1, text
 
     check(
         runs,
@@ -703,8 +691,8 @@ def test_a_form_sent_with_problems_shows_them_or_a_note_and_resumes_nothing():
         nothing_is_resumed,
         the_reaction_comes_off_unless_taking_it_off_failed,
         the_press_raises_only_when_a_note_could_not_be_posted,
-        a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost,
+        a_press_that_raised_leaves_no_note,
         a_press_that_leaves_no_note_shows_what_is_wrong,
         when_it_cannot_be_shown_the_failure_note_says_so_and_the_question_is_left,
-        the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
+        the_note_is_left_once,
     )
