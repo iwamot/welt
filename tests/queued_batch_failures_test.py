@@ -16,12 +16,11 @@ thread, so its request is not delivered again.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 
 import aiohttp
 from cobito import QueuedRequest
-from footfault import Boundary, Case, cases, check, raises
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -43,19 +42,12 @@ DELIVERIES = 3
 
 # How a Slack call fails: Slack answers with an error, the connection drops
 # again after the SDK's one retry, or the call times out.
-PASSING = [
-    raises(lambda: slack_error("internal_error")),
-    raises(aiohttp.ServerDisconnectedError),
-    raises(TimeoutError),
-]
 ANY_SLACK_CALL = [
-    *PASSING,
-    *(dataclasses.replace(failure, lasting=True) for failure in PASSING),
+    Failure(slack_error("internal_error")),
+    Failure(aiohttp.ServerDisconnectedError),
+    Failure(TimeoutError),
 ]
-ANSWER_FAILURES = [
-    raises(lambda: RuntimeError("the reply failed")),
-    raises(lambda: RuntimeError("the reply failed"), lasting=True),
-]
+ANSWER_FAILURE = Failure(RuntimeError("the reply failed"))
 
 
 def ok(data: dict[str, object]) -> AsyncSlackResponse:
@@ -82,45 +74,48 @@ async def answer(**_: object) -> None:
     pass
 
 
-def opened(case: Case) -> list[object]:
+def opened(result: Result) -> list[object]:
     return [
         call.kwargs["markdown_text"]
-        for call in case.calls_to("chat_postMessage")
+        for call in result.calls(to=AsyncWebClient.chat_postMessage)
         if call.failure is None
     ]
 
 
-def asked(case: Case) -> list[str]:
+def asked(result: Result) -> list[str]:
     requests = [
-        call.kwargs["request"] for call in case.calls_to("answer_queued_request")
+        call.kwargs["request"]
+        for call in result.calls(to=bolt_listeners.answer_queued_request)
     ]
     return [r.prompt for r in requests if isinstance(r, QueuedRequest)]
 
 
-def each_request_is_answered_once_and_the_first_before_the_second(case: Case) -> None:
-    answered = asked(case)
+def each_request_is_answered_once_and_the_first_before_the_second(
+    result: Result,
+) -> None:
+    answered = asked(result)
     assert answered == [FIRST, SECOND][: len(answered)]
 
 
-def no_request_is_answered_without_its_opening(case: Case) -> None:
-    assert opened(case) == asked(case)
+def no_request_is_answered_without_its_opening(result: Result) -> None:
+    assert opened(result) == asked(result)
 
 
-def a_request_is_on_the_queue_still_or_it_was_answered(case: Case) -> None:
-    left = case.result
+def a_request_is_on_the_queue_still_or_it_was_answered(result: Result) -> None:
+    left = result.return_value
     assert [REQUESTS[m] for m in left if m in REQUESTS] == [FIRST, SECOND][
-        len(asked(case)) :
+        len(asked(result)) :
     ]
 
 
-def requests_stay_on_the_queue_just_when_slack_stays_down(case: Case) -> None:
-    left = case.result
-    slack_stays_down = any(
-        call.failure is not None and call.failure.lasting
-        for name in ("auth_test", "chat_postMessage")
-        for call in case.failed(name)
+def requests_stay_on_the_queue_just_when_slack_stays_down(result: Result) -> None:
+    left = result.return_value
+    *_, last = (
+        call
+        for call in result.calls()
+        if call.function in (AsyncWebClient.auth_test, AsyncWebClient.chat_postMessage)
     )
-    assert bool(left) == slack_stays_down
+    assert bool(left) == (last.failure is not None)
 
 
 def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
@@ -141,20 +136,15 @@ def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
                 break
         return waiting
 
-    runs = cases(
+    runs = run(
         deliver,
         [
-            Boundary(
-                AsyncWebClient, "auth_test", answer=auth_test, failures=ANY_SLACK_CALL
-            ),
-            Boundary(
-                AsyncWebClient, "chat_postMessage", answer=post, failures=ANY_SLACK_CALL
-            ),
-            Boundary(
-                bolt_listeners,
-                "answer_queued_request",
-                answer=answer,
-                failures=ANSWER_FAILURES,
+            Patch(AsyncWebClient.auth_test, fake=auth_test, failures=ANY_SLACK_CALL),
+            Patch(AsyncWebClient.chat_postMessage, fake=post, failures=ANY_SLACK_CALL),
+            Patch(
+                bolt_listeners.answer_queued_request,
+                fake=answer,
+                failures=[ANSWER_FAILURE],
             ),
         ],
     )

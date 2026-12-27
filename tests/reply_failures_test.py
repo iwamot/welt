@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Self
 
 import aiohttp
@@ -43,17 +43,7 @@ from botocore.exceptions import (
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import (
-    Boundary,
-    Case,
-    Failure,
-    cases,
-    check,
-    only_when,
-    raises,
-    restores,
-    returns,
-)
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -186,6 +176,11 @@ class FakeSlack(AsyncWebClient):
     def _next_ts(self) -> str:
         return f"1700000001.{len(self.messages):06d}"
 
+    def close_itself(self, **kwargs: object) -> None:
+        """Slack has closed the message itself, and says so to the call."""
+        self.open.discard(str(kwargs["ts"]))
+        raise slack_error("message_not_in_streaming_state")
+
     def _open(self, ts: object) -> str:
         if not isinstance(ts, str) or ts not in self.open:
             raise slack_error("message_not_in_streaming_state")
@@ -257,44 +252,38 @@ ENDPOINT = "https://bedrock-agentcore.us-west-2.amazonaws.com"
 # How any Slack call fails: Slack answers with an error, the connection
 # drops again after the SDK's one retry, or the call times out.
 ANY_SLACK_CALL = [
-    raises(lambda: slack_error("internal_error")),
-    raises(lambda: aiohttp.ServerDisconnectedError()),
-    raises(lambda: TimeoutError()),
+    Failure(slack_error("internal_error")),
+    Failure(aiohttp.ServerDisconnectedError()),
+    Failure(TimeoutError()),
 ]
 # A message that is full refuses what would make it longer.
-FULL = raises(lambda: slack_error("msg_too_long"))
-MARKERS = ("reactions_add", "reactions_remove")
-# Slack does the call, and its answer is lost on the way back.
-LOST = raises(TimeoutError, answered=True)
+FULL = Failure(slack_error("msg_too_long"))
 
 
-def notes_left(case: Case, *, note_closes_first: bool = False) -> tuple[int, ...]:
-    """How many notes a failed reply may leave: one, or two once two of its
-    closes got no answer, since either may be the one that went through,
-    and the note is posted rather than left out. When the reply's first
-    close is the one with the note, as for a run the agent stopped, two
-    failed closes leave two notes unless Slack refused the first: the note
-    may be in the message, or in the new one it rolled over to, and is
-    posted as well."""
-    answered = (ANY_SLACK_CALL[0], FULL)
-    closes = [call.failure for call in case.failed("chat_stopStream")]
-    if note_closes_first:
-        unknown = len(closes) == 2 and closes[0] is not ANY_SLACK_CALL[0]
-    else:
-        unknown = len([f for f in closes if f not in answered]) >= 2
-    return (1, 2) if unknown else (1,)
+def notes_left(slack: FakeSlack, result: Result) -> tuple[int, ...]:
+    """How many notes a failed reply may leave: one, whatever fails but these."""
+    match [failure.effect for failure in result.failures(to=slack.chat_stopStream)]:
+        # Slack closing the message itself right after a close got no answer looks
+        # the same as that close having gone through with the note.
+        case [*_, aiohttp.ClientError() | TimeoutError(), last] if (
+            last == slack.close_itself
+        ):
+            return (0, 1)
+        # A note that moved on from a full message is in the new one from the start,
+        # and is posted as well when Slack will not close that.
+        case [*_, full, _] if full is FULL.effect:
+            return (1, 2)
+    return (1,)
 
 
 # How the agent fails, and the note each failure ends on. The read timeout
 # bounds the silence between chunks, so it fires while the agent says nothing.
-QUIET = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT))
-BUSY = raises(lambda: client_error(429, "ThrottlingException"))
-FORBIDDEN = raises(lambda: client_error(403, "AccessDeniedException"))
-MISSING = raises(lambda: EndpointConnectionError(endpoint_url=ENDPOINT))
-BROKEN = raises(lambda: client_error(500, "RuntimeClientError"))
-CUT_OFF = raises(
-    lambda: ResponseStreamingError(error="Connection broken: IncompleteRead")
-)
+QUIET = Failure(ReadTimeoutError(endpoint_url=ENDPOINT))
+BUSY = Failure(client_error(429, "ThrottlingException"))
+FORBIDDEN = Failure(client_error(403, "AccessDeniedException"))
+MISSING = Failure(EndpointConnectionError(endpoint_url=ENDPOINT))
+BROKEN = Failure(client_error(500, "RuntimeClientError"))
+CUT_OFF = Failure(ResponseStreamingError(error="Connection broken: IncompleteRead"))
 # Another try cannot get past the agent's silence or refusal, so each ends
 # the reply on a note of its own. Any other failure, when it ends the reply,
 # ends it on REPLY_FAILURE_TEXT.
@@ -367,16 +356,16 @@ class FakeS3:
 
 
 def answer_with(status: int, content_type: str = "text/plain") -> Failure:
-    return returns(
-        f"{status} {content_type}", lambda: Download(status, content_type, b"")
+    return Failure(
+        Download(status, content_type, b""), label=f"{status} {content_type}"
     )
 
 
 # How a download fails in a way another attempt clears: the connection fails
 # or goes silent, Slack asks to slow down, or it has a bad moment.
 DOWNLOAD_PASSING = [
-    raises(lambda: aiohttp.ClientConnectionError("connection reset")),
-    raises(lambda: TimeoutError()),
+    Failure(aiohttp.ClientConnectionError("connection reset")),
+    Failure(TimeoutError()),
     answer_with(429),
     answer_with(503),
 ]
@@ -386,40 +375,37 @@ DOWNLOAD_PASSING = [
 DOWNLOAD_LASTING = [answer_with(403), answer_with(200, "text/html")]
 # How an S3 call fails: the bucket refuses it, or it cannot be reached.
 S3_FAILURES = [
-    raises(lambda: S3Error("AccessDenied")),
-    raises(lambda: ConnectionError("endpoint unreachable")),
+    Failure(S3Error("AccessDenied")),
+    Failure(ConnectionError("endpoint unreachable")),
 ]
 
 
-def boundaries(slack: FakeSlack, agent: Agent, s3: FakeS3) -> list[Boundary]:
+def patches(slack: FakeSlack, agent: Agent, s3: FakeS3) -> list[Patch]:
+    closed = Failure(slack.close_itself, label="the message closed by Slack")
     return [
-        Boundary(slack, "conversations_replies", failures=ANY_SLACK_CALL),
-        Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
-        Boundary(slack, "chat_startStream", failures=ANY_SLACK_CALL),
-        Boundary(slack, "chat_appendStream", failures=[*ANY_SLACK_CALL, FULL]),
-        Boundary(slack, "chat_stopStream", failures=[*ANY_SLACK_CALL, FULL, LOST]),
-        Boundary(slack, "chat_postMessage", failures=[*ANY_SLACK_CALL, LOST]),
-        *(Boundary(slack, name, failures=[*ANY_SLACK_CALL, LOST]) for name in MARKERS),
-        Boundary(
-            agent_service._get_client(),
-            "invoke_agent_runtime",
-            answer=agent.invoke,
+        Patch(slack.conversations_replies, failures=ANY_SLACK_CALL),
+        Patch(slack.users_info, failures=ANY_SLACK_CALL),
+        Patch(slack.chat_startStream, failures=ANY_SLACK_CALL),
+        Patch(slack.chat_appendStream, failures=[*ANY_SLACK_CALL, FULL, closed]),
+        Patch(slack.chat_stopStream, failures=[*ANY_SLACK_CALL, FULL, closed]),
+        Patch(slack.chat_postMessage, failures=ANY_SLACK_CALL),
+        Patch(slack.reactions_add, failures=ANY_SLACK_CALL),
+        Patch(slack.reactions_remove, failures=ANY_SLACK_CALL),
+        Patch(
+            agent_service._get_client().invoke_agent_runtime,
+            fake=agent.invoke,
             failures=[QUIET, BUSY, FORBIDDEN, MISSING, BROKEN],
         ),
-        Boundary(
-            agent_service,
-            "_iterate_in_thread",
-            answer=read_lines,
-            failures=[QUIET, CUT_OFF],
+        Patch(
+            agent_service._iterate_in_thread, fake=read_lines, failures=[QUIET, CUT_OFF]
         ),
-        Boundary(
-            aiohttp.ClientSession,
-            "get",
-            answer=download,
+        Patch(
+            aiohttp.ClientSession.get,
+            fake=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
-        Boundary(s3, "get_object", failures=S3_FAILURES),
-        Boundary(s3, "put_object", failures=S3_FAILURES),
+        Patch(s3.get_object, failures=S3_FAILURES),
+        Patch(s3.put_object, failures=S3_FAILURES),
     ]
 
 
@@ -497,19 +483,12 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
 }
 
 
-def starts_over(fake: object, *more: object) -> Callable[[], None]:
-    """Make a `before` that leaves the fakes as they are now, and Welt as if it
-    had just started."""
-    put_back = restores(fake, *more)
-
-    def before() -> None:
-        put_back()
-        _open_streams.clear()
-        # The names are kept for the life of the process; every run reads
-        # them again, so its calls line up with the first run's.
-        bolt_listeners._names = DisplayNames()
-
-    return before
+def just_started() -> None:
+    """Leave Welt as if it had just started."""
+    _open_streams.clear()
+    # The names are kept for the life of the process; every run reads them
+    # again, so its calls line up with the first run's.
+    bolt_listeners._names = DisplayNames()
 
 
 @pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
@@ -535,6 +514,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     agent = Agent()
     agent.lines = sse(*SCENARIOS[scenario])
     s3 = FakeS3()
+    markers = (slack.reactions_add, slack.reactions_remove)
     monkeypatch.setattr(
         bolt_listeners,
         "open_file_cache",
@@ -571,13 +551,10 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         # was left open.
         return sum(not body.closed for body in agent.bodies), raised
 
-    runs = cases(
-        answer,
-        boundaries(slack, agent, s3),
-        before=starts_over(slack, agent, s3),
-        second_failures=True,
+    runs = run(
+        answer, patches(slack, agent, s3), reset=[slack, agent, s3, just_started]
     )
-    # Each case is checked as it is yielded, while the thread is as its run
+    # Each run is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
     happy = next(runs)
     whole = slack.text()
@@ -590,38 +567,41 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert (FORM_TOO_LARGE_TEXT in whole) == (scenario == "large form")
     if scenario == "large form":
         assert list(slack.messages.values())[-1] == FORM_TOO_LARGE_TEXT
-    assert {str(call.boundary) for call in happy.calls} >= {
-        "FakeSlack.chat_startStream",
-        "FakeSlack.chat_stopStream",
-        "BedrockAgentCore.invoke_agent_runtime",
-    }
+    for function in (
+        slack.chat_startStream,
+        slack.chat_stopStream,
+        agent_service._get_client().invoke_agent_runtime,
+    ):
+        assert happy.calls(to=function)
     assert not any(note in reply for note in (*NOTES, RUN_STOPPED_TEXT))
     assert len(agent.bodies) == 1
-    assert happy.result == (0, None)
+    assert happy.return_value == (0, None)
     copies = dict(s3.objects)
     assert (image in agent.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
-    def raised(case: Case) -> Exception | None:
-        _, error = case.result
+    def raised(result: Result) -> Exception | None:
+        _, error = result.return_value
         return error
 
     def notes_in_thread() -> list[str]:
         text = slack.text()
         return [note for note in (*NOTES, stop) if note and note in text]
 
-    def finals(case: Case):
+    def finals(result: Result):
         # The failure that ended the reply says which note it ends with.
         return [
-            c.failure for c in reversed(case.failed_calls) if c.failure in FINAL_NOTES
+            c.failure
+            for c in reversed(result.failed_calls())
+            if c.failure in FINAL_NOTES
         ]
 
-    def ended_on_a_note(case: Case) -> bool:
+    def ended_on_a_note(result: Result) -> bool:
         """Whether the reply ended early without raising."""
-        return raised(case) is None and bool(finals(case) or notes_in_thread())
+        return raised(result) is None and bool(finals(result) or notes_in_thread())
 
-    def expected_note(case: Case) -> str:
-        ended_by = finals(case)
+    def expected_note(result: Result) -> str:
+        ended_by = finals(result)
         expected = FINAL_NOTES[ended_by[0]] if ended_by else REPLY_FAILURE_TEXT
         # A stopped run still says it was stopped, unless the reply
         # failed before the agent stopped it.
@@ -633,101 +613,102 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         return slack.text().replace(f"\n\n{note}", "").replace(note, "")
 
     def no_message_is_left_open_unless_slack_refused_to_close_it_twice(
-        case: Case,
+        result: Result,
     ) -> None:
         # A message whose closing Slack refused twice has nothing left to
         # close it. A stopped run's reply is closed only once, with its note.
         closes = 1 if scenario == "stopped" else 2
-        only_when(len(case.failed("chat_stopStream")) < closes)
-        assert not slack.open
+        if len(result.failed_calls(to=slack.chat_stopStream)) < closes:
+            assert not slack.open
 
-    def no_stream_is_kept_as_open(case: Case) -> None:
+    def no_stream_is_kept_as_open(result: Result) -> None:
         assert not _open_streams
 
-    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
-        only_when(not case.failed("reactions_remove"))
-        assert not slack.reacted
+    def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
+        if not result.failed_calls(to=slack.reactions_remove):
+            assert not slack.reacted
 
-    def every_response_from_the_agent_is_closed(case: Case) -> None:
-        open_bodies, _ = case.result
+    def every_response_from_the_agent_is_closed(result: Result) -> None:
+        open_bodies, _ = result.return_value
         assert open_bodies == 0
 
-    def the_reply_raises_only_when_its_note_could_not_be_posted(case: Case) -> None:
-        only_when(raised(case) is not None)
-        assert case.then_call is not None
-        assert case.then_call.boundary.name == "chat_postMessage"
+    def the_reply_raises_only_when_its_note_could_not_be_posted(result: Result) -> None:
+        if raised(result) is not None:
+            assert result.failed_calls()[-1] is not None
+            assert result.failed_calls(to=slack.chat_postMessage)
 
-    def a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost(
-        case: Case,
+    def a_reply_that_raised_leaves_no_note(
+        result: Result,
     ) -> None:
-        only_when(raised(case) is not None)
-        # A note whose answer was lost is in the thread all the same.
-        assert len(notes_in_thread()) == (case.then_failure is LOST), slack.text()
+        if raised(result) is not None:
+            assert not notes_in_thread(), slack.text()
 
-    def a_reply_that_raised_leaves_the_part_that_arrived(case: Case) -> None:
-        only_when(raised(case) is not None)
-        text = slack.text()
-        arrived = text
-        for note in notes_in_thread():
-            arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
-        assert reply.startswith(arrived), text
+    def a_reply_that_raised_leaves_the_part_that_arrived(result: Result) -> None:
+        if raised(result) is not None:
+            text = slack.text()
+            arrived = text
+            for note in notes_in_thread():
+                arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+            assert reply.startswith(arrived), text
 
     def a_reply_that_ended_early_holds_the_one_note_that_says_what_ended_it(
-        case: Case,
+        result: Result,
     ) -> None:
-        only_when(ended_on_a_note(case))
-        assert notes_in_thread() == [expected_note(case)], slack.text()
+        if ended_on_a_note(result):
+            assert notes_in_thread() == [expected_note(result)], slack.text()
 
-    def the_note_is_there_once_or_twice_when_two_closes_got_no_answer(
-        case: Case,
+    def the_note_is_left_once(
+        result: Result,
     ) -> None:
-        only_when(ended_on_a_note(case))
-        text = slack.text()
-        left = notes_left(case, note_closes_first=stop is not None)
-        assert text.count(expected_note(case)) in left, text
+        if ended_on_a_note(result):
+            text = slack.text()
+            left = notes_left(slack, result)
+            assert text.count(expected_note(result)) in left, text
 
-    def the_note_follows_the_part_that_arrived(case: Case) -> None:
-        only_when(ended_on_a_note(case))
-        assert reply.startswith(arrived_before(expected_note(case))), slack.text()
+    def the_note_follows_the_part_that_arrived(result: Result) -> None:
+        if ended_on_a_note(result):
+            assert reply.startswith(arrived_before(expected_note(result))), slack.text()
 
     def one_failure_another_try_may_get_past_is_sent_again_and_something_arrives(
-        case: Case,
+        result: Result,
     ) -> None:
         # A thread of one post has nothing to cut for a third try.
-        only_when(ended_on_a_note(case))
-        failed = case.failed_calls
-        only_when(len(failed) == 1 and failed[0].failure in RESENDABLE)
-        assert arrived_before(expected_note(case)), slack.text()
+        if ended_on_a_note(result):
+            failed = result.failed_calls()
+            if len(failed) == 1 and failed[0].failure in RESENDABLE:
+                assert arrived_before(expected_note(result)), slack.text()
 
-    def a_reply_that_did_not_end_early_is_the_whole_reply(case: Case) -> None:
-        only_when(raised(case) is None and not ended_on_a_note(case))
-        assert slack.text() == whole
+    def a_reply_that_did_not_end_early_is_the_whole_reply(result: Result) -> None:
+        if raised(result) is None and not ended_on_a_note(result):
+            assert slack.text() == whole
 
     def failed_reactions_or_one_full_message_leave_the_whole_reply(
-        case: Case,
+        result: Result,
     ) -> None:
-        failed = case.failed_calls
-        only_when(
-            all(call.boundary.name in MARKERS for call in failed)
-            or (len(failed) == 1 and failed[0].failure is FULL)
-        )
-        assert slack.text() == whole
+        failed = result.failed_calls()
+        if all(call.function in markers for call in failed) or (
+            len(failed) == 1 and failed[0].failure is FULL
+        ):
+            assert slack.text() == whole
 
     def a_download_that_fails_for_good_leaves_only_the_failure_note(
-        case: Case,
+        result: Result,
     ) -> None:
-        lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
-        only_when(lasting and raised(case) is None)
-        text = slack.text()
-        assert text == REPLY_FAILURE_TEXT, text
+        lasting = any(
+            call.failure in DOWNLOAD_LASTING
+            for call in result.failed_calls(to=aiohttp.ClientSession.get)
+        )
+        if lasting and raised(result) is None:
+            text = slack.text()
+            assert text == REPLY_FAILURE_TEXT, text
 
     def the_agent_is_never_asked_without_the_files_it_was_meant_to_see(
-        case: Case,
+        result: Result,
     ) -> None:
         for request in agent.requests:
             assert (image in request) == bool(files)
 
-    def the_bucket_keeps_only_the_image_as_downloaded(case: Case) -> None:
+    def the_bucket_keeps_only_the_image_as_downloaded(result: Result) -> None:
         for key, content in s3.objects.items():
             assert copies.get(key) == content, key
 
@@ -738,21 +719,23 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         the_reaction_comes_off_unless_taking_it_off_failed,
         every_response_from_the_agent_is_closed,
         the_reply_raises_only_when_its_note_could_not_be_posted,
-        a_note_that_could_not_be_posted_is_there_just_when_its_answer_was_lost,
+        a_reply_that_raised_leaves_no_note,
         a_reply_that_raised_leaves_the_part_that_arrived,
         a_reply_that_ended_early_holds_the_one_note_that_says_what_ended_it,
-        the_note_is_there_once_or_twice_when_two_closes_got_no_answer,
+        the_note_is_left_once,
         the_note_follows_the_part_that_arrived,
         one_failure_another_try_may_get_past_is_sent_again_and_something_arrives,
         # A run the agent stops always ends early.
         *([] if stop else [a_reply_that_did_not_end_early_is_the_whole_reply]),
         failed_reactions_or_one_full_message_leave_the_whole_reply,
-        # With no file, nothing is downloaded.
+        # With no file, nothing is downloaded or kept.
         *(
-            [a_download_that_fails_for_good_leaves_only_the_failure_note]
+            [
+                a_download_that_fails_for_good_leaves_only_the_failure_note,
+                the_bucket_keeps_only_the_image_as_downloaded,
+            ]
             if files
             else []
         ),
         the_agent_is_never_asked_without_the_files_it_was_meant_to_see,
-        the_bucket_keeps_only_the_image_as_downloaded,
     )

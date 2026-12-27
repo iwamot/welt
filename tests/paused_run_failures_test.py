@@ -17,7 +17,7 @@ failed, and the agent is not asked again.
 from __future__ import annotations
 
 import pytest
-from footfault import Boundary, Case, cases, check, only_when
+from footfault import Patch, Result, check, run
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -42,9 +42,9 @@ from tests.reply_failures_test import (
     Agent,
     FakeS3,
     FakeSlack,
+    just_started,
     read_lines,
     sse,
-    starts_over,
     text_message,
 )
 
@@ -162,21 +162,15 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
             client=slack,
         )
 
-    boundaries = [
-        Boundary(s3, "put_object", failures=S3_FAILURES),
-        Boundary(s3, "get_object", failures=S3_FAILURES),
-        Boundary(
-            agent_service._get_client(), "invoke_agent_runtime", answer=agent.invoke
-        ),
-        Boundary(agent_service, "_iterate_in_thread", answer=read_lines),
+    patches = [
+        Patch(s3.put_object, failures=S3_FAILURES),
+        Patch(s3.get_object, failures=S3_FAILURES),
+        Patch(agent_service._get_client().invoke_agent_runtime, fake=agent.invoke),
+        Patch(agent_service._iterate_in_thread, fake=read_lines),
     ]
-    runs = cases(
-        ask_then_approve,
-        boundaries,
-        before=starts_over(slack, agent, s3),
-    )
+    runs = run(ask_then_approve, patches, reset=[slack, agent, s3, just_started])
     happy = next(runs)
-    assert happy.result is None
+    assert happy.return_value is None
     asked = slack.messages[str(slack.asked["ts"])]
     assert PAUSED_RUN_TOO_LARGE_TEXT not in asked
     assert RESUME_FAILURE_TEXT not in asked
@@ -191,37 +185,35 @@ def test_a_failed_bucket_call_leaves_the_question_asked_and_a_resume_or_a_note(
     assert LARGE in resumed
     assert "Written." in slack.text()
 
-    def failed(case: Case[None]) -> str:
-        [name] = [call.boundary.name for call in case.failed_calls]
-        return name
-
     def the_question() -> str:
         return slack.messages[str(slack.asked["ts"])]
 
-    def every_preview_says_what_its_message_shows(case: Case[None]):
+    def every_preview_says_what_its_message_shows(result: Result[None]):
         assert slack.previews_say_the_same()
 
-    def asking_and_approving_raise_nothing(case: Case[None]):
-        assert case.result is None
+    def asking_and_approving_raise_nothing(result: Result[None]):
+        assert result.return_value is None
 
-    def the_question_is_asked_all_the_same(case: Case[None]):
+    def the_question_is_asked_all_the_same(result: Result[None]):
         assert slack.asked
 
     # Asked all the same, saying so; the agent goes on without it.
-    def a_run_that_could_not_be_kept_is_said_so_and_resumed_without(case: Case[None]):
-        only_when(failed(case) == "put_object")
-        assert PAUSED_RUN_TOO_LARGE_TEXT in the_question()
-        [_, resumed] = agent.requests
-        assert LARGE not in resumed
-        assert "Written." in slack.text()
+    def a_run_that_could_not_be_kept_is_said_so_and_resumed_without(
+        result: Result[None],
+    ):
+        if result.failed_calls(to=s3.put_object):
+            assert PAUSED_RUN_TOO_LARGE_TEXT in the_question()
+            [_, resumed] = agent.requests
+            assert LARGE not in resumed
+            assert "Written." in slack.text()
 
     # The run could not be read back: the resume stops there.
-    def a_run_that_could_not_be_read_back_stops_the_resume(case: Case[None]):
-        only_when(failed(case) != "put_object")
-        assert PAUSED_RUN_TOO_LARGE_TEXT not in the_question()
-        assert RESUME_FAILURE_TEXT in the_question()
-        assert len(agent.requests) == 1
-        assert "Written." not in slack.text()
+    def a_run_that_could_not_be_read_back_stops_the_resume(result: Result[None]):
+        if not result.failed_calls(to=s3.put_object):
+            assert PAUSED_RUN_TOO_LARGE_TEXT not in the_question()
+            assert RESUME_FAILURE_TEXT in the_question()
+            assert len(agent.requests) == 1
+            assert "Written." not in slack.text()
 
     checked = check(
         runs,
