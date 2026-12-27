@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from copy import deepcopy
 from itertools import pairwise, product
 
@@ -30,52 +31,42 @@ def test_file_events_restore_the_original_name_and_every_byte():
         assert file == before
 
 
-# --- parse_sse_data_line -----------------------------------------------------
+def test_only_a_data_line_with_a_json_object_is_an_event():
+    objects = ({}, {"type": "X"}, {"data": "data: 日本", "n": [1, None]})
+    others = (123, "data", ["a", {"b": 1}], None, True)
+    for value, spacing, ending in product(
+        (*objects, *others), ("", " ", "   "), ("", "\n", "\r\n")
+    ):
+        for text in (json.dumps(value), json.dumps(value, ensure_ascii=False)):
+            expected = value if isinstance(value, dict) else None
+            assert parse_sse_data_line(f"data:{spacing}{text}{ending}") == expected
+            # Neither a comment, another field, nor JSON alone is an event.
+            for start in (":", ": ", "event: ", "id: ", "", "x data: "):
+                assert parse_sse_data_line(f"{start}{text}{ending}") is None
+        for broken in ("", "   ", "{not json", "{", "{'a': 1}", "{} {}"):
+            assert parse_sse_data_line(f"data:{spacing}{broken}{ending}") is None
 
 
-def test_sse_line_ignores_non_data_lines():
-    assert parse_sse_data_line(": keep-alive comment") is None
-    assert parse_sse_data_line("") is None
-    assert parse_sse_data_line("event: message") is None
-
-
-def test_sse_line_ignores_empty_data_payload():
-    assert parse_sse_data_line("data:") is None
-    assert parse_sse_data_line("data:   ") is None
-
-
-def test_sse_line_ignores_malformed_json():
-    assert parse_sse_data_line("data: {not json") is None
-
-
-def test_sse_line_ignores_non_object_json():
-    assert parse_sse_data_line("data: 123") is None
-    assert parse_sse_data_line('data: ["a", "b"]') is None
-
-
-# --- parse_file_output -------------------------------------------------------
-
-
-def test_file_event_with_missing_name_is_ignored():
-    encoded = base64.b64encode(b"data").decode("ascii")
-
-    assert parse_file_output({"bytes": encoded}) is None
-    assert parse_file_output({"name": "", "bytes": encoded}) is None
-    assert parse_file_output({"name": 1, "bytes": encoded}) is None
-
-
-def test_file_event_with_missing_or_malformed_bytes_is_ignored():
-    assert parse_file_output({"name": "image.png"}) is None
-    assert parse_file_output({"name": "image.png", "bytes": b"raw"}) is None
-    assert parse_file_output({"name": "image.png", "bytes": "not base64!"}) is None
-
-
-def test_file_event_carrying_no_bytes_reaches_the_renderer_empty():
-    # cobito's ReplyRenderer skips it with a warning, since Slack refuses an
-    # empty upload.
-    assert parse_file_output({"name": "empty.txt", "bytes": ""}) == FileOutput(
-        name="empty.txt", data=b""
-    )
+def test_a_file_event_without_a_name_or_base64_is_ignored():
+    names = ("image.png", "日本語.txt", "", 1, None)
+    contents = ("ZGF0YQ==", "", "not base64!", "ZGF0YQ", "ZGF0\nYQ==", b"raw", 1, None)
+    decoded = {"ZGF0YQ==": b"data", "": b""}
+    for name, content in product(names, contents):
+        for file in (
+            {"name": name, "bytes": content},
+            # What is missing is as good as what is null.
+            {
+                key: value
+                for key, value in (("name", name), ("bytes", content))
+                if value is not None
+            },
+        ):
+            result = parse_file_output(file)
+            if isinstance(name, str) and name and content in decoded:
+                # A file of no bytes is left to the renderer, which skips it.
+                assert result == FileOutput(name=name, data=decoded[content])
+            else:
+                assert result is None
 
 
 def _cut(data: bytes, points: tuple[int, ...]) -> list[bytes]:

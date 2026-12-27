@@ -1,342 +1,245 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Mapping
+from dataclasses import replace
+from itertools import combinations, product
+
 import pytest
 
-from app.env import apply_slack_secret, load_env, require_env
-
-_RUNTIME_ARN = (
-    "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
+from app.env import (
+    SLACK_SECRET_KEYS,
+    Env,
+    apply_slack_secret,
+    load_env,
+    require_env,
 )
 
-_REQUIRED = {
-    "AGENT_ARN": _RUNTIME_ARN,
-    "SLACK_BOT_TOKEN": "xoxb-test",
+RUNTIME_ARN = (
+    "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my_agent-abcdefghij"
+)
+HARNESS_ARN = (
+    "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/MyHarness-XyZ1234567"
+)
+AGENT_URL = "https://abcdefghij.example.lambda-web.us-east-1.on.aws"
+QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/welt.fifo"
+GATEWAY_URL = (
+    "https://my-gateway-abcdefghij.gateway.bedrock-agentcore.us-west-2"
+    ".amazonaws.com/agent"
+)
+# What Welt starts with when nothing but the token is set.
+TOKEN = {"SLACK_BOT_TOKEN": "xoxb-test"}
+DEFAULTS = Env(
+    agent_arn=None,
+    agent_region=None,
+    agent_qualifier=None,
+    agent_url=None,
+    agent_sigv4=None,
+    slack_bot_token=TOKEN["SLACK_BOT_TOKEN"],
+    log_level="INFO",
+    deps_log_level="INFO",
+    slack_stream_buffer_size=256,
+    file_input_modalities=(),
+    sqs_queue_url=None,
+    paused_run_bucket=None,
+    file_bucket=None,
+    boot_warnings=(),
+)
+# Where the agent is, by settings that say so.
+AGENTS: list[tuple[dict[str, str], dict[str, str]]] = [
+    ({}, {}),
+    ({"AGENT_ARN": RUNTIME_ARN}, {"agent_arn": RUNTIME_ARN}),
+    ({"AGENT_URL": AGENT_URL}, {"agent_url": AGENT_URL}),
+]
+# Settings read on their own: what sets each, and to what.
+SETTINGS: dict[str, dict[str, object]] = {
+    "LOG_LEVEL": {
+        name: name for name in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+    },
+    "DEPS_LOG_LEVEL": {"DEBUG": "DEBUG", "WARNING": "WARNING"},
+    "SLACK_STREAM_BUFFER_SIZE": {"1": 1, "1024": 1024},
+    "FILE_INPUT_MODALITIES": {
+        "image": ("image",),
+        "image,document": ("image", "document"),
+    },
+    "SQS_QUEUE_URL": {QUEUE_URL: QUEUE_URL},
+    "PAUSED_RUN_BUCKET": {"runs": "runs"},
+    "FILE_BUCKET": {"files": "files"},
+}
+# What each setting does not take, and what the refusal says of it.
+REFUSED: dict[str, tuple[tuple[str, ...], str]] = {
+    "AGENT_ARN": (("runtime/my_agent-abcdefghij", "arn"), "must be a full"),
+    "LOG_LEVEL": (("INF0", "debug", "10"), "must be a logging level"),
+    "DEPS_LOG_LEVEL": (("INF0", "info"), "must be a logging level"),
+    "SLACK_STREAM_BUFFER_SIZE": (("many", "1.5", "0", "-1"), "must be a"),
+    "SQS_QUEUE_URL": (
+        ("<queue-url>", "welt.fifo", "arn:aws:sqs:ap-northeast-1:123456789012:q.fifo"),
+        "",
+    ),
+}
+# Settings of earlier releases: what still means what Welt does, and what
+# does not any more.
+REMOVED: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "AGENT_GATEWAY_URL": (("",), (GATEWAY_URL,)),
+    "AGENT_PROTOCOL": (("", "ag-ui"), ("welt-io", "AG-UI")),
+    "AGENT_MANAGES_HISTORY": (("", "false", "False"), ("true", "yes")),
 }
 
 
-def test_required_variables_and_defaults():
-    result = load_env(_REQUIRED)
-
-    assert result.agent_arn == _RUNTIME_ARN
-    assert result.agent_region == "us-west-2"
-    assert result.agent_qualifier is None
-    assert result.slack_bot_token == _REQUIRED["SLACK_BOT_TOKEN"]
-    assert result.log_level == "INFO"
-    assert result.deps_log_level == "INFO"
-    assert result.slack_stream_buffer_size == 256
-    assert result.file_input_modalities == ()
-    assert result.agent_url is None
-    assert result.agent_sigv4 is None
-    assert result.sqs_queue_url is None
-    assert result.paused_run_bucket is None
-    assert result.boot_warnings == ()
-
-
-def test_overrides_are_applied():
-    result = load_env(
-        {
-            **_REQUIRED,
-            "LOG_LEVEL": "DEBUG",
-            "DEPS_LOG_LEVEL": "WARNING",
-            "SLACK_STREAM_BUFFER_SIZE": "1024",
-            "FILE_INPUT_MODALITIES": "image,document",
-        }
-    )
-
-    assert result.log_level == "DEBUG"
-    assert result.deps_log_level == "WARNING"
-    assert result.slack_stream_buffer_size == 1024
-    assert result.file_input_modalities == ("image", "document")
-
-
-def test_missing_bot_token_is_rejected():
-    with pytest.raises(ValueError, match="SLACK_BOT_TOKEN must be set"):
-        load_env({"AGENT_ARN": _RUNTIME_ARN})
-
-
-@pytest.mark.parametrize("environ", [{}, {"AGENT_ARN": ""}])
-def test_unset_agent_arn_is_local_mode(environ: dict[str, str]):
-    result = load_env({"SLACK_BOT_TOKEN": "xoxb-test", **environ})
-
-    assert result.agent_arn is None
-    assert result.agent_region is None
-    assert result.boot_warnings == ()
-
-
-def test_require_env_returns_the_value():
-    assert require_env({"SLACK_APP_TOKEN": "xapp-test"}, "SLACK_APP_TOKEN") == (
-        "xapp-test"
-    )
-
-
-@pytest.mark.parametrize("environ", [{}, {"SLACK_SIGNING_SECRET": ""}])
-def test_require_env_rejects_missing_or_empty_values(environ: dict[str, str]):
-    with pytest.raises(ValueError, match="SLACK_SIGNING_SECRET must be set"):
-        require_env(environ, "SLACK_SIGNING_SECRET")
-
-
-def test_local_mode_keeps_file_input():
-    result = load_env(
-        {"SLACK_BOT_TOKEN": "xoxb-test", "FILE_INPUT_MODALITIES": "image"}
-    )
-
-    assert result.file_input_modalities == ("image",)
-    assert result.boot_warnings == ()
-
-
-@pytest.mark.parametrize(
-    "arn",
-    [
-        "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/MyHarness-XyZ1234567",
-        "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/MyHarness-XyZ1234567/harness-endpoint/prod",
-    ],
-)
-def test_a_harness_arn_stops_at_startup(arn: str):
-    with pytest.raises(ValueError, match="AGENT_ARN is a harness ARN"):
-        load_env({**_REQUIRED, "AGENT_ARN": arn})
-
-
-def test_runtime_endpoint_arn_becomes_runtime_arn_and_qualifier():
-    arn = f"{_RUNTIME_ARN}/runtime-endpoint/prod"
-
-    result = load_env({**_REQUIRED, "AGENT_ARN": arn})
-
-    assert result.agent_arn == _RUNTIME_ARN
-    assert result.agent_qualifier == "prod"
-    assert result.agent_region == "us-west-2"
-    assert result.boot_warnings == ()
-
-
-def test_arn_without_region_is_rejected():
-    environ = {**_REQUIRED, "AGENT_ARN": "runtime/my_agent-abcdefghij"}
-
-    with pytest.raises(ValueError, match="AGENT_ARN must be a full"):
+def refusal(environ: Mapping[str, str]) -> str:
+    """What the refusal to start with these settings says."""
+    with pytest.raises(ValueError) as refused:
         load_env(environ)
+    return str(refused.value)
 
 
-def test_non_integer_buffer_size_is_rejected():
-    with pytest.raises(ValueError, match="SLACK_STREAM_BUFFER_SIZE must be an"):
-        load_env({**_REQUIRED, "SLACK_STREAM_BUFFER_SIZE": "many"})
+def loaded(changes: Mapping[str, object]) -> Env:
+    """The defaults with some fields set."""
+    arn = changes.get("agent_arn")
+    region = {"agent_region": "us-west-2"} if arn is not None else {}
+    return replace(DEFAULTS, **{**region, **changes})
 
 
-def test_empty_buffer_size_falls_back_to_the_default():
-    env = load_env({**_REQUIRED, "SLACK_STREAM_BUFFER_SIZE": ""})
-    assert env.slack_stream_buffer_size == 256
+def test_each_setting_sets_its_own_field_and_an_empty_one_nothing():
+    for (settings, fields), (name, values) in product(AGENTS, SETTINGS.items()):
+        environ = {**TOKEN, **settings}
+        assert load_env(environ) == loaded(fields)
+        assert load_env({**environ, name: ""}) == loaded(fields)
+        for text, value in values.items():
+            assert load_env({**environ, name: text}) == loaded(
+                {**fields, name.lower(): value}
+            )
 
 
-@pytest.mark.parametrize("value", ["0", "-1"])
-def test_buffer_size_below_one_is_rejected(value: str):
-    with pytest.raises(ValueError, match="SLACK_STREAM_BUFFER_SIZE must be at"):
-        load_env({**_REQUIRED, "SLACK_STREAM_BUFFER_SIZE": value})
+def test_settings_do_not_change_what_another_sets():
+    chosen = {name: next(iter(values.items())) for name, values in SETTINGS.items()}
+    for (settings, fields), pair in product(AGENTS, combinations(chosen, 2)):
+        environ = {**TOKEN, **settings, **{name: chosen[name][0] for name in pair}}
+        assert load_env(environ) == loaded(
+            {**fields, **{name.lower(): chosen[name][1] for name in pair}}
+        )
 
 
-@pytest.mark.parametrize("name", ["LOG_LEVEL", "DEPS_LOG_LEVEL"])
-def test_unknown_log_level_is_rejected(name: str):
-    with pytest.raises(ValueError, match=f"{name} must be a logging level"):
-        load_env({**_REQUIRED, name: "INF0"})
+def test_every_log_level_python_knows_is_taken():
+    for name, level in product(
+        ("LOG_LEVEL", "DEPS_LOG_LEVEL"), logging.getLevelNamesMapping()
+    ):
+        assert load_env({**TOKEN, name: level}) == loaded({name.lower(): level})
 
 
-@pytest.mark.parametrize("name", ["LOG_LEVEL", "DEPS_LOG_LEVEL"])
-def test_empty_log_level_falls_back_to_the_default(name: str):
-    assert getattr(load_env({**_REQUIRED, name: ""}), name.lower()) == "INFO"
+def test_a_value_a_setting_does_not_take_stops_at_startup():
+    for name, (values, says) in REFUSED.items():
+        for value in values:
+            said = refusal({**TOKEN, name: value})
+            assert name in said
+            assert says in said
 
 
-def test_slack_secret_supplies_credentials_the_environment_lacks():
-    secret = {"SLACK_BOT_TOKEN": "xoxb-secret", "SLACK_SIGNING_SECRET": "sign-secret"}
-
-    environ, warnings = apply_slack_secret({"AGENT_ARN": _RUNTIME_ARN}, secret)
-
-    assert environ == {
-        "AGENT_ARN": _RUNTIME_ARN,
-        "SLACK_BOT_TOKEN": "xoxb-secret",
-        "SLACK_SIGNING_SECRET": "sign-secret",
-    }
-    assert warnings == ()
+def test_a_runtime_endpoint_becomes_the_qualifier_and_a_harness_is_refused():
+    for endpoint in ("prod", "DEFAULT"):
+        arn = f"{RUNTIME_ARN}/runtime-endpoint/{endpoint}"
+        assert load_env({**TOKEN, "AGENT_ARN": arn}) == loaded(
+            {"agent_arn": RUNTIME_ARN, "agent_qualifier": endpoint}
+        )
+        harness = f"{HARNESS_ARN}/harness-endpoint/{endpoint}"
+        for arn in (HARNESS_ARN, harness):
+            assert "harness ARN" in refusal({**TOKEN, "AGENT_ARN": arn})
 
 
-def test_slack_secret_wins_over_an_environment_value_with_a_warning():
-    secret = {"SLACK_BOT_TOKEN": "xoxb-secret"}
-
-    environ, warnings = apply_slack_secret({"SLACK_BOT_TOKEN": "xoxb-env"}, secret)
-
-    assert environ == {"SLACK_BOT_TOKEN": "xoxb-secret"}
-    assert warnings == ("Ignoring SLACK_BOT_TOKEN: SLACK_SECRET_ARN supplies it",)
-
-
-def test_slack_secret_replaces_an_empty_environment_value_quietly():
-    secret = {"SLACK_APP_TOKEN": "xapp-secret"}
-
-    environ, warnings = apply_slack_secret({"SLACK_APP_TOKEN": ""}, secret)
-
-    assert environ == {"SLACK_APP_TOKEN": "xapp-secret"}
-    assert warnings == ()
-
-
-def test_slack_secret_keeps_environment_values_for_keys_it_lacks():
-    secret = {"SLACK_BOT_TOKEN": "xoxb-secret"}
-
-    environ, warnings = apply_slack_secret({"SLACK_SIGNING_SECRET": "sign-env"}, secret)
-
-    assert environ == {
-        "SLACK_BOT_TOKEN": "xoxb-secret",
-        "SLACK_SIGNING_SECRET": "sign-env",
-    }
-    assert warnings == ()
-
-
-def test_slack_secret_applies_only_slack_credentials():
-    secret = {"SLACK_BOT_TOKEN": "xoxb-secret", "AGENT_ARN": "arn:other"}
-
-    environ, warnings = apply_slack_secret({"AGENT_ARN": _RUNTIME_ARN}, secret)
-
-    assert environ == {"AGENT_ARN": _RUNTIME_ARN, "SLACK_BOT_TOKEN": "xoxb-secret"}
-    assert warnings == ()
-
-
-_AGENT_URL = "https://abcdefghij.example.lambda-web.us-east-1.on.aws"
-
-
-def test_an_agent_can_be_addressed_by_url_without_signing():
-    result = load_env(
-        {"SLACK_BOT_TOKEN": "xoxb-test", "AGENT_URL": "http://localhost:9000"}
-    )
-
-    assert result.agent_url == "http://localhost:9000"
-    assert result.agent_sigv4 is None
-    assert result.agent_arn is None
-    assert result.agent_region is None
-    assert result.boot_warnings == ()
-
-
-def test_an_agent_url_is_signed_for_the_service_and_region_given():
-    result = load_env(
-        {
-            "SLACK_BOT_TOKEN": "xoxb-test",
-            "AGENT_URL": _AGENT_URL,
-            "AGENT_SIGV4_SERVICE": "lambda",
-            "AGENT_SIGV4_REGION": "us-east-1",
-            "FILE_INPUT_MODALITIES": "image",
+def test_an_agent_url_is_signed_for_only_with_both_settings():
+    values = ("", None)
+    for url, service, region in product(
+        (AGENT_URL, "http://localhost:9000"),
+        ("lambda", *values),
+        ("us-east-1", *values),
+    ):
+        environ = {
+            name: value
+            for name, value in (
+                ("AGENT_URL", url),
+                ("AGENT_SIGV4_SERVICE", service),
+                ("AGENT_SIGV4_REGION", region),
+            )
+            if value is not None
         }
-    )
-
-    assert result.agent_url == _AGENT_URL
-    assert result.agent_sigv4 == ("lambda", "us-east-1")
-    assert result.file_input_modalities == ("image",)
-    assert result.boot_warnings == ()
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"AGENT_URL": ""},
-        {"AGENT_URL": "", "AGENT_SIGV4_SERVICE": "", "AGENT_SIGV4_REGION": ""},
-    ],
-)
-def test_empty_agent_url_settings_are_unset(extra):
-    result = load_env({**_REQUIRED, **extra})
-
-    assert result.agent_url is None
-    assert result.agent_sigv4 is None
-    assert result.boot_warnings == ()
+        if bool(service) != bool(region):
+            assert "must be set together" in refusal({**TOKEN, **environ})
+            continue
+        assert load_env({**TOKEN, **environ}) == loaded(
+            {"agent_url": url} | ({"agent_sigv4": (service, region)} if service else {})
+        )
 
 
-@pytest.mark.parametrize(
-    ("extra", "message"),
-    [
-        ({"AGENT_ARN": _RUNTIME_ARN}, "AGENT_URL cannot be combined"),
-        ({"AGENT_URL": "example.com/agent"}, "AGENT_URL must be an HTTP or HTTPS URL"),
-        ({"AGENT_SIGV4_SERVICE": "lambda"}, "must be set together"),
-        ({"AGENT_SIGV4_REGION": "us-east-1"}, "must be set together"),
-    ],
-)
-def test_an_agent_url_rejects_what_it_cannot_honor(extra, message):
-    environ = {"SLACK_BOT_TOKEN": "xoxb-test", "AGENT_URL": _AGENT_URL, **extra}
-
-    with pytest.raises(ValueError, match=message):
-        load_env(environ)
+def test_signing_settings_without_an_agent_url_are_ignored_with_a_warning_each():
+    names = ("AGENT_SIGV4_REGION", "AGENT_SIGV4_SERVICE")
+    for (settings, fields), url in product(AGENTS[:2], ({}, {"AGENT_URL": ""})):
+        for count in range(len(names) + 1):
+            for given in combinations(names, count):
+                environ = {**TOKEN, **settings, **url, **dict.fromkeys(given, "x")}
+                result = load_env(environ)
+                assert replace(result, boot_warnings=()) == loaded(fields)
+                warned = [warning.split(":")[0] for warning in result.boot_warnings]
+                assert warned == [f"Ignoring {name}" for name in given]
 
 
-def test_signing_settings_without_an_agent_url_are_ignored_with_warnings():
-    result = load_env(
-        {
-            **_REQUIRED,
-            "AGENT_SIGV4_SERVICE": "lambda",
-            "AGENT_SIGV4_REGION": "us-east-1",
+def test_an_agent_url_is_the_only_address_and_an_http_one():
+    both = {**TOKEN, "AGENT_ARN": RUNTIME_ARN, "AGENT_URL": AGENT_URL}
+    assert "AGENT_URL cannot be combined" in refusal(both)
+    for url in ("example.com/agent", "ftp://example.com", "localhost:9000", "https:/x"):
+        assert "HTTP or HTTPS URL" in refusal({**TOKEN, "AGENT_URL": url})
+
+
+def test_a_removed_setting_stops_at_startup_unless_it_changes_nothing():
+    for settings, _ in AGENTS:
+        environ = {**TOKEN, **settings}
+        for name, (harmless, refused) in REMOVED.items():
+            for value in harmless:
+                assert load_env({**environ, name: value}) == load_env(environ)
+            for value in refused:
+                assert f"{name} is no longer" in refusal({**environ, name: value})
+
+
+def test_a_required_variable_is_given_or_refused_by_name():
+    names = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET")
+    for name, other in product(names, names):
+        for value in ("x", " ", "日本"):
+            assert require_env({other: "other", name: value}, name) == value
+        empty = {name: ""} if other == name else {other: "other", name: ""}
+        for environ in ({}, empty):
+            with pytest.raises(ValueError, match=f"^{name} must be set$"):
+                require_env(environ, name)
+    assert "SLACK_BOT_TOKEN must be set" in refusal({})
+
+
+def test_a_secret_supplies_only_the_slack_credentials_it_holds():
+    for held in product((None, "", "secret"), repeat=len(SLACK_SECRET_KEYS)):
+        secret = {
+            name: value
+            for name, value in zip(SLACK_SECRET_KEYS, held, strict=True)
+            if value is not None
         }
-    )
-
-    assert result.agent_sigv4 is None
-    assert result.boot_warnings == (
-        "Ignoring AGENT_SIGV4_REGION: it signs requests to AGENT_URL, which is unset",
-        "Ignoring AGENT_SIGV4_SERVICE: it signs requests to AGENT_URL, which is unset",
-    )
-
-
-_QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/welt.fifo"
-
-
-def test_a_queue_url_is_kept():
-    assert load_env({**_REQUIRED, "SQS_QUEUE_URL": _QUEUE_URL}).sqs_queue_url == (
-        _QUEUE_URL
-    )
-    assert load_env(_REQUIRED).sqs_queue_url is None
-    assert load_env({**_REQUIRED, "SQS_QUEUE_URL": ""}).sqs_queue_url is None
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        "<queue-url>",
-        "welt.fifo",
-        "arn:aws:sqs:ap-northeast-1:123456789012:welt.fifo",
-    ],
-)
-def test_what_is_not_a_queue_url_stops_at_startup(value: str):
-    with pytest.raises(ValueError, match="SQS_QUEUE_URL"):
-        load_env({**_REQUIRED, "SQS_QUEUE_URL": value})
-
-
-def test_the_bucket_for_paused_runs_is_optional():
-    assert load_env(_REQUIRED).paused_run_bucket is None
-    assert load_env({**_REQUIRED, "PAUSED_RUN_BUCKET": ""}).paused_run_bucket is None
-    env = load_env({**_REQUIRED, "PAUSED_RUN_BUCKET": "runs"})
-    assert env.paused_run_bucket == "runs"
-
-
-def test_the_bucket_for_files_is_optional():
-    assert load_env(_REQUIRED).file_bucket is None
-    assert load_env({**_REQUIRED, "FILE_BUCKET": ""}).file_bucket is None
-    assert load_env({**_REQUIRED, "FILE_BUCKET": "files"}).file_bucket == "files"
-
-
-_GATEWAY_URL = "https://my-gateway-abcdefghij.gateway.bedrock-agentcore.us-west-2.amazonaws.com/agent"
-
-
-@pytest.mark.parametrize(
-    ("extra", "message"),
-    [
-        ({"AGENT_GATEWAY_URL": _GATEWAY_URL}, "AGENT_GATEWAY_URL is no longer"),
-        ({"AGENT_PROTOCOL": "welt-io"}, "AGENT_PROTOCOL is no longer"),
-        ({"AGENT_PROTOCOL": "AG-UI"}, "AGENT_PROTOCOL is no longer"),
-        ({"AGENT_MANAGES_HISTORY": "true"}, "AGENT_MANAGES_HISTORY is no longer"),
-        ({"AGENT_MANAGES_HISTORY": "yes"}, "AGENT_MANAGES_HISTORY is no longer"),
-    ],
-)
-def test_a_removed_setting_that_changes_behavior_stops_at_startup(extra, message):
-    with pytest.raises(ValueError, match=message):
-        load_env({**_REQUIRED, **extra})
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"AGENT_GATEWAY_URL": ""},
-        {"AGENT_PROTOCOL": ""},
-        {"AGENT_PROTOCOL": "ag-ui"},
-        {"AGENT_MANAGES_HISTORY": ""},
-        {"AGENT_MANAGES_HISTORY": "false"},
-        {"AGENT_MANAGES_HISTORY": "False"},
-    ],
-)
-def test_a_removed_setting_that_matches_today_boots_quietly(extra):
-    assert load_env({**_REQUIRED, **extra}) == load_env(_REQUIRED)
+        for given in product((None, "", "env"), repeat=len(SLACK_SECRET_KEYS)):
+            environ = {"AGENT_ARN": RUNTIME_ARN} | {
+                name: value
+                for name, value in zip(SLACK_SECRET_KEYS, given, strict=True)
+                if value is not None
+            }
+            before = dict(environ)
+            merged, warnings = apply_slack_secret(
+                environ, {**secret, "AGENT_ARN": "arn:other"}
+            )
+            assert environ == before
+            assert merged.keys() == environ.keys() | secret.keys()
+            assert merged["AGENT_ARN"] == RUNTIME_ARN
+            for name in merged.keys() & {*SLACK_SECRET_KEYS}:
+                source = secret if name in secret else environ
+                assert merged[name] == source[name]
+            # Only a value that was there and is not used is worth a warning.
+            unused = [
+                name
+                for name in SLACK_SECRET_KEYS
+                if name in secret and environ.get(name)
+            ]
+            assert [warning.split(":")[0] for warning in warnings] == [
+                f"Ignoring {name}" for name in unused
+            ]

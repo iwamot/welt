@@ -1,178 +1,39 @@
-"""What a reply from an agent addressed by URL leaves when a request to it fails.
+"""What sending a turn to an agent addressed by URL gives when a request fails.
 
-`answer_in_thread` runs as it does for a post, with Welt set up for an agent
-at AGENT_URL. The agent is a real HTTP server in the test's own process,
-which streams its reply as AG-UI events over a chunked response, and Welt's
-own client sends the turn to it. Slack is the fake of `reply_failures_test`.
-Each run fails one request to the agent where it is sent, one answer of the
-agent, or one append to the reply in Slack, which stops the reply while the
-agent's response is still being read; it fails it at every position and in
-every way it can fail, and then each call that failure brings about, such as
-a retry.
-
-Whatever fails, every response from the agent is closed. What Slack's
-failures leave in the thread is `reply_failures_test`'s to check; for the
-agent's own, a request that another try may get past is tried again, so one
-failure of that kind leaves the whole reply. Otherwise the thread holds the
-part that arrived followed by one note, which says what ended the reply: the
-agent was busy, or Welt may not call it, or nothing came back in time, or
-the reply failed. A failure that goes on past every try ends on the note its
-kind calls for: one that may have come from the conversation, such as a
-dropped connection or a server error, is first sent again shorter.
+The agent is a real HTTP server in the test's own process.
 """
 
 from __future__ import annotations
 
-import json
-import threading
+import re
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
-from typing import NamedTuple
+from contextlib import closing
 
-import aiohttp
 import pytest
-from botocore.awsrequest import AWSResponse
+from botocore.awsrequest import AWSPreparedRequest, AWSResponse
+from botocore.credentials import Credentials
 from botocore.exceptions import (
+    ClientError,
     ConnectionClosedError,
     EndpointConnectionError,
+    NoCredentialsError,
     ReadTimeoutError,
+    ResponseStreamingError,
 )
 from botocore.httpsession import URLLib3Session
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
-from footfault import Failure, Patch, Result, check, run
-from slack_sdk.errors import SlackApiError
+from botocore.response import StreamingBody
+from botocore.session import Session
+from footfault import Call, Failure, Patch, Result, check, run
 
-from app import agent_service, http_agent_service
-from app.bolt_listeners import (
-    AGENT_BUSY_TEXT,
-    AGENT_UNREACHABLE_TEXT,
-    answer_in_thread,
-)
-from app.env import load_env
-from tests.reply_failures_test import (
-    ANY_SLACK_CALL,
-    BOT,
-    CHANNEL,
-    NOTES,
-    PERSON,
-    POST,
-    SCENARIOS,
-    TEAM,
-    FakeSlack,
-    just_started,
-    sse,
-)
+from app.http_agent_service import HttpAgentClient
+from tests.agent_server import Agent, CutOff, Refused, serve
 
-
-class Whole(NamedTuple):
-    """The agent's reply, streamed whole."""
-
-    lines: list[bytes]
-
-
-class Refused(NamedTuple):
-    """The agent's refusal, with the error Runtime's model gives it."""
-
-    status: int
-    code: str
-
-
-class CutOff(NamedTuple):
-    """The agent's reply, broken off after so many lines."""
-
-    lines: list[bytes]
-
-
-class Ended(NamedTuple):
-    """The agent's reply, ended after so many lines by closing the connection.
-
-    Sent without chunks, a response ends where the connection does, so the
-    break is no error to HTTP.
-    """
-
-    lines: list[bytes]
-
-
-class Stalled(NamedTuple):
-    """The agent's reply, stopped after so many lines for so many seconds."""
-
-    lines: list[bytes]
-    seconds: float
-
-
-Answer = Whole | Refused | CutOff | Ended | Stalled
-
-
-class Agent:
-    """The agent: what it answers each request with."""
-
-    def __init__(self, lines: list[bytes]) -> None:
-        self.lines = lines
-
-    def respond(self) -> Answer:
-        return Whole(self.lines)
-
-
-def serve(agent: Agent) -> ThreadingHTTPServer:
-    """Serve the agent's /invocations until the server is shut down."""
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        # An answer's parts go out as they are written, not held back until
-        # Welt's side acknowledges the last.
-        disable_nagle_algorithm = True
-
-        def log_message(self, format: str, *args: object) -> None:
-            # The requests are the test's own; logging them adds nothing.
-            pass
-
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers["Content-Length"]))
-            match agent.respond():
-                case Refused(status=status, code=code):
-                    body = json.dumps({"message": code}).encode()
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("X-Amzn-ErrorType", code)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                case Whole(lines=lines):
-                    self._stream(lines)
-                    self.wfile.write(b"0\r\n\r\n")
-                case CutOff(lines=lines):
-                    self._stream(lines)
-                    self.close_connection = True
-                case Stalled(lines=lines, seconds=seconds):
-                    self._stream(lines)
-                    time.sleep(seconds)
-                    self.close_connection = True
-                case Ended(lines=lines):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(b"".join(line + b"\n" for line in lines))
-                    self.close_connection = True
-
-        def _stream(self, lines: list[bytes]) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            for line in lines:
-                chunk = line + b"\n"
-                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-            self.wfile.flush()
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
-
-
-SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 ENDPOINT = "http://127.0.0.1"
+USER_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-User-Id"
+# The service and region an agent behind IAM has its requests signed for.
+SIGNING = ("lambda", "us-east-1")
+LINES = [b'data: {"type": "RUN_STARTED"}\n', b'data: {"type": "RUN_FINISHED"}\n']
+WHOLE = b"".join(line + b"\n" for line in LINES)
 # How a request fails where it is sent: the agent cannot be reached, the
 # connection drops, or no answer comes in time.
 SEND_FAILURES = [
@@ -180,223 +41,160 @@ SEND_FAILURES = [
     Failure(ConnectionClosedError(endpoint_url=ENDPOINT)),
     Failure(ReadTimeoutError(endpoint_url=ENDPOINT)),
 ]
-BUSY = Failure(Refused(429, "ThrottlingException"), label="429")
-CONFLICT = Failure(Refused(409, "RetryableConflictException"), label="409")
-FORBIDDEN = Failure(Refused(403, "AccessDeniedException"), label="403")
-MISSING = Failure(Refused(404, "ResourceNotFoundException"), label="404")
-BROKEN = Failure(Refused(500, "RuntimeClientError"), label="500")
-UNAVAILABLE = Failure(Refused(503, "ServiceUnavailableException"), label="503")
-# What another try may get past: botocore's standard retry tries again on
-# these, up to three attempts in all; Runtime's model marks its session
-# conflict as one.
-RETRIED = (*SEND_FAILURES, BUSY, CONFLICT, BROKEN, UNAVAILABLE)
-# The note a reply ends on when the failure it last met is one of these: the
-# agent was busy, or Welt may not call it, or nothing came back in time. Any
-# other ends it on REPLY_FAILURE_TEXT.
-ENDING_NOTES: dict[Failure, str] = {
-    BUSY: AGENT_BUSY_TEXT,
-    CONFLICT: AGENT_BUSY_TEXT,
-    SEND_FAILURES[0]: AGENT_UNREACHABLE_TEXT,
-    FORBIDDEN: AGENT_UNREACHABLE_TEXT,
-    MISSING: AGENT_UNREACHABLE_TEXT,
-    SEND_FAILURES[2]: TIMEOUT_TEXT,
-}
+# Refusals another try may get past, Runtime's session conflict among them,
+# and those it cannot.
+PASSING = [
+    Failure(Refused(429, "ThrottlingException"), label="429"),
+    Failure(Refused(409, "RetryableConflictException"), label="409"),
+    Failure(Refused(500, "RuntimeClientError"), label="500"),
+    Failure(Refused(503, "ServiceUnavailableException"), label="503"),
+]
+LASTING = [
+    Failure(Refused(403, "AccessDeniedException"), label="403"),
+    Failure(Refused(404, "ResourceNotFoundException"), label="404"),
+]
+# The most requests one turn takes.
+ATTEMPTS = 3
 
 
-def failed(result: Result) -> list[Failure]:
-    """The failures the calls of a run met, in the order met."""
-    return [call.failure for call in result.calls() if call.failure is not None]
+def signed_for(request: AWSPreparedRequest) -> tuple[str, str] | None:
+    """The service and region a request is signed for, or None if unsigned.
+
+    The signature has to cover the headers it names, so that nobody on the
+    way changes who the turn is for or what it says.
+    """
+    authorization = request.headers.get("Authorization")
+    if authorization is None:
+        return None
+    found = re.search(
+        r"/([^/]+)/([^/]+)/aws4_request, SignedHeaders=([^,]+)", str(authorization)
+    )
+    assert found is not None
+    region, service, covered = found.groups()
+    named = {"x-amz-content-sha256"} | (
+        {USER_HEADER.lower()} if USER_HEADER in request.headers else set()
+    )
+    assert named <= {*covered.split(";")}
+    return service, region
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_a_failed_request_to_the_agent_leaves_the_reply_or_a_note(
-    scenario: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("user_id", [None, "slack:T1:U1"])
+@pytest.mark.parametrize("signing", [None, SIGNING], ids=["unsigned", "signed"])
+def test_invoke_gives_the_whole_reply_or_raises_and_leaves_no_refusal_open(
+    signing: tuple[str, str] | None, user_id: str | None, monkeypatch
 ):
-    # A comment after each event, as a server sends to keep a quiet stream
-    # alive, makes the response longer than one read of it, so a reply that
-    # stops leaves some of it unread.
-    lines = [
-        line
-        for event in sse(*SCENARIOS[scenario])
-        for line in (event, b": " + b" " * 2048 + b"\n")
-    ]
-    agent = Agent(lines)
+    """A failure another try may get past is tried again, up to three times in
+    all; any other raises at once. Every try is signed when it is to be, and
+    names the user when there is one. Once a reply is given, breaking off in the
+    middle is an error to whoever reads it, and sends nothing again."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
+    agent = Agent(LINES)
     server = serve(agent)
-    url = f"http://127.0.0.1:{server.server_port}"
-    env = load_env(
-        {
-            "AGENT_URL": url,
-            "SLACK_BOT_TOKEN": "xoxb-test",
-            # Every append reaches Slack on its own, so a reply broken off
-            # midway has shown its part.
-            "SLACK_STREAM_BUFFER_SIZE": "1",
-        }
+    client = HttpAgentClient(
+        url=f"http://127.0.0.1:{server.server_port}/", signing=signing
     )
-    # The retries wait for nothing.
-    monkeypatch.setattr(
-        http_agent_service, "time", SimpleNamespace(sleep=lambda _: None)
-    )
-    agent_service.init_url_client(url=url, signing=None)
-    slack = FakeSlack()
+    requests: list[AWSPreparedRequest] = []
     responses: list[AWSResponse] = []
     send = URLLib3Session.send
 
-    def sent(session: URLLib3Session, request: object) -> AWSResponse:
+    def sent(session: URLLib3Session, request: AWSPreparedRequest) -> AWSResponse:
+        requests.append(request)
         response = send(session, request)
         responses.append(response)
         return response
 
-    async def read_replies() -> list[dict]:
-        replies = await slack.conversations_replies(channel=CHANNEL, ts=POST)
-        messages = replies["messages"]
-        assert isinstance(messages, list)
-        return messages
+    def is_whole(result: Result[StreamingBody]) -> bool:
+        """Whether a reply is given, and is whole to whoever reads it."""
+        if result.raised is not None:
+            return False
+        with closing(result.return_value) as body:
+            try:
+                return body.read() == WHOLE
+            except ResponseStreamingError:
+                return False
 
-    async def answer() -> int:
-        try:
-            await answer_in_thread(
-                env=env,
-                client=slack,
-                channel_id=CHANNEL,
-                team_id=TEAM,
-                bot_user_id=BOT,
-                bot_token=env.slack_bot_token,
-                bot_scopes=[],
-                recipient_user_id=PERSON,
-                runtime_user_id=PERSON,
-                reply_thread_ts=POST,
-                waiting_ts=POST,
-                read_replies=read_replies,
-            )
-        except SLACK_FAILURES:
-            # The note could not be posted either.
-            pass
-        # A response read to its end, or until its read failed, is closed by
-        # then; one left unread, only when Welt closes it.
-        return sum(not response.raw.closed for response in responses)
-
-    cut = len(lines) // 2
-    patches = [
-        Patch(slack.chat_appendStream, failures=ANY_SLACK_CALL),
-        Patch(
-            URLLib3Session.send,
-            fake=sent,
-            failures=[
-                *SEND_FAILURES,
-            ],
-        ),
-        Patch(
-            agent.respond,
-            failures=[
-                BUSY,
-                CONFLICT,
-                FORBIDDEN,
-                MISSING,
-                BROKEN,
-                UNAVAILABLE,
-                Failure(CutOff([]), label="cut before anything"),
-                Failure(CutOff(lines[:cut]), label="cut midway"),
-                Failure(Ended(lines[:cut]), label="ended midway"),
-            ],
-        ),
-    ]
+    cut_off = Failure(CutOff(LINES[:1]), label="cut midway")
     try:
-        runs = run(answer, patches, reset=[slack, responses, just_started])
-        happy = next(runs)
-        whole = slack.text()
-        assert happy.return_value == 0
-        assert whole
-        assert not any(note in whole for note in NOTES)
+        runs = run(
+            client.invoke,
+            kwargs={"payload": {"a": 1}, "session_id": "s-1", "user_id": user_id},
+            patches=[
+                Patch(URLLib3Session.send, fake=sent, failures=SEND_FAILURES),
+                Patch(agent.respond, failures=[*PASSING, *LASTING, cut_off]),
+                Patch(time.sleep, fake=lambda _: None),
+            ],
+            reset=[requests, responses],
+        )
+        assert is_whole(next(runs))
 
-        def slack_failed(result: Result) -> bool:
-            """Whether a call to Slack failed, which leaves the thread to
-            `reply_failures_test`."""
-            return any(failure in ANY_SLACK_CALL for failure in failed(result))
+        def tries(result: Result) -> list[Call]:
+            return [call for call in result.calls() if call.function != time.sleep]
 
-        def tried_again(result: Result) -> bool:
-            failures = failed(result)
-            return len(failures) == 1 and failures[0] in RETRIED
-
-        def notes_in_thread() -> list[str]:
-            text = slack.text()
-            return [note for note in NOTES if note in text]
-
-        def every_response_from_the_agent_is_closed(result: Result) -> None:
-            assert result.return_value == 0
-
-        def a_failure_of_the_agent_leaves_no_message_open(result: Result) -> None:
-            if not slack_failed(result):
-                assert not slack.open
-
-        def a_failure_of_the_agent_leaves_no_reaction_on(result: Result) -> None:
-            if not slack_failed(result):
-                assert not slack.reacted
-
-        def one_failure_another_try_may_get_past_leaves_the_whole_reply(
+        def what_it_gives_is_whole_just_when_the_last_try_went_through(
             result: Result,
         ) -> None:
-            if not slack_failed(result) and tried_again(result):
-                text = slack.text()
-                assert text == whole, text
+            assert is_whole(result) == (tries(result)[-1].failure is None)
 
-        def an_agent_that_never_answered_leaves_a_note(
+        def no_refusal_is_left_open(result: Result) -> None:
+            given = responses[-1:] if result.raised is None else []
+            for response in responses:
+                assert response.raw.closed or response in given
+
+        def only_what_another_try_may_get_past_is_tried_again(result: Result) -> None:
+            sent = len(result.calls(to=URLLib3Session.send))
+            assert sent <= ATTEMPTS
+            *before, last = result.failures()
+            assert all(each in (*SEND_FAILURES, *PASSING) for each in before)
+            if last in (*LASTING, cut_off):
+                assert tries(result)[-1].failure is last
+            else:
+                assert sent == min(len(result.failures()) + 1, ATTEMPTS)
+
+        def a_refusal_raised_says_its_status(result: Result) -> None:
+            last = tries(result)[-1].failure
+            if last is not None and isinstance(last.effect, Refused):
+                error = result.raised
+                assert isinstance(error, ClientError)
+                status = error.response["ResponseMetadata"]["HTTPStatusCode"]
+                assert status == last.effect.status
+
+        def every_request_names_the_user_and_is_signed_as_asked(
             result: Result,
         ) -> None:
-            if (
-                not slack_failed(result)
-                and not tried_again(result)
-                and all(call.failure for call in result.calls(to=agent.respond))
-            ):
-                assert notes_in_thread(), slack.text()
-
-        def a_reply_without_a_note_is_the_whole_reply(result: Result) -> None:
-            if (
-                not slack_failed(result)
-                and not tried_again(result)
-                and not notes_in_thread()
-            ):
-                text = slack.text()
-                assert text == whole, text
-
-        def a_reply_that_is_not_whole_holds_one_note_once(result: Result) -> None:
-            if not slack_failed(result) and not tried_again(result):
-                notes = notes_in_thread()
-                if notes:
-                    text = slack.text()
-                    assert len(notes) == 1, text
-                    [note] = notes
-                    assert text.count(note) == 1, text
-
-        def the_note_says_what_ended_the_reply(result: Result) -> None:
-            if not slack_failed(result) and not tried_again(result):
-                notes = notes_in_thread()
-                if len(notes) == 1:
-                    # The last failure met is the one that ended the reply.
-                    [note] = notes
-                    expected = ENDING_NOTES.get(failed(result)[-1], REPLY_FAILURE_TEXT)
-                    assert note == expected, slack.text()
-
-        def the_note_follows_the_part_that_arrived(result: Result) -> None:
-            if not slack_failed(result) and not tried_again(result):
-                notes = notes_in_thread()
-                if len(notes) == 1:
-                    [note] = notes
-                    text = slack.text()
-                    arrived = text.replace(f"\n\n{note}", "").replace(note, "")
-                    assert whole.startswith(arrived), text
+            for request in requests:
+                assert (request.headers.get(USER_HEADER), signed_for(request)) == (
+                    user_id,
+                    signing,
+                )
 
         check(
             runs,
-            every_response_from_the_agent_is_closed,
-            a_failure_of_the_agent_leaves_no_message_open,
-            a_failure_of_the_agent_leaves_no_reaction_on,
-            one_failure_another_try_may_get_past_leaves_the_whole_reply,
-            an_agent_that_never_answered_leaves_a_note,
-            a_reply_without_a_note_is_the_whole_reply,
-            a_reply_that_is_not_whole_holds_one_note_once,
-            the_note_says_what_ended_the_reply,
-            the_note_follows_the_part_that_arrived,
+            what_it_gives_is_whole_just_when_the_last_try_went_through,
+            no_refusal_is_left_open,
+            only_what_another_try_may_get_past_is_tried_again,
+            a_refusal_raised_says_its_status,
+            every_request_names_the_user_and_is_signed_as_asked,
         )
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_client_that_has_to_sign_is_not_made_without_credentials():
+    missing = Failure(None, label="no credentials")
+    for result in run(
+        HttpAgentClient,
+        kwargs={"url": ENDPOINT, "signing": SIGNING},
+        patches=[
+            Patch(
+                Session.get_credentials,
+                fake=lambda _: Credentials("AKIDEXAMPLE", "example"),
+                failures=[missing],
+            )
+        ],
+    ):
+        if result.failures():
+            assert isinstance(result.raised, NoCredentialsError)
+        else:
+            assert isinstance(result.return_value, HttpAgentClient)

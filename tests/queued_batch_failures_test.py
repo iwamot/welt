@@ -1,27 +1,25 @@
-"""What answering an SQS trigger's batches leaves when a call fails on Lambda.
+"""What answering an SQS trigger's batch leaves when a call fails on Lambda.
 
 The function takes a batch as Lambda hands it over: two requests that follow
 one another with a body that is no request between them. What it reports as
-failed is delivered again, as the queue does, and a batch it fails as a whole
-is delivered again whole. Each run fails one call to Slack, or one answer, at
-every position: once, or from then on. A call to Slack that fails here has done
-nothing.
+failed is delivered again, and so is the whole batch when it raises. Each run
+fails one call to Slack, or one answer, at every position: once, or from then
+on. A call to Slack that fails here has done nothing.
 
 Whatever fails, no request is answered twice, none is answered before the one
-sent ahead of it, and none is answered without its opening. A failure that
-passes costs no request its answer, and one that stays leaves every request
-without an answer on the queue. An answer that fails has told so in the
-thread, so its request is not delivered again.
+sent ahead of it, and none is answered without its opening. The queue keeps
+every request without an answer, and no other. An answer that fails has told
+so in the thread, so its request is not delivered again.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 
 import aiohttp
 from cobito import QueuedRequest
 from footfault import Failure, Patch, Result, check, run
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -36,9 +34,9 @@ BODIES = {
     "m-2": "not a request",
     "m-3": json.dumps({"channel": CHANNEL, "prompt": SECOND}),
 }
+FAILED = "batchItemFailures"
 REQUESTS = {"m-1": FIRST, "m-3": SECOND}
-# How many times the queue delivers a message before it gives up.
-DELIVERIES = 3
+RECORDS = [{"messageId": m, "body": body} for m, body in BODIES.items()]
 
 # How a Slack call fails: Slack answers with an error, the connection drops
 # again after the SDK's one retry, or the call times out.
@@ -101,44 +99,28 @@ def no_request_is_answered_without_its_opening(result: Result) -> None:
     assert opened(result) == asked(result)
 
 
-def a_request_is_on_the_queue_still_or_it_was_answered(result: Result) -> None:
-    left = result.return_value
-    assert [REQUESTS[m] for m in left if m in REQUESTS] == [FIRST, SECOND][
-        len(asked(result)) :
-    ]
+def the_queue_keeps_the_requests_without_an_answer(result: Result) -> None:
+    if result.raised is None:
+        left = [each["itemIdentifier"] for each in result.return_value[FAILED]]
+        # What follows the first in the batch stays with it, in order.
+        assert left == list(BODIES)[len(BODIES) - len(left) :]
+    else:
+        left = list(BODIES)
+    unanswered = [FIRST, SECOND][len(asked(result)) :]
+    assert [REQUESTS[m] for m in left if m in REQUESTS] == unanswered
 
 
-def requests_stay_on_the_queue_just_when_slack_stays_down(result: Result) -> None:
-    left = result.return_value
-    *_, last = (
-        call
-        for call in result.calls()
-        if call.function in (AsyncWebClient.auth_test, AsyncWebClient.chat_postMessage)
-    )
-    assert bool(left) == (last.failure is not None)
+def it_raises_only_when_slack_does_not_say_whose_bot_it_is(result: Result) -> None:
+    unknown = bool(result.failed_calls(to=AsyncWebClient.auth_test))
+    assert (result.raised is not None) == unknown
 
 
 def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
     env = load_env({"AGENT_ARN": AGENT_ARN, "SLACK_BOT_TOKEN": "xoxb-test"})
-
-    async def deliver() -> list[str]:
-        waiting = list(BODIES)
-        for _ in range(DELIVERIES):
-            records = [{"messageId": m, "body": BODIES[m]} for m in waiting]
-            try:
-                report = await _answer_queued_records(env, records)
-            except (SlackApiError, aiohttp.ClientError, TimeoutError):
-                # Lambda delivers a batch the function failed again, whole.
-                continue
-            failed = {f["itemIdentifier"] for f in report["batchItemFailures"]}
-            waiting = [m for m in waiting if m in failed]
-            if not waiting:
-                break
-        return waiting
-
     runs = run(
-        deliver,
-        [
+        _answer_queued_records,
+        args=[env, RECORDS],
+        patches=[
             Patch(AsyncWebClient.auth_test, fake=auth_test, failures=ANY_SLACK_CALL),
             Patch(AsyncWebClient.chat_postMessage, fake=post, failures=ANY_SLACK_CALL),
             Patch(
@@ -148,10 +130,18 @@ def test_a_failed_call_answers_each_request_once_in_order_or_leaves_it_queued():
             ),
         ],
     )
+    happy = next(runs)
+    assert happy.return_value == {FAILED: []}
+    assert asked(happy) == [FIRST, SECOND]
+    for call in happy.calls(to=bolt_listeners.answer_queued_request):
+        assert (call.kwargs["team_id"], call.kwargs["bot_user_id"]) == (TEAM, BOT)
+        scopes = call.kwargs["bot_scopes"]
+        assert isinstance(scopes, Collection)
+        assert set(scopes) == {"chat:write"}
     check(
         runs,
         each_request_is_answered_once_and_the_first_before_the_second,
         no_request_is_answered_without_its_opening,
-        a_request_is_on_the_queue_still_or_it_was_answered,
-        requests_stay_on_the_queue_just_when_slack_stays_down,
+        the_queue_keeps_the_requests_without_an_answer,
+        it_raises_only_when_slack_does_not_say_whose_bot_it_is,
     )

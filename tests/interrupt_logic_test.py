@@ -9,8 +9,8 @@ from itertools import product
 import pytest
 
 from app.interrupt_logic import (
+    ANSWER_SOURCES,
     DEFAULT_OPTIONS,
-    METADATA_EVENT_TYPE,
     Answer,
     CollectionState,
     InterruptInput,
@@ -28,6 +28,7 @@ from app.interrupt_logic import (
     has_room_for_answers,
     initial_collection_state,
     is_fully_answered,
+    open_calls,
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
@@ -239,23 +240,6 @@ def test_a_dict_renders_structured_exactly_when_every_key_is_well_formed():
     assert count > 1000
 
 
-def test_each_button_reads_back_as_the_value_it_answers_with():
-    for reason, *_ in _reasons():
-        prompt = derive_interrupt_prompt(reason)
-        blocks = build_interrupt_blocks([Interrupt(id="i-1", name="a", reason=reason)])
-        buttons = [
-            element
-            for block in blocks
-            if block["type"] == "actions"
-            for element in block["elements"]
-        ]
-        read = [parse_button_value(button["value"]) for button in buttons]
-        # Compared as JSON, so that True and 1 are told apart.
-        assert json.dumps(read) == json.dumps(
-            [["i-1", option.value] for option in prompt.options]
-        ), reason
-
-
 def test_default_buttons_answer_with_booleans():
     assert DEFAULT_OPTIONS == (
         Opt(value=True, label="Approve", style="primary"),
@@ -333,196 +317,434 @@ def test_a_body_past_its_budget_is_cut_to_it_with_an_ellipsis():
 
 # --- build_interrupt_blocks ---------------------------------------------------
 
-
-def test_blocks_carry_one_section_and_one_actions_row_per_interrupt():
-    interrupts = [
-        Interrupt(id="i-1", name="a", reason="First?"),
-        Interrupt(
-            id="i-2",
-            name="b",
-            reason={
-                "message": "Second?",
-                "options": [{"value": "go", "style": "primary"}],
-            },
-        ),
-    ]
-
-    blocks = build_interrupt_blocks(interrupts)
-
-    # The first question is a fallback rendering, so it gets the default
-    # widgets: the Approve / Reject buttons, and no free-text field.
-    assert [block["type"] for block in blocks] == [
-        "markdown",
-        "actions",
-        "markdown",
-        "actions",
-    ]
-    assert blocks[0] == {"type": "markdown", "text": "First?"}
-    assert blocks[2] == {"type": "markdown", "text": "Second?"}
-
-    first_row = blocks[1]["elements"]
-    assert [element["action_id"] for element in first_row] == [
-        "welt_interrupt_0_0",
-        "welt_interrupt_0_1",
-    ]
-    assert json.loads(first_row[0]["value"]) == {"iid": "i-1", "v": True}
-    assert first_row[0]["style"] == "primary"
-    assert first_row[1]["style"] == "danger"
-    assert blocks[1]["block_id"] == "welt_interrupt_q_0_options"
-
-    second_row = blocks[3]["elements"]
-    assert second_row[0]["action_id"] == "welt_interrupt_1_0"
-    assert json.loads(second_row[0]["value"]) == {"iid": "i-2", "v": "go"}
-
-
-def test_block_button_labels_are_clipped():
-    reason = {"message": "Sure?", "options": [{"value": "y", "label": "L" * 80}]}
-    blocks = build_interrupt_blocks([Interrupt(id="i-1", name="a", reason=reason)])
-
-    label = blocks[1]["elements"][0]["text"]["text"]
-
-    assert len(label) == 75
-    assert label.endswith("…")
-
-
-def test_input_reason_becomes_an_input_block():
-    reason = {"message": "Which city?", "input": {"label": "City"}}
-    blocks = build_interrupt_blocks([Interrupt(id="i-1", name="q", reason=reason)])
-
-    assert blocks[0] == {"type": "markdown", "text": "Which city?"}
-    assert blocks[1] == {
-        "type": "input",
-        "block_id": "welt_interrupt_q_0_input",
-        "dispatch_action": True,
-        "label": {"type": "plain_text", "text": "City"},
-        "element": {
-            "type": "plain_text_input",
-            "action_id": "welt_interrupt_input_i-1",
-            "multiline": False,
-            "dispatch_action_config": {"trigger_actions_on": ["on_enter_pressed"]},
+FORM = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "title": "Name"},
+        "size": {"type": "number", "title": "Size"},
+        "ok": {"type": "boolean", "title": "OK"},
+    },
+    "required": ["name", "size"],
+}
+TIMED_FORM = {
+    "type": "object",
+    "properties": {"at": {"type": "string", "format": "date-time"}},
+}
+YES_NO = [(True, "Approve", "primary"), (False, "Reject", "danger")]
+VALUES: tuple[object, ...] = (None, 42, "approve", {"decision": "hold"}, True, "日本")
+# A value that is not text is labelled by its JSON.
+LABELS = ("null", "42", "approve", '{"decision":"hold"}', "true", "日本")
+# A question's reason, the buttons it is asked with (value, label, style), and
+# its text field (label, multiline).
+QUESTIONS: list[tuple[object, list, tuple[str, bool] | None]] = [
+    ("Continue?", YES_NO, None),
+    (
+        {"message": "Pick", "options": [{"value": value} for value in VALUES]},
+        [(value, label, None) for value, label in zip(VALUES, LABELS, strict=True)],
+        None,
+    ),
+    ({"message": "Which city?", "input": {"label": "City"}}, [], ("City", False)),
+    (
+        {
+            "message": "Deploy?",
+            "approve": {},
+            "reject": {"label": "No"},
+            "options": [{"value": "later", "label": "L" * 80, "style": "primary"}],
+            "input": {"multiline": True},
         },
-    }
+        [
+            (True, "Approve", "primary"),
+            (False, "No", "danger"),
+            ("later", "L" * 74 + "…", "primary"),
+        ],
+        ("Answer", True),
+    ),
+]
 
 
-def test_bodies_split_the_cumulative_markdown_budget():
-    # Slack's 12,000-character markdown cap is cumulative across a message,
-    # so two questions get 6,000 each.
-    interrupts = [
-        Interrupt(id="i-1", name="a", reason="a" * 12000),
-        Interrupt(id="i-2", name="b", reason="b" * 12000),
-    ]
-
-    blocks = build_interrupt_blocks(interrupts)
-
-    bodies = [block["text"] for block in blocks if block["type"] == "markdown"]
-    assert [len(body) for body in bodies] == [6000, 6000]
-    assert all(body.endswith("…") for body in bodies)
+def _plain(text: str) -> dict:
+    return {"type": "plain_text", "text": text}
 
 
-def test_a_stop_filling_one_message_renders():
-    # 25 questions with buttons alone are 50 blocks, the cap; so are 16
-    # questions carrying both buttons and a field (48) plus one with buttons.
-    button_only = [
-        Interrupt(id=f"i-{i}", name="q", reason="Continue?") for i in range(25)
-    ]
-    mixed = [
-        Interrupt(
-            id=f"i-{i}",
-            name="q",
-            reason={"message": "Which?", "approve": {}, "input": {}},
+def _question_blocks(kind: int, index: int, interrupt_id: str) -> list[dict]:
+    """The blocks the question at this index of a stop is asked with."""
+    reason, buttons, text_field = QUESTIONS[kind]
+    message = reason["message"] if isinstance(reason, dict) else reason
+    blocks: list[dict] = [{"type": "markdown", "text": message}]
+    if buttons:
+        elements = [
+            {
+                "type": "button",
+                "text": _plain(label),
+                "action_id": f"welt_interrupt_{index}_{n}",
+                "value": {"iid": interrupt_id, "v": value},
+                **({} if style is None else {"style": style}),
+            }
+            for n, (value, label, style) in enumerate(buttons)
+        ]
+        group = f"welt_interrupt_q_{index}_options"
+        blocks.append({"type": "actions", "block_id": group, "elements": elements})
+    if text_field is not None:
+        label, multiline = text_field
+        blocks.append(
+            {
+                "type": "input",
+                "block_id": f"welt_interrupt_q_{index}_input",
+                "dispatch_action": True,
+                "label": _plain(label),
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": f"welt_interrupt_input_{interrupt_id}",
+                    "multiline": multiline,
+                    "dispatch_action_config": {
+                        "trigger_actions_on": ["on_enter_pressed"]
+                    },
+                },
+            }
         )
-        for i in range(16)
-    ] + [Interrupt(id="i-16", name="q", reason="Continue?")]
-
-    assert len(build_interrupt_blocks(button_only)) == 50
-    assert len(build_interrupt_blocks(mixed)) == 50
+    return blocks
 
 
-def test_a_stop_overflowing_one_message_is_refused():
-    # One more question than the message holds: nothing renders, since a
-    # message carrying only some of the questions could not be answered
-    # completely.
-    button_only = [
-        Interrupt(id=f"i-{i}", name="q", reason="Continue?") for i in range(26)
+def _with_values_read(blocks: list[dict]) -> list[dict]:
+    """The blocks, with the JSON a button carries as its value decoded."""
+    return [
+        {
+            **block,
+            "elements": [
+                {**element, "value": json.loads(element["value"])}
+                for element in block["elements"]
+            ],
+        }
+        if block["type"] == "actions"
+        else block
+        for block in blocks
     ]
-    mixed = [
-        Interrupt(
-            id=f"i-{i}",
-            name="q",
-            reason={"message": "Which?", "approve": {}, "input": {}},
+
+
+IDS = ("i-1", "i-2", "日本-3")
+
+
+def test_each_question_is_asked_in_order_with_widgets_that_name_it():
+    for count in range(1, 4):
+        for kinds in product(range(len(QUESTIONS)), repeat=count):
+            interrupts = [
+                Interrupt(id=IDS[n], name="q", reason=QUESTIONS[kind][0])
+                for n, kind in enumerate(kinds)
+            ]
+            before = deepcopy(interrupts)
+            blocks = build_interrupt_blocks(interrupts)
+            expected = [
+                block
+                for n, kind in enumerate(kinds)
+                for block in _question_blocks(kind, n, IDS[n])
+            ]
+            # As JSON, so that True and 1 are told apart.
+            assert json.dumps(_with_values_read(blocks)) == json.dumps(expected)
+            assert interrupts == before
+
+
+def test_a_form_asks_each_field_under_send_and_cancel():
+    for index in range(3):
+        interrupts = [Interrupt(id=IDS[n], name="q", reason="Go?") for n in range(3)]
+        interrupts[index] = replace(
+            interrupts[index], reason={"message": "Fill in"}, form_schema=FORM
         )
-        for i in range(17)
-    ]
+        blocks = build_interrupt_blocks(interrupts)
+        # Each question before it is a body and a row of buttons.
+        body, *fields, actions = blocks[2 * index : 2 * index + 5]
+        assert len(blocks) == 9
+        assert body == {"type": "markdown", "text": "Fill in"}
+        for n, block in enumerate(fields):
+            assert block["type"] == "input"
+            assert block["block_id"] == f"welt_interrupt_f_{index}.{n}"
+            # The change of a field answers nothing.
+            assert block["element"]["action_id"] == "welt_form_field"
+        shown = [
+            (
+                button["text"]["text"],
+                button["action_id"],
+                button.get("style"),
+                json.loads(button["value"]),
+            )
+            for button in actions["elements"]
+        ]
+        which = {"iid": IDS[index]}
+        assert shown == [
+            ("Send", f"welt_interrupt_form_send_{index}", "primary", which),
+            ("Cancel", f"welt_interrupt_form_cancel_{index}", None, which),
+        ]
 
-    with pytest.raises(ValueError, match="26 interrupts need 52 blocks"):
-        build_interrupt_blocks(button_only)
-    with pytest.raises(ValueError, match="17 interrupts need 51 blocks"):
-        build_interrupt_blocks(mixed)
+
+def test_the_questions_of_a_stop_share_the_markdown_one_message_holds():
+    for count, length in product((1, 2, 3, 25), (100, 480, 481, 6000, 12_000, 13_000)):
+        blocks = build_interrupt_blocks(
+            [
+                Interrupt(id=f"i-{n}", name="q", reason="x" * length)
+                for n in range(count)
+            ]
+        )
+        bodies = [block["text"] for block in blocks if block["type"] == "markdown"]
+        share = 12_000 // count
+        assert len(bodies) == count
+        assert sum(map(len, bodies)) <= 12_000
+        for body in bodies:
+            assert len(body) == min(length, share)
+            assert body.endswith("…") == (length > share)
+
+
+def test_a_stop_renders_whole_or_not_at_all():
+    # A question takes a body and a block a widget; a message holds 50.
+    one = "Continue?"
+    two = {"message": "Which?", "approve": {}, "input": {}}
+    for ones, twos in product(range(27), range(18)):
+        reasons = [*[one] * ones, *[two] * twos]
+        if not reasons:
+            continue
+        interrupts = [
+            Interrupt(id=f"i-{n}", name="q", reason=reason)
+            for n, reason in enumerate(reasons)
+        ]
+        needed = 2 * ones + 3 * twos
+        if needed <= 50:
+            assert len(build_interrupt_blocks(interrupts)) == needed
+        else:
+            says = f"{ones + twos} interrupts need {needed} blocks"
+            with pytest.raises(ValueError, match=says):
+                build_interrupt_blocks(interrupts)
+
+
+def test_a_form_slack_cannot_show_is_refused():
+    for schema in ({"type": "object"}, {}, {"type": "array"}):
+        question = Interrupt(id="i-1", name="q", reason="?", form_schema=schema)
+        with pytest.raises(ValueError, match="i-1 has no form"):
+            build_interrupt_blocks([question])
 
 
 # --- collection state ----------------------------------------------------------
 
 
-def test_initial_state_and_metadata_wrap():
-    interrupts = [
-        Interrupt(id="i-1", name="a", reason=None),
-        Interrupt(id="i-2", name="b", reason=None),
+def _states() -> Iterator[tuple[CollectionState, dict]]:
+    """States with every field left out or set, and the JSON of each."""
+    recorded = [
+        {},
+        {"i-1": ("y", "option", "U1")},
+        {"i-1": (None, "option", "U1"), "日本-3": ({"a": ["b"]}, "form", "U2")},
+        {"i-1": ("true", "input", "U1"), "i-2": (None, "cancel", "U1")},
     ]
-
-    state = initial_collection_state(interrupts, agui_thread_id="t")
-
-    assert state == CollectionState(
-        pending=("i-1", "i-2"), answers={}, agui_thread_id="t"
-    )
-    assert build_collection_metadata(state) == {
-        "event_type": METADATA_EVENT_TYPE,
-        "event_payload": {
-            "agui_thread_id": "t",
-            "pending": ["i-1", "i-2"],
-            "answers": {},
-        },
-    }
-
-
-def test_the_ag_ui_thread_survives_the_message_and_the_answers():
-    interrupts = [Interrupt(id="i-1", name="a", reason=None)]
-    for thread_id in ("thread-1", "日本"):
-        state = initial_collection_state(interrupts, agui_thread_id=thread_id)
-        answered = record_answer(
-            state, interrupt_id="i-1", value=True, source="option", user_id="U1"
-        )
-        assert answered is not None
-        for each in (state, answered):
-            assert each.agui_thread_id == thread_id
-            message = {"metadata": build_collection_metadata(each)}
-            assert parse_collection_state(message) == each
-
-
-def test_an_ag_ui_question_is_resumed_with_what_it_takes():
-    interrupts = [
-        Interrupt(id="i-1", name="a", reason=None, answer_field="name"),
-        Interrupt(id="i-2", name="b", reason=None),
-        Interrupt(id="i-3", name="c", reason=None),
-    ]
-    state = initial_collection_state(interrupts, agui_thread_id="thread-1")
-    for interrupt_id, value, source in (
-        ("i-3", "typed", "input"),
-        ("i-1", "岩本", "input"),
-        ("i-2", {"approved": True}, "option"),
+    messages = ({"id": "a", "role": "user", "content": "日本"},)
+    for answers, held, key, fields, forms, thread in product(
+        recorded,
+        ((), messages),
+        (None, "paused-runs/1.json"),
+        ({}, {"i-1": "name"}),
+        ({}, {"i-2": FORM}),
+        ("thread-1", "日本"),
     ):
-        answered = record_answer(
-            state, interrupt_id=interrupt_id, value=value, source=source, user_id="U1"
+        state = CollectionState(
+            pending=IDS,
+            answers={
+                each: Answer(value=value, source=source, user=user)
+                for each, (value, source, user) in answers.items()
+            },
+            agui_thread_id=thread,
+            agui_messages=held,
+            agui_messages_key=key,
+            agui_answer_fields=fields,
+            agui_forms=forms,
         )
-        assert answered is not None
-        message = {"metadata": build_collection_metadata(answered)}
-        state = parse_collection_state(message)
-        assert state == answered
+        payload = {
+            "pending": list(IDS),
+            "answers": {
+                each: {"value": value, "source": source, "user": user}
+                for each, (value, source, user) in answers.items()
+            },
+            "agui_thread_id": thread,
+        }
+        # What is empty is left out.
+        for name, value in (
+            ("agui_messages", list(held)),
+            ("agui_messages_key", key),
+            ("agui_answer_fields", fields),
+            ("agui_forms", forms),
+        ):
+            if value:
+                payload[name] = value
+        yield state, payload
 
-    assert build_agui_answers(state) == {
-        "i-1": {"name": "岩本"},
-        "i-2": {"approved": True},
-        "i-3": "typed",
+
+def test_a_state_is_carried_whole_as_json():
+    for state, payload in _states():
+        before = deepcopy(state)
+        metadata = build_collection_metadata(state)
+        assert metadata == {"event_type": "welt_interrupt", "event_payload": payload}
+        assert json.loads(json.dumps(metadata)) == metadata
+        assert state == before
+
+
+def test_a_carried_state_is_read_whole():
+    for state, payload in _states():
+        metadata = {"event_type": "welt_interrupt", "event_payload": payload}
+        message = {"text": "?", "metadata": metadata}
+        before = deepcopy(message)
+        assert parse_collection_state(message) == state
+        assert message == before
+
+
+def test_a_message_without_an_intact_state_has_none():
+    absent = object()
+    # Each part of a message with a state, and what makes it none. Questions
+    # asked before Welt spoke AG-UI carry no thread to answer on.
+    broken: dict[str, list[object]] = {
+        "pending": [absent, None, "i-1", [], [1], [""], ["i-1", None], {"i-1": 1}],
+        "answers": [absent, None, "x", []],
+        "agui_thread_id": [absent, None, "", 1],
     }
+    intact = {"pending": ["i-1"], "answers": {}, "agui_thread_id": "t"}
+    for name, values in broken.items():
+        for value in values:
+            payload = {**intact, name: value}
+            if value is absent:
+                del payload[name]
+            metadata = {"event_type": "welt_interrupt", "event_payload": payload}
+            assert parse_collection_state({"metadata": metadata}) is None, payload
+    for message in (
+        None,
+        "not a dict",
+        {},
+        {"metadata": None},
+        {"metadata": "not a dict"},
+        {"metadata": {"event_type": "welt_interrupt"}},
+        {"metadata": {"event_type": "welt_interrupt", "event_payload": "x"}},
+        {"metadata": {"event_type": "other", "event_payload": intact}},
+        {"metadata": {"event_payload": intact}},
+    ):
+        assert parse_collection_state(message) is None, message
+
+
+def test_a_mangled_answer_is_dropped_and_the_others_kept():
+    whole = {"value": "y", "source": "option", "user": "U1"}
+    mangled: list[tuple[object, object]] = [
+        ("i-1", "not a dict"),
+        (1, whole),
+        *(
+            ("i-1", {key: value for key, value in whole.items() if key != left_out})
+            for left_out in whole
+        ),
+        ("i-1", {**whole, "user": 1}),
+        ("i-1", {**whole, "source": "button"}),
+        ("i-1", {**whole, "source": None}),
+    ]
+    for (key, answer), others in product(mangled, ({}, {"i-2": whole})):
+        payload = {
+            "pending": ["i-1", "i-2"],
+            "answers": {key: answer, **others},
+            "agui_thread_id": "t",
+        }
+        metadata = {"event_type": "welt_interrupt", "event_payload": payload}
+        assert parse_collection_state({"metadata": metadata}) == CollectionState(
+            pending=("i-1", "i-2"),
+            answers={
+                each: Answer(value="y", source="option", user="U1") for each in others
+            },
+            agui_thread_id="t",
+        )
+
+
+def test_a_new_message_waits_for_every_question_and_keeps_what_answers_it():
+    kinds: list[dict] = [{}, {"answer_field": "name"}, {"form_schema": FORM}]
+    for count, held in product(range(1, 4), ((), ({"id": "a", "role": "user"},))):
+        for chosen in product(kinds, repeat=count):
+            interrupts = [
+                Interrupt(id=IDS[n], name="q", reason=None, **kind)
+                for n, kind in enumerate(chosen)
+            ]
+            state = initial_collection_state(
+                interrupts, agui_thread_id="t", agui_messages=held
+            )
+            assert state.pending == IDS[:count]
+            assert state.answers == {}
+            assert (state.agui_thread_id, state.agui_messages) == ("t", held)
+            assert state.agui_messages_key is None
+            for interrupt_id, kind in zip(IDS, chosen, strict=False):
+                field = state.agui_answer_fields.get(interrupt_id)
+                assert field == kind.get("answer_field")
+                form = state.agui_forms.get(interrupt_id)
+                assert form == kind.get("form_schema")
+
+
+EMPTY = CollectionState(pending=IDS, answers={}, agui_thread_id="t")
+
+
+def test_an_answer_replaces_only_the_one_to_its_own_question():
+    earlier = Answer(value="y", source="option", user="U1")
+    for answered, source, value in product(
+        product((False, True), repeat=len(IDS)), ANSWER_SOURCES, VALUES
+    ):
+        state = replace(
+            EMPTY,
+            answers={
+                each: earlier for each, yes in zip(IDS, answered, strict=True) if yes
+            },
+        )
+        before = deepcopy(state)
+        for asked in IDS:
+            updated = record_answer(
+                state, interrupt_id=asked, value=value, source=source, user_id="U2"
+            )
+            answer = Answer(value=value, source=source, user="U2")
+            assert updated == replace(state, answers={**state.answers, asked: answer})
+            assert state == before
+        # A question this message does not ask is not answered here.
+        for other in ("i-9", ""):
+            assert (
+                record_answer(
+                    state, interrupt_id=other, value=value, source=source, user_id="U2"
+                )
+                is None
+            )
+
+
+def test_a_stop_is_answered_once_every_question_is():
+    answer = Answer(value=None, source="option", user="U1")
+    for answered in product((False, True), repeat=len(IDS)):
+        chosen = [each for each, yes in zip(IDS, answered, strict=True) if yes]
+        for extra in ([], ["i-9"]):
+            state = replace(EMPTY, answers=dict.fromkeys([*chosen, *extra], answer))
+            assert is_fully_answered(state) == all(answered)
+
+
+def test_the_agent_gets_each_answer_as_its_question_takes_it():
+    # The widget an answer came from, whether the question has a field for
+    # it, and what the agent then gets.
+    for answers in product(
+        product(ANSWER_SOURCES, (None, "name"), ("岩本", {"approved": True})),
+        repeat=2,
+    ):
+        state = CollectionState(
+            pending=IDS[:2],
+            # Answered last to first; the agent gets them as they were asked.
+            answers={
+                each: Answer(value=value, source=source, user="U1")
+                for each, (source, _, value) in reversed(
+                    [*zip(IDS, answers, strict=False)]
+                )
+            },
+            agui_thread_id="t",
+            agui_answer_fields={
+                each: field
+                for each, (_, field, _) in zip(IDS, answers, strict=False)
+                if field is not None
+            },
+        )
+        sent = build_agui_answers(state)
+        assert list(sent) == list(IDS[:2])
+        for each, (source, field, value) in zip(IDS, answers, strict=False):
+            if source == "cancel":
+                assert sent[each] is CANCELLED
+            elif source == "input" and field is not None:
+                assert sent[each] == {field: value}
+            else:
+                assert sent[each] == value
 
 
 def _call(call_id: str, token: str = "") -> dict:
@@ -534,1120 +756,499 @@ def _call(call_id: str, token: str = "") -> dict:
     }
 
 
-def test_a_state_says_where_its_messages_are_kept():
-    interrupts = [Interrupt(id="i-1", name="a", reason=None)]
-    small = initial_collection_state(
-        interrupts, agui_thread_id="t", agui_messages=({"id": "a", "role": "user"},)
-    )
-    large = replace(small, agui_messages=({**small.agui_messages[0], "c": "x" * 4000},))
-    stored = replace(small, agui_messages=(), agui_messages_key="paused-runs/1.json")
-
-    assert fits_metadata(small)
-    assert not fits_metadata(large)
-    assert parse_collection_state({"metadata": build_collection_metadata(stored)}) == (
-        stored
-    )
-
-
-def test_answers_have_room_up_to_the_limit_whatever_else_is_held():
-    state = initial_collection_state(
-        [Interrupt(id="i-1", name="a", reason=None), Interrupt("i-2", "b", None)],
-        agui_thread_id="t",
-        agui_messages=({"id": "a", "role": "user", "content": "x" * 4000},),
-    )
-    for character, size in (("x", 1), ("/", 2), ("\u3042", 6)):
-        answered = [
-            record_answer(
-                state,
-                interrupt_id="i-1",
-                value=character * length,
-                source="input",
-                user_id="U1",
-            )
-            for length in (3000 // size, 4000 // size)
+def test_only_calls_without_a_result_are_open():
+    for calls in product((None, "waits", "answered"), repeat=3):
+        asked = [n for n, each in enumerate(calls) if each is not None]
+        waiting = [n for n in asked if calls[n] == "waits"]
+        results = [
+            {"id": f"r-{n}", "role": "tool", "toolCallId": f"c-{n}", "content": "x"}
+            for n in asked
+            if n not in waiting
         ]
-        kept, dropped = (answer for answer in answered if answer is not None)
-        assert has_room_for_answers(kept)
-        carried = parse_collection_state({"metadata": build_collection_metadata(kept)})
-        assert carried is not None
-        assert carried.answers == kept.answers
-        assert not has_room_for_answers(dropped)
+        said = {"id": "a-0", "role": "assistant", "content": "Hm."}
+        user = {"id": "u-0", "role": "user", "content": "hi"}
+        together = [
+            {
+                "id": "a-1",
+                "role": "assistant",
+                "content": "Let me see.",
+                "toolCalls": [_call(f"c-{n}") for n in asked],
+            }
+        ]
+        apart = [
+            {"id": f"a-{n}", "role": "assistant", "toolCalls": [_call(f"c-{n}")]}
+            for n in asked
+        ]
+        for messages, expected in (
+            (
+                together,
+                [
+                    {
+                        "id": "a-1",
+                        "role": "assistant",
+                        "toolCalls": [_call(f"c-{n}") for n in waiting],
+                    }
+                ]
+                if waiting
+                else [],
+            ),
+            (apart, [apart[asked.index(n)] for n in waiting]),
+        ):
+            given = [user, said, *messages, *results]
+            before = deepcopy(given)
+            assert open_calls(given) == tuple(expected)
+            assert given == before
 
 
-def test_the_overflow_notice_goes_last_where_there_is_room():
-    for count in (2, 49):
-        blocks = [{"type": "divider"} for _ in range(count)]
-        *rest, notice = add_overflow_notice(blocks, "too large")
-        assert rest == blocks
-        assert notice["elements"] == [{"type": "plain_text", "text": "too large"}]
-    full = [{"type": "divider"} for _ in range(50)]
-    assert add_overflow_notice(full, "too large") == full
+# What Slack counts a character as: 1 for a letter, 2 for a slash, 6 for a
+# kana. It drops metadata of more than 4,000 bytes, and the sizes below leave
+# room for the JSON around the text.
+COSTS = (("x", 1), ("/", 2), ("あ", 6))
 
 
 def test_held_messages_are_kept_as_far_as_the_metadata_has_room():
-    # What Slack counts: 1 for a letter, 2 for a slash, 6 for a kana.
     # A run that called two tools, got one result, and stopped on the other.
-    for filler, cost in (("x", 1), ("/", 2), ("あ", 6)):
-        for size in (0, 300, 600, 3000, 5000):
-            for token in ("t", "t" * 800, "t" * 5000):
-                paused = {
-                    "id": "a-1",
-                    "role": "assistant",
-                    "content": "Let me see.",
-                    "toolCalls": [_call("c-1"), _call("c-2", token)],
-                }
-                result = {
-                    "id": "r-1",
-                    "role": "tool",
-                    "toolCallId": "c-1",
-                    "content": filler * size,
-                }
-                waiting = {
-                    "id": "a-1",
-                    "role": "assistant",
-                    "toolCalls": [_call("c-2", token)],
-                }
-                state = CollectionState(
-                    pending=("c-2",),
-                    answers={},
-                    agui_thread_id="thread-1",
-                    agui_messages=(paused, result),
-                )
-
-                metadata = build_collection_metadata(state)
-                read = parse_collection_state({"metadata": metadata})
-
-                assert read is not None
-                assert read.pending == ("c-2",)
-                if len(token) == 5000:
-                    assert read.agui_messages == ()
-                elif cost * size + len(token) <= 3000:
-                    assert read.agui_messages == (paused, result)
-                elif cost * size > 4000:
-                    assert read.agui_messages == (waiting,)
-                else:
-                    assert read.agui_messages in ((paused, result), (waiting,))
-
-
-def test_metadata_carries_only_json_types():
-    state = CollectionState(
-        pending=("i-1",),
-        answers={"i-1": Answer(value="y", source="option", user="U1")},
-        agui_thread_id="t",
-    )
-
-    payload = build_collection_metadata(state)["event_payload"]
-
-    assert payload == {
-        "pending": ["i-1"],
-        "answers": {"i-1": {"value": "y", "source": "option", "user": "U1"}},
-        "agui_thread_id": "t",
-    }
-
-
-def test_collection_state_rejects_foreign_or_broken_messages():
-    intact = {"agui_thread_id": "t", "pending": ["i-1"], "answers": {}}
-    broken = [
-        "not a dict",
-        {},
-        {"metadata": "not a dict"},
-        {"metadata": {"event_type": "other", "event_payload": intact}},
-        {"metadata": {"event_type": METADATA_EVENT_TYPE, "event_payload": "x"}},
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"agui_thread_id": "t", "answers": {}},
-            }
-        },
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"agui_thread_id": "t", "pending": [], "answers": {}},
-            }
-        },
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {
-                    "agui_thread_id": "t",
-                    "pending": "i-1",
-                    "answers": {},
-                },
-            }
-        },
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {"agui_thread_id": "t", "pending": [1], "answers": {}},
-            }
-        },
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {
-                    "agui_thread_id": "t",
-                    "pending": [""],
-                    "answers": {},
-                },
-            }
-        },
-        {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {
-                    "agui_thread_id": "t",
-                    "pending": ["i-1"],
-                    "answers": "x",
-                },
-            }
-        },
-    ]
-    # A question an earlier release asked over the welt-io wire carries no
-    # AG-UI thread to answer on.
-    broken += [
-        {"metadata": {"event_type": METADATA_EVENT_TYPE, "event_payload": payload}}
-        for payload in (
-            {"pending": ["i-1"], "answers": {}},
-            {"agui_thread_id": "", "pending": ["i-1"], "answers": {}},
-            {"agui_thread_id": 1, "pending": ["i-1"], "answers": {}},
-        )
-    ]
-
-    for message in broken:
-        assert parse_collection_state(message) is None, message
-
-
-def test_a_mangled_answer_is_dropped_leaving_its_question_pending():
-    mangled = [
-        "not a dict",
-        {"user": "U1"},
-        {"value": "y", "source": "option"},
-        {"value": "y", "source": "option", "user": 1},
-        {"value": "y", "user": "U1"},
-        {"value": "y", "source": "button", "user": "U1"},
-    ]
-
-    for answer in mangled:
-        message = {
-            "metadata": {
-                "event_type": METADATA_EVENT_TYPE,
-                "event_payload": {
-                    "agui_thread_id": "t",
-                    "pending": ["i-1"],
-                    "answers": {"i-1": answer},
-                },
-            }
+    for (filler, cost), size, token in product(
+        COSTS, (0, 300, 600, 3000, 5000), ("t", "t" * 800, "t" * 5000)
+    ):
+        paused = {
+            "id": "a-1",
+            "role": "assistant",
+            "content": "Let me see.",
+            "toolCalls": [_call("c-1"), _call("c-2", token)],
         }
-
-        state = parse_collection_state(message)
-
-        assert state == CollectionState(
-            pending=("i-1",), answers={}, agui_thread_id="t"
-        ), answer
-        assert is_fully_answered(state) is False
-
-
-def test_an_answer_under_a_non_string_id_is_dropped():
-    message = {
-        "metadata": {
-            "event_type": METADATA_EVENT_TYPE,
-            "event_payload": {
-                "agui_thread_id": "t",
-                "pending": ["i-1"],
-                "answers": {1: {"value": "y", "source": "option", "user": "U1"}},
-            },
+        result = {
+            "id": "r-1",
+            "role": "tool",
+            "toolCallId": "c-1",
+            "content": filler * size,
         }
-    }
-
-    assert parse_collection_state(message) == CollectionState(
-        pending=("i-1",), answers={}, agui_thread_id="t"
-    )
-
-
-def test_record_answer_overwrites_an_earlier_answer():
-    state = CollectionState(
-        pending=("i-1",),
-        answers={"i-1": Answer(value="y", source="option", user="U1")},
-        agui_thread_id="t",
-    )
-
-    updated = record_answer(
-        state,
-        interrupt_id="i-1",
-        value="n",
-        source="option",
-        user_id="U2",
-    )
-
-    assert updated is not None
-    assert updated.answers["i-1"] == Answer(value="n", source="option", user="U2")
+        waiting = {
+            "id": "a-1",
+            "role": "assistant",
+            "toolCalls": [_call("c-2", token)],
+        }
+        state = replace(EMPTY, agui_messages=(paused, result))
+        payload = build_collection_metadata(state)["event_payload"]
+        assert payload["pending"] == list(IDS)
+        kept = payload.get("agui_messages")
+        if len(token) == 5000:
+            assert kept is None
+        elif cost * size + len(token) <= 3000:
+            assert kept == [paused, result]
+        elif cost * size > 4000:
+            assert kept == [waiting]
+        else:
+            assert kept in ([paused, result], [waiting])
 
 
-def test_record_answer_rejects_an_unknown_interrupt():
-    state = CollectionState(pending=("i-1",), answers={}, agui_thread_id="t")
+def test_what_slack_would_drop_does_not_fit():
+    for (filler, cost), held in product(COSTS, (False, True)):
+        for size, fits in ((3000 // cost, True), (4000 // cost, False)):
+            text = filler * size
+            message = {"id": "a", "role": "user", "content": text}
+            answer = Answer(value=text, source="input", user="U1")
+            state = (
+                replace(EMPTY, agui_messages=(message,))
+                if held
+                else replace(EMPTY, answers={"i-1": answer})
+            )
+            assert fits_metadata(state) == fits, (filler, held)
 
-    assert (
-        record_answer(
-            state,
-            interrupt_id="i-9",
-            value="y",
-            source="option",
-            user_id="U1",
-        )
-        is None
-    )
+
+def test_answers_have_room_up_to_the_limit_whatever_else_is_held():
+    large = ({"id": "a", "role": "user", "content": "x" * 4000},)
+    for (filler, cost), held in product(COSTS, ((), large)):
+        for size, fits in ((3000 // cost, True), (4000 // cost, False)):
+            answer = Answer(value=filler * size, source="input", user="U1")
+            state = replace(EMPTY, answers={"i-1": answer}, agui_messages=held)
+            assert has_room_for_answers(state) == fits
 
 
-# --- answering a stop, end to end ----------------------------------------------
+def test_the_overflow_notice_goes_last_where_there_is_room():
+    for count, text in product(range(51), ("too large", "日本 <b>")):
+        blocks: list[dict] = [{"type": "divider"} for _ in range(count)]
+        before = deepcopy(blocks)
+        noticed = add_overflow_notice(blocks, text)
+        notice = {"type": "context", "elements": [_plain(text)]}
+        assert noticed == ([*before, notice] if count < 50 else before)
+        assert blocks == before
 
-# Reasons, each with the answers its widgets submit, in the order the
-# reason contract renders them: approve, reject, the reason's own options,
-# then the free-text field (whose answer is whatever was typed).
-_ANSWERABLE_REASONS: list[tuple[object, list[tuple[str, object]]]] = [
-    ("Continue?", [("option", True), ("option", False)]),
-    (None, [("option", True), ("option", False)]),
-    (
-        {
-            "message": "Pick",
-            "options": [
-                {"value": value}
-                for value in (None, 42, "approve", {"decision": "hold"}, True, "日本")
-            ],
-        },
-        [
-            ("option", value)
-            for value in (None, 42, "approve", {"decision": "hold"}, True, "日本")
-        ],
-    ),
-    (
-        {"message": "Which city?", "input": {"label": "City"}},
-        # Typed text that reads like an option's value is still typed text.
-        [("input", "Tokyo"), ("input", "true"), ("input", "n")],
-    ),
-    (
-        {
-            "message": "Deploy?",
-            "approve": {},
-            "reject": {"label": "No"},
-            "options": [{"value": "later"}],
-            "input": {"multiline": True},
-        },
-        [("option", True), ("option", False), ("option", "later"), ("input", "y")],
-    ),
+
+# --- reading a press ------------------------------------------------------------
+
+# What a button may carry that is no answer of Welt's.
+NO_ENVELOPE: list[object] = [
+    None,
+    42,
+    "",
+    "not json",
+    "[]",
+    '"a string"',
+    json.dumps({"v": "y"}),
+    json.dumps({"iid": "", "v": "y"}),
+    json.dumps({"iid": 1, "v": "y"}),
 ]
 
 
-def _press(blocks: list, question: int, choice: int, typed: object) -> dict:
-    """Build the block_actions action Slack sends for one widget."""
-    widgets = [
-        block
-        for block in blocks
-        if block.get("block_id", "").startswith(f"welt_interrupt_q_{question}_")
-    ]
-    buttons = [
-        element
-        for block in widgets
-        if block["type"] == "actions"
-        for element in block["elements"]
-    ]
-    if choice < len(buttons):
-        button = buttons[choice]
-        return {
-            "type": "button",
-            "action_id": button["action_id"],
-            "value": button["value"],
-        }
-    (field,) = [block for block in widgets if block["type"] == "input"]
-    return {
-        "type": "plain_text_input",
-        "action_id": field["element"]["action_id"],
-        "value": typed,
-    }
-
-
-def test_every_answer_given_is_the_answer_the_agent_gets():
-    ids = ("i-1", "i-2", "日本-3")
-    for count in (1, 2):
-        for picked in product(range(len(_ANSWERABLE_REASONS)), repeat=count):
-            interrupts = [
-                Interrupt(id=ids[n], name="q", reason=_ANSWERABLE_REASONS[k][0])
-                for n, k in enumerate(picked)
-            ]
-            answer_sets = [_ANSWERABLE_REASONS[k][1] for k in picked]
-            for choices in product(*(range(len(a)) for a in answer_sets)):
-                for order in (range(count), reversed(range(count))):
-                    blocks = build_interrupt_blocks(interrupts)
-                    message = {
-                        "blocks": blocks,
-                        "metadata": build_collection_metadata(
-                            initial_collection_state(interrupts, agui_thread_id="t")
-                        ),
-                    }
-                    expected: dict[str, object] = {}
-                    recorded = initial_collection_state(interrupts, agui_thread_id="t")
-                    for step, question in enumerate(order):
-                        source, value = answer_sets[question][choices[question]]
-                        action = _press(
-                            message["blocks"], question, choices[question], value
-                        )
-                        iid = interrupts[question].id
-                        assert parse_action_answer(action) == (iid, value, source)
-
-                        # The state rides in metadata, which is JSON in Slack.
-                        metadata = json.loads(json.dumps(message["metadata"]))
-                        state = parse_collection_state({"metadata": metadata})
-                        assert state == recorded
-                        assert state.pending == ids[:count]
-                        before = deepcopy(state)
-                        updated = record_answer(
-                            state,
-                            interrupt_id=iid,
-                            value=value,
-                            source=source,
-                            user_id=f"U{step}",
-                        )
-                        assert state == before
-                        assert updated is not None
-                        expected[iid] = value
-
-                        replaced = replace_answered_blocks(
-                            message["blocks"],
-                            action_id=action["action_id"],
-                            presser_name="iwamot",
-                            answer=value,
-                        )
-                        assert replaced is not None
-                        # The question's widgets are gone, so it cannot be
-                        # answered again; the other questions' remain.
-                        assert _press_ids(replaced) == _press_ids(
-                            message["blocks"]
-                        ) - _question_press_ids(message["blocks"], question)
-                        message = {
-                            "blocks": replaced,
-                            "metadata": build_collection_metadata(updated),
-                        }
-                        assert is_fully_answered(updated) == (step == count - 1)
-                        recorded = updated
-                    state = parse_collection_state(message)
-                    assert state == recorded
-                    assert state is not None
-                    answers = build_agui_answers(state)
-                    assert answers == expected
-                    assert list(answers) == list(ids[:count])
-
-
-def _press_ids(blocks: list) -> set[str]:
-    return {
-        element["action_id"]
-        for block in blocks
-        if block["type"] == "actions"
-        for element in block["elements"]
-    } | {block["element"]["action_id"] for block in blocks if block["type"] == "input"}
-
-
-def _question_press_ids(blocks: list, question: int) -> set[str]:
-    return _press_ids(
-        [
-            block
-            for block in blocks
-            if block.get("block_id", "").startswith(f"welt_interrupt_q_{question}_")
-        ]
-    )
-
-
-# --- parse_button_value ---------------------------------------------------------
-
-
-def test_malformed_button_values_are_rejected():
-    malformed = [
-        None,
-        42,
-        "not json",
-        '"a string"',
-        json.dumps({"v": "y"}),
-        json.dumps({"iid": "", "v": "y"}),
-        json.dumps({"iid": 1, "v": "y"}),
-        json.dumps({"iid": "i-1"}),
-    ]
-
-    for value in malformed:
+def test_a_button_answers_with_the_value_it_was_given():
+    for interrupt_id, value in product(IDS, (*VALUES, False, 1, "", ["a", None])):
+        for spaced in (None, (",", ":")):
+            carried = json.dumps({"iid": interrupt_id, "v": value}, separators=spaced)
+            read = parse_button_value(carried)
+            # As JSON, so that True and 1 are told apart.
+            assert json.dumps(read) == json.dumps([interrupt_id, value])
+            action = {"type": "button", "action_id": "welt_interrupt_0_1"}
+            pressed = parse_action_answer({**action, "value": carried})
+            assert json.dumps(pressed) == json.dumps([interrupt_id, value, "option"])
+    for value in (*NO_ENVELOPE, json.dumps({"iid": "i-1"})):
         assert parse_button_value(value) is None, value
 
 
-def test_malformed_actions_are_rejected():
-    malformed = [
-        "not a dict",
-        {"type": "plain_text_input", "action_id": "other_input", "value": "x"},
-        {
-            "type": "plain_text_input",
-            "action_id": "welt_interrupt_input_",
-            "value": "x",
-        },
-        {"type": "plain_text_input", "action_id": "welt_interrupt_input_i-1"},
-        {
-            "type": "plain_text_input",
-            "action_id": "welt_interrupt_input_i-1",
-            "value": "",
-        },
-        {"type": "plain_text_input", "action_id": 42, "value": "x"},
-        {"type": "button", "action_id": "welt_interrupt_0_0", "value": "not json"},
-    ]
+def test_a_press_that_carries_no_answer_is_none():
+    for value in NO_ENVELOPE:
+        for action_id in (
+            "welt_interrupt_0_0",
+            "welt_interrupt_form_send_0",
+            "welt_interrupt_form_cancel_0",
+        ):
+            action = {"type": "button", "action_id": action_id, "value": value}
+            # A form's buttons carry the question alone.
+            asks_nothing = value != json.dumps({"iid": "i-1"})
+            assert (parse_action_answer(action) is None) == asks_nothing
+    for action in (None, "not a dict", {}):
+        assert parse_action_answer(action) is None
 
-    for action in malformed:
-        assert parse_action_answer(action) is None, action
+
+def test_typed_text_answers_the_question_its_field_names():
+    # Text that reads like an option's value is still typed text.
+    texts = ("Tokyo", "true", "n", " ", '{"iid":"i-9","v":1}')
+    ids: list[tuple[object, str | None]] = [
+        *((f"welt_interrupt_input_{each}", each) for each in IDS),
+        ("welt_interrupt_input_", None),
+        ("other_input", None),
+        ("x_welt_interrupt_input_i-1", None),
+        (42, None),
+        (None, None),
+    ]
+    for (action_id, asked), text in product(ids, (*texts, "", None, 1)):
+        action = {"type": "plain_text_input", "action_id": action_id, "value": text}
+        expected = (asked, text, "input") if asked and text in texts else None
+        assert parse_action_answer(action) == expected
+
+
+def test_a_forms_buttons_name_their_question_and_which_was_pressed():
+    for interrupt_id, index in product(IDS, (0, 1, 10)):
+        for label, source in (("send", "form"), ("cancel", "cancel")):
+            action = {
+                "type": "button",
+                "action_id": f"welt_interrupt_form_{label}_{index}",
+                "value": json.dumps({"iid": interrupt_id}),
+            }
+            assert parse_action_answer(action) == (interrupt_id, None, source)
 
 
 # --- replace_answered_blocks ----------------------------------------------------
 
 
-def _button(action_id: str, label: str) -> dict:
-    return {
-        "type": "button",
-        "text": {"type": "plain_text", "text": label},
-        "action_id": action_id,
-        "value": "{}",
-    }
-
-
-def test_pressed_row_becomes_a_receipt_with_the_presser():
-    blocks = [
-        {"type": "markdown", "text": "First?"},
-        {
-            "type": "actions",
-            "elements": [_button("welt_interrupt_0_0", "Deploy <now>")],
-        },
-        {"type": "markdown", "text": "Second?"},
-        {"type": "actions", "elements": [_button("welt_interrupt_1_0", "Go")]},
-    ]
-
-    updated = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_0_0",
-        presser_name="Takashi Iwamoto",
-        answer="approve",
-    )
-
-    assert updated is not None
-    assert updated[0] == blocks[0]
-    assert updated[1] == {
-        "type": "context",
-        "elements": [
-            {
-                "type": "plain_text",
-                "text": "“Deploy <now>” — answered by Takashi Iwamoto",
+def test_an_answered_question_becomes_one_receipt_and_the_rest_stays():
+    # Eleven questions, so that the second is told from the tenth and on.
+    for kind, other, index in product(
+        range(len(QUESTIONS)), range(len(QUESTIONS)), (0, 1, 10)
+    ):
+        kinds = [other] * 11
+        kinds[index] = kind
+        asked = [_question_blocks(each, n, f"i-{n}") for n, each in enumerate(kinds)]
+        blocks = [block for question in asked for block in question]
+        before = deepcopy(blocks)
+        _, buttons, text_field = QUESTIONS[kind]
+        presses: list[tuple[str, object, str]] = [
+            (f"welt_interrupt_{index}_{n}", value, label)
+            for n, (value, label, _) in enumerate(buttons)
+        ]
+        if text_field is not None:
+            # A text field submits text; the receipt can show anything.
+            field = f"welt_interrupt_input_i-{index}"
+            presses += [
+                (field, "Tokyo & <Yokohama>", "Tokyo & <Yokohama>"),
+                (field, {"picked": "日本語"}, '{"picked": "日本語"}'),
+            ]
+        for action_id, answer, shown in presses:
+            receipt = {
+                "type": "context",
+                "elements": [_plain(f"“{shown}” — answered by A <b>")],
             }
-        ],
-    }
-    assert updated[2] == blocks[2]
-    assert updated[3] == blocks[3]
+            expected = [
+                block
+                for n, question in enumerate(asked)
+                for block in ([question[0], receipt] if n == index else question)
+            ]
+            replaced = replace_answered_blocks(
+                blocks, action_id=action_id, presser_name="A <b>", answer=answer
+            )
+            assert replaced == expected
+            assert blocks == before
+            # Once answered, it is not answered again.
+            assert (
+                replace_answered_blocks(
+                    expected, action_id=action_id, presser_name="B", answer=answer
+                )
+                is None
+            )
 
 
-def test_a_field_receipt_renders_an_answer_that_is_not_text():
-    # A text field submits text, so this is the receipt saying what it would
-    # show for anything else rather than a claim that a field could send it.
-    # `ensure_ascii=False` keeps the rendering readable to the people in the
-    # thread, unlike the wire payload, which travels escaped.
-    blocks = [
-        {
-            "type": "input",
-            "element": {
-                "type": "plain_text_input",
-                "action_id": "welt_interrupt_0_input",
-            },
-            "label": {"type": "plain_text", "text": "Answer"},
-        }
-    ]
-
-    updated = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_0_input",
-        presser_name="Takashi Iwamoto",
-        answer={"picked": "日本語"},
-    )
-
-    assert updated == [
-        {
-            "type": "context",
-            "elements": [
-                {
-                    "type": "plain_text",
-                    "text": '“{"picked": "日本語"}” — answered by Takashi Iwamoto',
-                }
-            ],
-        }
-    ]
-
-
-def test_replacement_without_the_pressed_button_returns_none():
-    blocks = [
-        {"type": "actions", "elements": [_button("welt_interrupt_0_0", "Go")]},
-    ]
-
-    assert (
-        replace_answered_blocks(blocks, action_id="other", presser_name="x", answer="y")
-        is None
-    )
-    assert (
-        replace_answered_blocks(
-            "not a list", action_id="a", presser_name="x", answer="y"
+def test_a_receipt_is_cut_to_what_a_line_holds():
+    [body, field] = _question_blocks(2, 0, "i-1")
+    for length in (1, 2900, 3000, 4000):
+        replaced = replace_answered_blocks(
+            [body, field],
+            action_id="welt_interrupt_input_i-1",
+            presser_name="T",
+            answer="x" * length,
         )
-        is None
-    )
+        assert replaced is not None
+        text = replaced[1]["elements"][0]["text"]
+        whole = f"“{'x' * length}” — answered by T"
+        assert len(text) == min(len(whole), 3000)
+        assert text == whole if len(whole) <= 3000 else text.endswith("x…")
 
 
-def test_answered_text_field_receipt_echoes_the_submitted_text():
-    blocks = [
-        {"type": "markdown", "text": "Which city?"},
-        {
-            "type": "input",
-            "dispatch_action": True,
-            "label": {"type": "plain_text", "text": "City"},
-            "element": {
-                "type": "plain_text_input",
-                "action_id": "welt_interrupt_input_i-1",
-            },
-        },
-    ]
+def test_only_the_block_that_was_pressed_is_replaced_when_ids_say_no_more():
+    def button(action_id: str, text: object) -> dict:
+        return {"type": "button", "text": text, "action_id": action_id}
 
-    updated = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_input_i-1",
-        presser_name="Takashi",
-        answer="Tokyo & <Yokohama>",
-    )
-
-    assert updated is not None
-    assert updated[1] == {
-        "type": "context",
-        "elements": [
-            {
-                "type": "plain_text",
-                "text": "“Tokyo & <Yokohama>” — answered by Takashi",
-            }
-        ],
-    }
-
-
-def test_input_block_with_a_different_action_id_is_kept():
-    blocks = [
-        {
-            "type": "input",
-            "element": {"type": "plain_text_input", "action_id": "other"},
-        },
-    ]
-
-    assert (
-        replace_answered_blocks(
-            blocks, action_id="welt_interrupt_input_i-1", presser_name="x", answer="y"
-        )
-        is None
-    )
-
-
-def test_replacement_skips_unreadable_blocks_and_elements():
-    blocks = [
+    # Whatever has no widget of the question is kept as it came.
+    foreign: list[object] = [
         "not a dict",
         {"type": "actions", "elements": "not a list"},
         {"type": "actions", "elements": ["not a dict"]},
-        {
-            "type": "actions",
-            "elements": [
-                {"type": "button", "action_id": "welt_interrupt_0_0"},
-            ],
-        },
-    ]
-
-    updated = replace_answered_blocks(
-        blocks, action_id="welt_interrupt_0_0", presser_name="x", answer="y"
-    )
-
-    assert updated is not None
-    assert updated[:3] == blocks[:3]
-    # The pressed button had no readable label, so the receipt gets a stand-in.
-    assert updated[3]["elements"][0]["text"] == "“Selected” — answered by x"
-
-
-def test_context_notice_joins_the_last_receipt_line():
-    blocks = [
-        {"type": "markdown", "text": "Deploy?"},
-        {
-            "type": "context",
-            "elements": [{"type": "plain_text", "text": "“Go” — answered by T"}],
-        },
-    ]
-
-    updated = append_context_notice(blocks, ":warning: Could not resume.")
-
-    assert updated == [
-        blocks[0],
-        {
-            "type": "context",
-            "elements": [
-                {"type": "plain_text", "text": "“Go” — answered by T"},
-                {"type": "plain_text", "text": ":warning: Could not resume."},
-            ],
-        },
-    ]
-
-
-def test_a_notice_on_an_answered_stop_fits_one_message():
-    # Two blocks a question (body and buttons) can fill a message to the
-    # limit, and answering leaves the count as it was. A question with a text
-    # field takes three, and its answer gives one back.
-    reasons = (
-        "Continue?",
-        {"message": "Pick", "options": [{"value": "a"}, {"value": "b"}]},
-        {"message": "City?", "options": [{"value": "x"}], "input": {"label": "C"}},
-    )
-    notice = ":warning: Could not resume."
-    for count in range(1, 26):
-        for first, last in product(range(len(reasons)), repeat=2):
-            kinds = [first] * (count - 1) + [last]
-            interrupts = [
-                Interrupt(id=f"i-{n}", name="q", reason=reasons[k])
-                for n, k in enumerate(kinds)
-            ]
-            try:
-                blocks = build_interrupt_blocks(interrupts)
-            except ValueError:
-                continue  # refused before it is shown: more than one message
-            for question in range(count):
-                action = _press(blocks, question, 0, "x")
-                replaced = replace_answered_blocks(
-                    blocks,
-                    action_id=action["action_id"],
-                    presser_name="iwamot",
-                    answer=action["value"],
-                )
-                assert replaced is not None
-                blocks = replaced
-            before = deepcopy(blocks)
-
-            noticed = append_context_notice(blocks, notice)
-
-            case = (count, kinds)
-            assert blocks == before, case
-            # Everything shown stays, and the notice reads last, at the end
-            # of the last question's receipt line.
-            assert len(noticed) == len(blocks) <= 50, case
-            assert noticed[:-1] == blocks[:-1], case
-            assert noticed[-1] == {
-                **blocks[-1],
-                "elements": [
-                    *blocks[-1]["elements"],
-                    {"type": "plain_text", "text": notice},
-                ],
-            }, case
-            assert noticed[-1]["type"] == "context", case
-            assert len(noticed[-1]["elements"]) <= 10, case
-
-
-def test_mixed_question_widgets_share_a_group_and_retire_together():
-    reason = {
-        "message": "Which city?",
-        "options": [{"value": "tokyo", "label": "Tokyo"}],
-        "input": {"label": "City"},
-    }
-    blocks = build_interrupt_blocks([Interrupt(id="i-1", name="q", reason=reason)])
-
-    assert [block["type"] for block in blocks] == ["markdown", "actions", "input"]
-    assert blocks[1]["block_id"] == "welt_interrupt_q_0_options"
-    assert blocks[2]["block_id"] == "welt_interrupt_q_0_input"
-
-    # Answered via button: the text field retires with the button row.
-    by_button = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_0_0",
-        presser_name="Takashi",
-        answer="tokyo",
-    )
-    assert by_button is not None
-    assert [block["type"] for block in by_button] == ["markdown", "context"]
-    assert by_button[1]["elements"][0]["text"] == "“Tokyo” — answered by Takashi"
-
-    # Answered via the field: the button row retires with it.
-    by_text = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_input_i-1",
-        presser_name="Takashi",
-        answer="Osaka",
-    )
-    assert by_text is not None
-    assert [block["type"] for block in by_text] == ["markdown", "context"]
-    assert by_text[1]["elements"][0]["text"] == "“Osaka” — answered by Takashi"
-
-
-def test_answering_one_question_keeps_the_other_questions_widgets():
-    interrupts = [
-        Interrupt(id="i-1", name="a", reason="First?"),
-        Interrupt(id="i-2", name="b", reason="Second?"),
-    ]
-    blocks = build_interrupt_blocks(interrupts)
-    assert [block["type"] for block in blocks] == ["markdown", "actions"] * 2
-
-    updated = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_0_0",
-        presser_name="Takashi",
-        answer="y",
-    )
-
-    assert updated is not None
-    assert [block["type"] for block in updated] == [
-        "markdown",
-        "context",
-        "markdown",
-        "actions",
-    ]
-    assert updated[2:] == blocks[2:]
-
-
-def test_a_widget_id_without_a_suffix_retires_only_the_pressed_block():
-    # A bare group id carries no widget suffix, so it groups with nothing;
-    # the pressed block retires alone.
-    blocks = [
-        {
-            "type": "actions",
-            "block_id": "welt_interrupt_q_0",
-            "elements": [_button("welt_interrupt_0_0", "Go")],
-        },
+        {"type": "input", "element": "not a dict"},
+        {"type": "input", "element": {"action_id": "other"}},
         {
             "type": "actions",
             "block_id": "welt_interrupt_q_1",
-            "elements": [_button("welt_interrupt_1_0", "Later")],
+            "elements": [button("welt_interrupt_1_0", _plain("Later"))],
         },
     ]
+    labels: list[tuple[object, str]] = [
+        (_plain("Go"), "Go"),
+        # A button without a readable label gets a stand-in.
+        (None, "Selected"),
+        (_plain(""), "Selected"),
+    ]
+    for (text, shown), block_id in product(labels, ({}, {"block_id": "q_0"})):
+        pressed = {
+            "type": "actions",
+            **block_id,
+            "elements": [button("welt_interrupt_0_0", text)],
+        }
+        receipt = {
+            "type": "context",
+            "elements": [_plain(f"“{shown}” — answered by x")],
+        }
+        for position in range(len(foreign) + 1):
+            replaced = replace_answered_blocks(
+                [*foreign[:position], pressed, *foreign[position:]],
+                action_id="welt_interrupt_0_0",
+                presser_name="x",
+                answer="y",
+            )
+            assert replaced == [*foreign[:position], receipt, *foreign[position:]]
+    for blocks in (foreign, [], None, "not a list"):
+        assert (
+            replace_answered_blocks(
+                blocks, action_id="welt_interrupt_0_0", presser_name="x", answer="y"
+            )
+            is None
+        )
 
-    updated = replace_answered_blocks(
-        blocks,
-        action_id="welt_interrupt_0_0",
-        presser_name="Takashi",
-        answer="y",
-    )
 
-    assert updated is not None
-    assert [block["type"] for block in updated] == ["context", "actions"]
-    assert updated[1] == blocks[1]
+def test_a_notice_joins_the_last_receipt_and_adds_no_block():
+    receipt = {"type": "context", "elements": [_plain("“Go” — answered by T")]}
+    body = {"type": "markdown", "text": "Deploy?"}
+    for count, text in product(range(1, 26), (":warning: No.", "<@U1> 日本")):
+        blocks = [body, receipt] * count
+        before = deepcopy(blocks)
+        *rest, last = append_context_notice(blocks, text)
+        assert rest == before[:-1]
+        assert last == {
+            "type": "context",
+            "elements": [*receipt["elements"], _plain(text)],
+        }
+        assert blocks == before
 
 
 # --- build_fallback_text ---------------------------------------------------------
 
 
-def test_fallback_text_says_what_the_message_holds():
-    blocks = [
-        {"type": "markdown", "text": "Send the invoice?"},
-        {
-            "type": "actions",
-            "elements": [
-                {"type": "button", "text": {"type": "plain_text", "text": "Approve"}}
-            ],
-        },
+def test_the_fallback_text_says_what_each_block_holds():
+    shown: list[tuple[dict, str]] = [
+        ({"type": "markdown", "text": "Send the invoice?"}, "Send the invoice?"),
+        (
+            {
+                "type": "actions",
+                "elements": [{"type": "button", "text": _plain("Approve")}],
+            },
+            "[buttons: Approve]",
+        ),
+        (
+            {"type": "context", "elements": [_plain("“Yes” — answered by T")]},
+            "[context: “Yes” — answered by T]",
+        ),
     ]
-
-    assert build_fallback_text(blocks, default="A decision is needed.") == (
-        "Send the invoice?\n\n[buttons: Approve]"
-    )
-
-
-def test_fallback_text_follows_the_message_as_it_is_answered():
-    blocks = [
-        {"type": "markdown", "text": "Send the invoice?"},
-        {
-            "type": "context",
-            "elements": [
-                {
-                    "type": "plain_text",
-                    "text": "\u201cApprove\u201d — answered by Takashi",
-                }
-            ],
-        },
-    ]
-
-    assert build_fallback_text(blocks, default="A decision is needed.") == (
-        "Send the invoice?\n\n[context: \u201cApprove\u201d — answered by Takashi]"
-    )
+    for size in range(4):
+        for chosen in product(shown, repeat=size):
+            text = build_fallback_text([block for block, _ in chosen], default="Hm?")
+            assert text == ("\n\n".join(says for _, says in chosen) or "Hm?")
 
 
-def test_fallback_text_stands_in_when_the_blocks_read_as_nothing():
-    assert build_fallback_text([], default="A decision is needed.") == (
-        "A decision is needed."
-    )
-
-
-def test_fallback_text_is_clipped_to_what_slack_takes():
-    text = build_fallback_text(
-        [{"type": "markdown", "text": "x" * 40_001}], default="A decision is needed."
-    )
-
-    assert len(text) == 40_000
-    assert text.endswith("…")
+def test_the_fallback_text_is_cut_to_what_slack_takes():
+    for length in (39_999, 40_000, 40_001, 50_000):
+        blocks = [{"type": "markdown", "text": "x" * length}]
+        text = build_fallback_text(blocks, default="?")
+        assert len(text) == min(length, 40_000)
+        assert text.endswith("…") == (length > 40_000)
 
 
 # --- questions asked as a form -----------------------------------------------
 
-_FORM = {
-    "type": "object",
-    "properties": {
-        "name": {"type": "string", "title": "Name"},
-        "size": {"type": "number", "title": "Size"},
-        "ok": {"type": "boolean", "title": "OK"},
-    },
-    "required": ["name", "size"],
-}
+ASKED = [
+    Interrupt(id="i-1", name="q", reason={"message": "Fill in"}, form_schema=FORM),
+    Interrupt(id="i-2", name="q", reason="Go?"),
+    Interrupt(id="i-3", name="q", reason={"message": "When"}, form_schema=TIMED_FORM),
+]
+FORMS = CollectionState(
+    pending=("i-1", "i-2", "i-3"),
+    answers={},
+    agui_thread_id="t",
+    agui_forms={"i-1": FORM, "i-3": TIMED_FORM},
+)
+# A question asked with buttons, and one that was not asked here.
+NO_FORM = ("i-2", "i-9")
 
 
-def _form_question(interrupt_id: str, schema: dict = _FORM) -> Interrupt:
-    return Interrupt(
-        id=interrupt_id, name="q", reason={"message": "Fill in"}, form_schema=schema
-    )
-
-
-def _form_buttons(blocks: list, question: int) -> dict[str, dict]:
-    """The Send and Cancel buttons of a question's form, by label."""
-    [actions] = [
-        block
-        for block in blocks
-        if block.get("block_id") == f"welt_interrupt_f_{question}.actions"
+def _entered(name: str | None, size: str | None, ok: str | None) -> dict:
+    """The `state` of a press, holding what was entered in the form."""
+    picked = None if ok is None else {"value": ok}
+    fields = [
+        {"type": "plain_text_input", "value": name},
+        {"type": "plain_text_input", "value": size},
+        {"type": "radio_buttons", "selected_option": picked},
     ]
-    return {element["text"]["text"]: element for element in actions["elements"]}
-
-
-def _form_state(question: int, typed: dict) -> dict:
-    """The `state` of a press, holding what was entered in a form."""
-    elements = {
-        "name": lambda value: {"type": "plain_text_input", "value": value},
-        "size": lambda value: {"type": "plain_text_input", "value": value},
-        "ok": lambda value: {
-            "type": "radio_buttons",
-            "selected_option": {"value": value},
-        },
-    }
-    order = list(_FORM["properties"])
     return {
         "values": {
-            f"welt_interrupt_f_{question}.{order.index(name)}": {
-                "welt_form_field": elements[name](value)
-            }
-            for name, value in typed.items()
+            f"welt_interrupt_f_0.{n}": {"welt_form_field": field}
+            for n, field in enumerate(fields)
         }
     }
 
 
-# What can be entered in the form, and what the agent then gets: the
-# fields that were filled, typed as the schema asks.
-_FORM_ANSWERS: list[tuple[str, dict | None, object]] = [
-    (
-        "form",
-        {"name": "日本", "size": "3", "ok": "true"},
-        {"name": "日本", "size": 3, "ok": True},
-    ),
-    ("form", {"name": "a/b", "size": "1.5"}, {"name": "a/b", "size": 1.5}),
-    ("cancel", None, CANCELLED),
-]
-
-
-def test_every_form_answer_given_is_the_answer_the_agent_gets():
-    questions = [_form_question("i-1"), Interrupt(id="i-2", name="q", reason="Go?")]
-    for (source, typed, sent), button, order in product(
-        _FORM_ANSWERS, (0, 1), ((0, 1), (1, 0))
+def test_a_form_answers_with_the_fields_filled_or_says_what_is_wrong():
+    # What is entered in each field, and what the agent gets; the name and
+    # the size are required.
+    sizes = {"3": 3, "1.5": 1.5, "x": None, None: None}
+    choices = {"true": True, "false": False, None: None}
+    for name, (size, number), (ok, picked) in product(
+        ("日本", "a/b", None), sizes.items(), choices.items()
     ):
-        message = {
-            "blocks": build_interrupt_blocks(questions),
-            "metadata": build_collection_metadata(
-                initial_collection_state(questions, agui_thread_id="t")
-            ),
-        }
-        for question in order:
-            metadata = json.loads(json.dumps(message["metadata"]))
-            state = parse_collection_state({"metadata": metadata})
-            assert state is not None
-            if question == 1:
-                action = _press(message["blocks"], 1, button, None)
-                parsed = parse_action_answer(action)
-                assert parsed is not None
-                _, value, widget = parsed
-                updated = record_answer(
-                    state, interrupt_id="i-2", value=value, source=widget, user_id="U"
-                )
-                assert updated is not None
-                blocks = replace_answered_blocks(
-                    message["blocks"],
-                    action_id=action["action_id"],
-                    presser_name="iwamot",
-                    answer=value,
-                )
-            else:
-                label = "Send" if source == "form" else "Cancel"
-                action = _form_buttons(message["blocks"], 0)[label]
-                assert parse_action_answer(action) == ("i-1", None, source)
-                value = None
-                if source == "form":
-                    value = read_form_answer(
-                        state,
-                        interrupt_id="i-1",
-                        press_state=_form_state(0, typed or {}),
-                        time_zone=None,
-                    )
-                    assert value == sent
-                updated = record_answer(
-                    state, interrupt_id="i-1", value=value, source=source, user_id="U"
-                )
-                assert updated is not None
-                blocks = replace_answered_form(
-                    message["blocks"],
-                    state,
-                    interrupt_id="i-1",
-                    presser_name="iwamot",
-                    answer=value,
-                )
-                # The form's fields and buttons are gone, so it is not
-                # answered twice; the other question's buttons remain.
-                assert not any(
-                    str(block.get("block_id", "")).startswith("welt_interrupt_f_0.")
-                    and block["type"] != "context"
-                    for block in blocks
-                )
-            assert blocks is not None
-            message = {
-                "blocks": blocks,
-                "metadata": build_collection_metadata(updated),
-            }
-        state = parse_collection_state(json.loads(json.dumps(message)))
-        assert state is not None
-        assert is_fully_answered(state)
-        assert build_agui_answers(state) == {
-            "i-1": sent,
-            "i-2": [True, False][button],
-        }
-
-
-def test_a_form_asks_each_field_under_send_and_cancel():
-    blocks = build_interrupt_blocks([_form_question("i-1")])
-
-    assert blocks[0] == {"type": "markdown", "text": "Fill in"}
-    assert [block["type"] for block in blocks[1:]] == [
-        "input",
-        "input",
-        "input",
-        "actions",
-    ]
-    assert {block["element"]["action_id"] for block in blocks[1:4]} == {
-        "welt_form_field"
-    }
-    buttons = _form_buttons(blocks, 0)
-    assert list(buttons) == ["Send", "Cancel"]
-    assert buttons["Send"]["style"] == "primary"
-    assert "style" not in buttons["Cancel"]
-
-
-def test_a_form_slack_cannot_show_is_refused():
-    with pytest.raises(ValueError):
-        build_interrupt_blocks([_form_question("i-1", {"type": "object"})])
-
-
-def test_a_form_missing_a_required_field_is_not_sent():
-    questions = [_form_question("i-1")]
-    state = initial_collection_state(questions, agui_thread_id="t")
-    blocks = build_interrupt_blocks(questions)
-
-    problems = read_form_answer(
-        state,
-        interrupt_id="i-1",
-        press_state=_form_state(0, {"size": "x"}),
-        time_zone=None,
-    )
-
-    assert isinstance(problems, list)
-    assert len(problems) == 2
-    shown = show_form_answer_problems(
-        blocks, state, interrupt_id="i-1", problems=problems
-    )
-    # The problems go under the buttons, and the form stays to be fixed.
-    assert shown[:-1] == blocks
-    assert shown[-1]["type"] == "context"
-    assert all(problem in shown[-1]["elements"][0]["text"] for problem in problems)
-
-
-def test_a_question_not_asked_as_a_form_has_no_form_to_read():
-    questions = [_form_question("i-1"), Interrupt(id="i-2", name="q", reason="Go?")]
-    state = initial_collection_state(questions, agui_thread_id="t")
-    blocks = build_interrupt_blocks(questions)
-
-    for interrupt_id in ("i-2", "i-3"):
+        read = read_form_answer(
+            FORMS,
+            interrupt_id="i-1",
+            press_state=_entered(name, size, ok),
+            time_zone=None,
+        )
+        wrong = [
+            title
+            for title, value in (("Name", name), ("Size", number))
+            if value is None
+        ]
+        if wrong:
+            assert isinstance(read, list)
+            assert len(read) == len(wrong)
+            for problem, title in zip(read, wrong, strict=True):
+                assert title in problem
+        else:
+            filled = {"name": name, "size": number}
+            assert read == (filled if picked is None else {**filled, "ok": picked})
+    for interrupt_id in NO_FORM:
+        entered = _entered("a", "1", None)
         assert (
             read_form_answer(
-                state, interrupt_id=interrupt_id, press_state={}, time_zone=None
+                FORMS, interrupt_id=interrupt_id, press_state=entered, time_zone=None
             )
             is None
         )
-        assert not form_needs_time_zone(state, interrupt_id)
+
+
+def test_only_a_form_with_a_date_time_needs_the_pressers_time_zone():
+    needs = {"i-1": False, "i-2": False, "i-3": True, "i-9": False}
+    for interrupt_id, expected in needs.items():
+        assert form_needs_time_zone(FORMS, interrupt_id) == expected
+
+
+def test_what_is_wrong_shows_under_the_form_which_stays():
+    blocks = build_interrupt_blocks(ASKED)
+    before = deepcopy(blocks)
+    # Where the form of each question ends, right after its buttons.
+    ends = {
+        interrupt_id: 1
+        + next(
+            n
+            for n, block in enumerate(blocks)
+            if block.get("block_id") == f"welt_interrupt_f_{index}.actions"
+        )
+        for interrupt_id, index in (("i-1", 0), ("i-3", 2))
+    }
+    for (interrupt_id, end), problems in product(
+        ends.items(), (["Name is required."], ["Name is required.", "Size: a number."])
+    ):
+        shown = show_form_answer_problems(
+            blocks, FORMS, interrupt_id=interrupt_id, problems=problems
+        )
+        assert [*shown[:end], *shown[end + 1 :]] == before
+        assert shown[end]["type"] == "context"
+        said = json.dumps(shown[end])
+        assert all(problem in said for problem in problems)
+        assert blocks == before
+    for interrupt_id in NO_FORM:
         assert (
             show_form_answer_problems(
-                blocks, state, interrupt_id=interrupt_id, problems=["x"]
+                blocks, FORMS, interrupt_id=interrupt_id, problems=["x"]
             )
-            == blocks
-        )
-        assert (
-            replace_answered_form(
-                blocks, state, interrupt_id=interrupt_id, presser_name="a", answer={}
-            )
-            == blocks
+            == before
         )
 
 
-def test_a_form_with_a_date_time_needs_the_pressers_time_zone():
-    timed = {
-        "type": "object",
-        "properties": {"at": {"type": "string", "format": "date-time"}},
-    }
-    questions = [_form_question("i-1"), _form_question("i-2", timed)]
-    state = initial_collection_state(questions, agui_thread_id="t")
-
-    assert not form_needs_time_zone(state, "i-1")
-    assert form_needs_time_zone(state, "i-2")
-
-
-@pytest.mark.parametrize(
-    "answer, receipt",
-    [
-        (
-            {"name": "Ann", "size": 2},
-            "*Name*: Ann\n*Size*: 2\n— answered by A &lt;b&gt;",
-        ),
-        ({}, "Sent with no fields filled — answered by A &lt;b&gt;"),
-        (None, "Cancelled by A &lt;b&gt;"),
-    ],
-)
-def test_a_form_becomes_a_receipt_saying_who_answered(answer: object, receipt: str):
-    questions = [_form_question("i-1")]
-    state = initial_collection_state(questions, agui_thread_id="t")
-
-    blocks = replace_answered_form(
-        build_interrupt_blocks(questions),
-        state,
-        interrupt_id="i-1",
-        presser_name="A <b>",
-        answer=answer,
-    )
-
-    assert blocks[1:] == [
-        {
+def test_a_form_becomes_a_receipt_saying_what_was_sent_and_by_whom():
+    blocks = build_interrupt_blocks(ASKED)
+    before = deepcopy(blocks)
+    fields = [
+        str(block.get("block_id", "")).startswith("welt_interrupt_f_0.")
+        for block in blocks
+    ]
+    start, end = fields.index(True), fields.index(True) + sum(fields)
+    receipts: list[tuple[object, str]] = [
+        ({"name": "Ann", "size": 2}, "*Name*: Ann\n*Size*: 2\n— answered by {}"),
+        ({"size": 2}, "*Size*: 2\n— answered by {}"),
+        ({}, "Sent with no fields filled — answered by {}"),
+        (None, "Cancelled by {}"),
+    ]
+    names = {"iwamot": "iwamot", "A <b> &": "A &lt;b&gt; &amp;"}
+    for (answer, says), (name, shown) in product(receipts, names.items()):
+        replaced = replace_answered_form(
+            blocks, FORMS, interrupt_id="i-1", presser_name=name, answer=answer
+        )
+        receipt = {
             "type": "context",
             "block_id": "welt_interrupt_f_0.receipt",
-            "elements": [{"type": "mrkdwn", "text": receipt}],
+            "elements": [{"type": "mrkdwn", "text": says.format(shown)}],
         }
-    ]
-
-
-@pytest.mark.parametrize(
-    "value",
-    [None, 1, "not json", "[]", '{"iid": ""}', '{"iid": 1}', '{"v": true}'],
-)
-def test_a_form_button_without_its_question_is_not_an_answer(value: object):
-    for label in ("send", "cancel"):
-        action = {
-            "type": "button",
-            "action_id": f"welt_interrupt_form_{label}_0",
-            "value": value,
-        }
-        assert parse_action_answer(action) is None
+        assert replaced == [*before[:start], receipt, *before[end:]]
+        assert blocks == before
+    for interrupt_id in NO_FORM:
+        assert (
+            replace_answered_form(
+                blocks, FORMS, interrupt_id=interrupt_id, presser_name="a", answer={}
+            )
+            == before
+        )
