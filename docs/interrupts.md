@@ -97,8 +97,6 @@ A reason carrying `message` alone declares no widget, and is answered by the def
 
 Matching is all-or-nothing: one malformed field, one key beyond `message` / `approve` / `reject` / `options` / `input`, or a value Slack cannot render — an empty `message`, an `options` key with no options at all, more than 25 buttons across all of them, an option `value` whose JSON runs past 1800 characters, a `style` other than `primary` or `danger`, an option answering with the `true` or `false` a named decision already answers with — drops the whole reason to the fallback rendering, with no partial repair. Labels that overrun Slack's element caps are clipped instead, the way bodies are.
 
-The shape is frozen at the fields shown above; emoji, confirm dialogs, URLs and the like are beyond Welt's abstraction and will not be added.
-
 ## Behavior details
 
 - **Who can answer**: anyone who can see the thread — the trust boundary is channel membership. The answered question's widgets are replaced with a context-line receipt — `“answer” — answered by name` — carrying the button's label or the submitted text.
@@ -109,9 +107,4 @@ The shape is frozen at the fields shown above; emoji, confirm dialogs, URLs and 
 - **Expiry**: Welt sets no deadline — an answer always just attempts the resume, and when the run can no longer continue, a notice appears under the questions. How long a run stays resumable is between the agent and its runtime. On AgentCore Runtime, the paused run lives in the session's compute, and the runtime's [lifecycle configuration](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html) stops that compute once the session has been idle for `idleRuntimeSessionTimeout` (default 15 minutes) or once the compute has lived for `maxLifetime` (default 8 hours). The session itself survives — the next invocation gets fresh compute and the thread carries on — but the run that was waiting for the answer went with the old one, so a question left open past the idle timeout cannot be resumed unless the agent keeps its paused state outside the compute. Deployers who need more time for approvals raise `idleRuntimeSessionTimeout` on the runtime. The [samples](https://github.com/iwamot/welt-samples) do: they keep the paused run in a store outside the compute, as [Keeping a Run in the Agent](ag-ui.md#keeping-a-run-in-the-agent) describes. An [agent served by URL](agent-url.md) has to, since nothing routes the answer to the environment that paused.
 - **Notifications**: the question message carries a fixed plain-text summary that notifications and screen readers show in place of the blocks.
 - **History**: the next turn's history carries the question and the answer it was given, read from the message as the thread shows it — so the agent can say what it asked and what was decided.
-
-## Limitations
-
-- **MCP elicitation is not supported.** Do not register an elicitation callback when your agent acts as an MCP client — Welt has no way to answer one, and the tool call would hang.
-- Expiry is optimistic only (see [Behavior details](#behavior-details)); there is no guarantee of how long answers stay acceptable.
-- Rendering quality is only guaranteed for the structured reason shape; fallbacks guarantee just the visible, answerable pause.
+- **MCP elicitation is not supported.** Do not register an elicitation callback when your agent acts as an MCP client: Welt has no way to answer one, and the tool call would hang.
