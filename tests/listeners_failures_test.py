@@ -7,11 +7,12 @@ what the thread is told of it is for the function that answers.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import aiohttp
 import pytest
-from cobito import FileToFetch, RotatingChatStream, TextDelta, _files
+from cobito import FileToFetch, RotatingChatStream, TextDelta
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
@@ -65,6 +66,7 @@ from tests.reply_failures_test import (
     FakeSlack,
     download,
     just_started,
+    no_wait,
     read_lines,
     response,
     sse,
@@ -136,11 +138,14 @@ def test_fetch_display_name_gives_the_name_or_the_id():
 
 # How a download that did not succeed is raised.
 DOWNLOAD_ERRORS = (SlackApiError, aiohttp.ClientError, TimeoutError)
-DOWNLOAD = Patch(
-    aiohttp.ClientSession.get,
-    fake=download,
-    failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
-)
+DOWNLOADING = [
+    Patch(
+        aiohttp.ClientSession.get,
+        fake=download,
+        failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
+    ),
+    Patch(asyncio.sleep, fake=no_wait),
+]
 
 
 def one_passing_failure_is_got_past_and_a_lasting_one_is_not(result: Result) -> None:
@@ -151,8 +156,7 @@ def one_passing_failure_is_got_past_and_a_lasting_one_is_not(result: Result) -> 
         assert isinstance(result.raised, DOWNLOAD_ERRORS) == lasting
 
 
-def test_fetch_file_blocks_gives_every_file_or_raises(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+def test_fetch_file_blocks_gives_every_file_or_raises():
     selections = [
         FileToFetch(
             file_id=file_id,
@@ -168,7 +172,7 @@ def test_fetch_file_blocks_gives_every_file_or_raises(monkeypatch: pytest.Monkey
     runs = run(
         fetch_file_blocks_for_selections,
         args=["xoxb", selections, None],
-        patches=[DOWNLOAD],
+        patches=DOWNLOADING,
     )
     assert set(next(runs).return_value) == {"F1", "F2"}
 
@@ -182,10 +186,7 @@ def test_fetch_file_blocks_gives_every_file_or_raises(monkeypatch: pytest.Monkey
     )
 
 
-def test_gather_conversation_gives_every_file_and_goes_on_without_a_name(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+def test_gather_conversation_gives_every_file_and_goes_on_without_a_name():
     slack = FakeSlack()
     post = {"user": PERSON, "ts": POST, "text": "what time is it?"}
     replies = [{**post, "files": [IMAGE_FILE]}]
@@ -201,7 +202,7 @@ def test_gather_conversation_gives_every_file_and_goes_on_without_a_name(
             "bot_token": env_with().slack_bot_token,
             "bot_scopes": ["files:read"],
         },
-        patches=[Patch(slack.users_info, failures=ANY_SLACK_CALL), DOWNLOAD],
+        patches=[Patch(slack.users_info, failures=ANY_SLACK_CALL), *DOWNLOADING],
         reset=[just_started],
     )
     sent, blocks, names = next(runs).return_value

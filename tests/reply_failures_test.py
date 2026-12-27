@@ -43,9 +43,7 @@ from botocore.exceptions import (
     ReadTimeoutError,
     ResponseStreamingError,
 )
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, _files
-from cobito._file_cache import GetObjectResponse
-from cobito._stream import _open_streams
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, close_open_streams
 from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -353,7 +351,7 @@ class FakeS3:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
 
-    def get_object(self, **kwargs: str) -> GetObjectResponse:
+    def get_object(self, **kwargs: str) -> dict[str, S3Body]:
         content = self.objects.get(kwargs["Key"])
         if content is None:
             raise S3Error("NoSuchKey")
@@ -394,6 +392,17 @@ S3_FAILURES = [
 CLIENT_FAILURES = [Failure(ProfileNotFound(profile="missing"))]
 
 
+def shutdown_finds_nothing_to_close(slack: FakeSlack) -> bool:
+    """Whether closing the streams still open, as a shutdown does, writes nothing."""
+    before = slack.text()
+    asyncio.run(close_open_streams())
+    return slack.text() == before
+
+
+async def no_wait(delay: float) -> None:
+    """What stands for `asyncio.sleep`, so that another attempt comes at once."""
+
+
 def patches(slack: FakeSlack, agent: Agent, s3: FakeS3) -> list[Patch]:
     closed = Failure(slack.close_itself, label="the message closed by Slack")
     return [
@@ -418,6 +427,7 @@ def patches(slack: FakeSlack, agent: Agent, s3: FakeS3) -> list[Patch]:
             fake=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
+        Patch(asyncio.sleep, fake=no_wait),
         Patch(boto3.client, fake=lambda _: s3, failures=CLIENT_FAILURES),
         Patch(s3.get_object, failures=S3_FAILURES),
         Patch(s3.put_object, failures=S3_FAILURES),
@@ -501,7 +511,6 @@ SCENARIOS: dict[str, list[dict[str, object]]] = {
 
 def just_started() -> None:
     """Leave Welt as if it had just started."""
-    _open_streams.clear()
     file_cache_service._client.cache_clear()
     # The names are kept for the life of the process; every run reads them
     # again, so its calls line up with the first run's.
@@ -511,7 +520,7 @@ def just_started() -> None:
 @pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
-    scenario: str, files: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+    scenario: str, files: list[dict[str, object]]
 ):
     env = load_env(
         {
@@ -524,7 +533,6 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             "FILE_BUCKET": BUCKET,
         }
     )
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     agent_service.init_client(region_name="us-west-2")
     slack = FakeSlack()
     slack.files = files
@@ -622,7 +630,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert not slack.open
 
     def no_stream_is_kept_as_open(result: Result) -> None:
-        assert not _open_streams
+        assert shutdown_finds_nothing_to_close(slack)
 
     def the_reaction_comes_off_unless_taking_it_off_failed(result: Result) -> None:
         if not result.failed_calls(to=slack.reactions_remove):
