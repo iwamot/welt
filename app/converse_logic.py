@@ -169,7 +169,7 @@ def _with_unique_document_names(messages: list[Message]) -> list[Message]:
         content: list[ContentBlock] = []
         for block in message["content"]:
             named = _uniquely_named(block, taken)
-            if _is_document_block(named):
+            if is_document_block(named):
                 taken.add(named["document"]["name"])
             content.append(named)
         renamed.append({"role": message["role"], "content": content})
@@ -188,7 +188,7 @@ def _uniquely_named(block: ContentBlock, taken: Collection[str]) -> ContentBlock
         ContentBlock: The block, renamed only if its name was taken; blocks
             other than documents pass through (only documents carry a name).
     """
-    if not _is_document_block(block):
+    if not is_document_block(block):
         return block
     document = block["document"]
     name = _unique_document_name(document["name"], taken)
@@ -203,7 +203,7 @@ def _uniquely_named(block: ContentBlock, taken: Collection[str]) -> ContentBlock
     }
 
 
-def _is_document_block(block: ContentBlock) -> TypeGuard[DocumentBlock]:
+def is_document_block(block: ContentBlock) -> TypeGuard[DocumentBlock]:
     """
     Tell whether a content block is a document block.
 
