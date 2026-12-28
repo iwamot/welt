@@ -42,5 +42,7 @@ def test_only_a_failure_a_shorter_conversation_may_avoid_is_sent_again():
 
 
 def test_each_refusal_has_its_own_words():
-    assert refusal_text(AgentBusy()) == AGENT_BUSY_TEXT
-    assert refusal_text(AgentUnreachable()) == AGENT_UNREACHABLE_TEXT
+    told = {AgentBusy: AGENT_BUSY_TEXT, AgentUnreachable: AGENT_UNREACHABLE_TEXT}
+    for refusal, text in told.items():
+        for error in (refusal(), refusal("throttled")):
+            assert refusal_text(error) == text

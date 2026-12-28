@@ -10,6 +10,10 @@ import pytest
 from app.env import (
     SLACK_SECRET_KEYS,
     Env,
+    _get_int,
+    _get_log_level,
+    _get_queue_url,
+    _refuse_removed_settings,
     apply_slack_secret,
     load_env,
     require_env,
@@ -243,3 +247,45 @@ def test_a_secret_supplies_only_the_slack_credentials_it_holds():
             assert [warning.split(":")[0] for warning in warnings] == [
                 f"Ignoring {name}" for name in unused
             ]
+
+
+def test_only_a_setting_of_an_earlier_release_that_still_matters_is_refused():
+    _refuse_removed_settings({**TOKEN, "AGENT_URL": AGENT_URL})
+    for name, (harmless, refused) in REMOVED.items():
+        for value in harmless:
+            _refuse_removed_settings({**TOKEN, name: value})
+        for value in refused:
+            with pytest.raises(ValueError, match=f"^{name} is no longer supported"):
+                _refuse_removed_settings({**TOKEN, name: value})
+
+
+def test_a_queue_url_is_given_as_it_is_or_refused_by_the_settings_name():
+    for name in ("SQS_QUEUE_URL", "OTHER_QUEUE"):
+        assert _get_queue_url({name: QUEUE_URL}, name) == QUEUE_URL
+        for environ in ({}, {name: ""}, {"UNRELATED": "not a url"}):
+            assert _get_queue_url(environ, name) is None
+        for value in REFUSED["SQS_QUEUE_URL"][0]:
+            with pytest.raises(ValueError, match=f"^{name}: "):
+                _get_queue_url({name: value}, name)
+
+
+def test_a_number_reads_as_written_and_the_default_stands_in_for_none():
+    for name, default in product(("SIZE", "COUNT"), (0, 256)):
+        for number in (-1, 0, 1, 10**20):
+            assert _get_int({name: str(number)}, name, default) == number
+        for environ in ({}, {name: ""}, {"UNRELATED": "7"}):
+            assert _get_int(environ, name, default) == default
+        for value in ("many", "1.5", "0x10", "1e3", " "):
+            with pytest.raises(ValueError, match=f"^{name} must be an integer"):
+                _get_int({name: value}, name, default)
+
+
+def test_a_log_level_is_one_logging_takes():
+    for name in ("LOG_LEVEL", "DEPS_LOG_LEVEL"):
+        for level in logging.getLevelNamesMapping():
+            assert _get_log_level({name: level}, name) == level
+        for environ in ({}, {name: ""}, {"UNRELATED": "DEBUG"}):
+            assert _get_log_level(environ, name) == "INFO"
+        for value in ("INF0", "debug", "10", " INFO"):
+            with pytest.raises(ValueError, match=f"^{name} must be a logging level"):
+                _get_log_level({name: value}, name)
