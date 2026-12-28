@@ -11,12 +11,18 @@ from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     ContentBlock,
     Message,
+    _drop_trailing_bot_replies,
+    _file_blocks_of,
+    _reply_to_message,
+    _unique_document_name,
     _uniquely_named,
+    _with_unique_document_names,
     build_document_block,
     build_file_block,
     build_image_block,
     build_messages,
     build_video_block,
+    is_document_block,
     sanitize_document_name,
 )
 
@@ -490,3 +496,140 @@ def test_a_file_becomes_the_block_of_its_modality():
             assert build_file_block(selection, data_base64=data) == {
                 modality: {"format": file_format, "source": {"bytes": data}, **named}
             }
+
+
+IMAGE = build_image_block(image_format="png", data_base64="AAAA")
+VIDEO = build_video_block(video_format="mp4", data_base64="AAAA")
+
+
+def _document(name: str) -> ContentBlock:
+    return build_document_block(document_format="pdf", name=name, data_base64="AAAA")
+
+
+def test_only_a_document_is_a_document_block():
+    assert is_document_block(_document("one"))
+    others: tuple[ContentBlock, ...] = ({"text": "document"}, IMAGE, VIDEO)
+    for block in others:
+        assert not is_document_block(block)
+
+
+def test_every_document_of_a_conversation_ends_up_under_its_own_name():
+    blocks: list[ContentBlock] = [
+        _document("one"),
+        _document("one (2)"),
+        {"text": "one"},
+        IMAGE,
+    ]
+    for first, second in product(
+        [picked for size in range(3) for picked in product(blocks, repeat=size)],
+        repeat=2,
+    ):
+        messages: list[Message] = [
+            {"role": "user", "content": list(first)},
+            {"role": "assistant", "content": list(second)},
+        ]
+        before = deepcopy(messages)
+        renamed = _with_unique_document_names(messages)
+        assert messages == before
+        assert [each["role"] for each in renamed] == ["user", "assistant"]
+        names: list[str] = []
+        for was, now in zip(messages, renamed, strict=True):
+            for block, named in zip(was["content"], now["content"], strict=True):
+                if not is_document_block(block):
+                    assert named == block
+                    continue
+                assert is_document_block(named)
+                name = named["document"]["name"]
+                assert named["document"] == {**block["document"], "name": name}
+                if block["document"]["name"] not in names:
+                    assert named == block
+                names.append(name)
+        assert len(set(names)) == len(names)
+
+
+def test_a_taken_name_counts_up_to_the_first_that_is_free():
+    longest = DOCUMENT_NAME_MAX_LENGTH
+    for name in ("one", "a (2)", "x" * longest, "x" * (longest - 5) + " yyyy"):
+        taken: list[str] = []
+        for count in range(1, 13):
+            given = _unique_document_name(name, taken)
+            assert given not in taken
+            assert len(given) <= longest
+            if count == 1:
+                assert given == name
+            else:
+                stem = given.removesuffix(f" ({count})")
+                assert stem != given
+                assert name.startswith(stem)
+                # No more of the name goes than the number needs.
+                assert stem == name or len(name) + len(f" ({count})") > longest
+            taken.append(given)
+        # A number that is free again is the one given.
+        for free in taken:
+            others = [each for each in taken if each != free]
+            assert _unique_document_name(name, others) == free
+
+
+def test_only_welts_replies_at_the_end_are_dropped():
+    for size in range(5):
+        for users in product((WELT, "U0AAA", None), repeat=size):
+            replies = [
+                {"ts": str(n), **({} if user is None else {"user": user})}
+                for n, user in enumerate(users)
+            ]
+            before = deepcopy(replies)
+            kept = _drop_trailing_bot_replies(replies, WELT)
+            dropped = replies[len(kept) :]
+            assert kept + dropped == replies
+            assert all(reply.get("user") == WELT for reply in dropped)
+            assert not kept or kept[-1].get("user") != WELT
+            assert _drop_trailing_bot_replies(replies, None) == replies
+            assert replies == before
+
+
+def test_a_replys_files_are_parted_into_documents_and_media_in_order():
+    fetched = {"F1": _document("one"), "F2": _document("two"), "F3": IMAGE, "F4": VIDEO}
+    # A file that was not fetched, and what is no file.
+    others: list[object] = [{"id": "F9"}, {"id": 1}, {}, "F1", None]
+    for size in range(4):
+        for picked in permutations(fetched, size):
+            for other in others:
+                files = [other, *({"id": each} for each in picked), other]
+                documents, media = _file_blocks_of({"files": files}, fetched)
+                assert documents == [
+                    fetched[each] for each in picked if each in ("F1", "F2")
+                ]
+                assert media == [
+                    fetched[each] for each in picked if each in ("F3", "F4")
+                ]
+    for reply in ({}, {"files": None}, {"files": "F1"}, {"files": {"id": "F1"}}):
+        assert _file_blocks_of(reply, fetched) == ([], [])
+
+
+def test_a_reply_is_a_message_of_whoever_said_it():
+    fetched = {"F1": _document("one"), "F2": IMAGE}
+    files = [{"id": "F2"}, {"id": "F1"}]
+    for user, text, bot_user_id in product(
+        (WELT, "U0AAA", "U0NEW"), ("hello", "", " "), (WELT, None)
+    ):
+        reply = {"user": user, "text": text, "files": files}
+        before = deepcopy((reply, fetched))
+        message = _reply_to_message(
+            reply,
+            bot_user_id=bot_user_id,
+            file_blocks_by_id=fetched,
+            display_names=NAMES,
+        )
+        assert (reply, fetched) == before
+        if user == bot_user_id:
+            # Welt's own words go alone, and only when there are any.
+            assert message == (_says("assistant", text) if text.strip() else None)
+            continue
+        assert message is not None
+        assert message["role"] == "user"
+        document, said, image = message["content"]
+        assert (document, image) == (fetched["F1"], fetched["F2"])
+        shown = said.get("text")
+        assert isinstance(shown, str)
+        assert shown.startswith(f"@{NAMES.get(user, user)}")
+        assert text.strip() in shown

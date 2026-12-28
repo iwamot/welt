@@ -6,8 +6,10 @@ The event bodies are ones ag-ui-strands 1.1.0 sent.
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
-from itertools import product
+from dataclasses import replace
+from itertools import permutations, product
 
 from cobito import (
     CONVERSE_FORMATS,
@@ -20,6 +22,24 @@ from cobito import (
 
 from app.agui_logic import (
     RunState,
+    _as_code,
+    _as_name,
+    _as_text,
+    _build_media_part,
+    _build_message,
+    _build_part,
+    _ends_text,
+    _is_image_block,
+    _is_text_block,
+    _is_video_block,
+    _parse_interrupt,
+    _shorten,
+    _unstreamed_reply,
+    _widgets_for_schema,
+    _widgets_for_value,
+    _with_arguments,
+    _with_gap,
+    _word_question,
     build_run_input,
     build_thread_id,
     end_run,
@@ -30,9 +50,11 @@ from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     FILE_BLOCK_OVERHEAD_BYTES,
     ContentBlock,
+    Message,
     build_document_block,
     build_image_block,
     build_video_block,
+    is_document_block,
 )
 from app.stream_logic import (
     CANCELLED,
@@ -666,3 +688,364 @@ def test_a_stream_that_ends_before_its_run_ends_with_an_error():
         else:
             [error] = given
             assert isinstance(error, FinalStreamError)
+
+
+# --- the parts of a message ------------------------------------------------------
+
+BLOCKS: dict[str, ContentBlock] = {
+    "text": {"text": "報告"},
+    "document": build_document_block(
+        document_format="pdf", name="plan", data_base64="AAAA"
+    ),
+    "image": build_image_block(image_format="png", data_base64="BBBB"),
+    "video": build_video_block(video_format="mp4", data_base64="CCCC"),
+}
+
+
+def test_a_block_is_of_one_kind():
+    for kind, block in BLOCKS.items():
+        told = {
+            "text": _is_text_block(block),
+            "document": is_document_block(block),
+            "image": _is_image_block(block),
+            "video": _is_video_block(block),
+        }
+        assert [name for name, told_so in told.items() if told_so] == [kind]
+
+
+def test_a_media_part_carries_the_file_under_a_type_of_its_format():
+    for (file_format, (kind, mime_types)), data in product(
+        CONVERSE_FORMATS.items(), ("AAAA", "")
+    ):
+        part = _build_media_part(kind, file_format, {"bytes": data})
+        assert part.keys() == {"type", "source"}
+        assert part["type"] == kind
+        mime_type = part["source"]["mimeType"]
+        assert part["source"] == {"type": "data", "value": data, "mimeType": mime_type}
+        assert mime_type in mime_types
+
+
+def test_a_part_is_of_its_blocks_kind_and_only_a_document_has_a_name():
+    for kind, block in BLOCKS.items():
+        before = deepcopy(block)
+        part = _build_part(block)
+        assert part["type"] == kind
+        assert part.get("metadata") == (
+            {"filename": "plan"} if kind == "document" else None
+        )
+        carried = part["text"] if kind == "text" else part["source"]["value"]
+        assert (
+            carried
+            == {
+                "text": "報告",
+                "document": "AAAA",
+                "image": "BBBB",
+                "video": "CCCC",
+            }[kind]
+        )
+        assert block == before
+
+
+def test_a_message_is_a_string_unless_it_carries_a_file():
+    texts: list[ContentBlock] = [{"text": "one"}, {"text": "two\nlines"}]
+    files = [block for kind, block in BLOCKS.items() if kind != "text"]
+    for size in (1, 2, 3):
+        for content in product((*texts, *files), repeat=size):
+            message: Message = {"role": "user", "content": list(content)}
+            before = deepcopy(message)
+            built = _build_message(message, "m-1")
+            assert message == before
+            assert (built["id"], built["role"]) == ("m-1", "user")
+            said = [block["text"] for block in content if _is_text_block(block)]
+            if len(said) == size:
+                assert built["content"].split("\n\n") == said
+            else:
+                # Every block has its part, in the order of the message.
+                kinds = [next(iter(block)) for block in content]
+                assert [part["type"] for part in built["content"]] == kinds
+    said_by_welt: Message = {"role": "assistant", "content": [{"text": "Done"}]}
+    assert _build_message(said_by_welt, "m-2") == {
+        "id": "m-2",
+        "role": "assistant",
+        "content": "Done",
+    }
+
+
+# --- what a run has streamed -----------------------------------------------------
+
+
+def test_text_ends_at_its_end_or_at_the_chunk_that_opens_the_next():
+    # The message streaming, the one a chunk names, and whether that ends it.
+    chunks: list[tuple[str | None, dict, bool]] = [
+        (None, {}, False),
+        (None, {"messageId": "a"}, False),
+        ("a", {}, False),
+        ("a", {"messageId": "a"}, False),
+        ("a", {"messageId": "b"}, True),
+    ]
+    for text_id, named, opens_the_next in chunks:
+        state = RunState(text_id=text_id)
+        for kind, ends in (
+            ("TEXT_MESSAGE_CHUNK", opens_the_next),
+            ("TEXT_MESSAGE_END", True),
+            ("TEXT_MESSAGE_CONTENT", False),
+            ("TOOL_CALL_START", False),
+            ("RUN_FINISHED", False),
+        ):
+            event = {"type": kind, **named}
+            assert _ends_text(state, event) == ends
+            # A sub-agent's text ends none of the reply's.
+            assert not _ends_text(state, {**event, "subagentRunId": "s"})
+
+
+def test_a_gap_goes_only_before_text_that_follows_an_ended_message():
+    for text_id, closed, message_id, streamed in product(
+        (None, "a"), (True, False), (None, "a", "b"), ("", "One")
+    ):
+        state = RunState(
+            known_ids=frozenset({"m-0"}),
+            streamed=streamed,
+            text_id=text_id,
+            text_closed=closed,
+        )
+        read, shown = _with_gap(state, TextDelta(text="Two"), message_id)
+        opens_the_next = (text_id, closed, message_id) == ("a", True, "b")
+        assert shown == TextDelta(text="\n\nTwo" if opens_the_next else "Two")
+        # What is kept is what the agent sent, without the gap.
+        assert read == RunState(
+            known_ids=frozenset({"m-0"}),
+            streamed=streamed + "Two",
+            text_id=message_id or text_id,
+        )
+        for task in (ToolUse(name="now", tool_use_id="c"), Thinking(thinking_id="r")):
+            after, passed = _with_gap(state, task, message_id)
+            assert passed == task
+            assert (after.streamed, after.text_id) == (streamed, None)
+            # The task parts the texts, so the next one needs no gap.
+            _, text = _with_gap(after, TextDelta(text="Two"), "b")
+            assert text == TextDelta(text="Two")
+        result = ToolResult(tool_use_id="c", error=False)
+        assert _with_gap(state, result, message_id) == (state, result)
+
+
+def test_only_the_last_message_can_be_a_reply_that_was_not_streamed():
+    asked = {"id": "m-0", "role": "user", "content": "@alice: hi"}
+    reply = {"id": "a-1", "role": "assistant", "content": "Done.\n"}
+    for earlier, streamed in product(
+        ((), (asked,), (reply, asked)), ("", "Done", "Done. And more")
+    ):
+        state = RunState(conversation=(*earlier, reply), streamed=streamed)
+        assert _unstreamed_reply(state) == "Done.\n"
+        assert _unstreamed_reply(replace(state, conversation=earlier)) is None
+        assert _unstreamed_reply(replace(state, sent_ids=frozenset({"a-1"}))) is None
+        for text in ("", None):
+            silent = {**reply, "content": text}
+            assert (
+                _unstreamed_reply(replace(state, conversation=(*earlier, silent)))
+                is None
+            )
+        # The whitespace around a text is not told apart.
+        for before, after in product(("", "One\n\n"), ("", "\n", " \n")):
+            sent = replace(state, streamed=f"{before}Done.{after}")
+            assert _unstreamed_reply(sent) is None
+
+
+# --- wording a question ----------------------------------------------------------
+
+
+def test_an_interrupt_is_a_question_that_can_be_answered_or_an_error():
+    asked = {"id": "i-1", "reason": "tool_call", "message": "Delete it?"}
+    for schema in (*(each for each, _ in WIDGETS), *A_FORM, *UNANSWERABLE):
+        interrupt = {**asked, "responseSchema": schema}
+        before = deepcopy(interrupt)
+        question = _parse_interrupt(interrupt, {})
+        assert interrupt == before
+        if schema in UNANSWERABLE:
+            assert isinstance(question, FinalStreamError)
+            assert str(schema) in question.message
+            continue
+        assert isinstance(question, Interrupt)
+        assert (question.id, question.name) == ("i-1", "tool_call")
+        assert _asks(question) == "Delete it?"
+        assert question.form_schema == (schema if schema in A_FORM else None)
+    # Without a schema, the agent's own reason goes on as it came.
+    for reason in ({"message": "Go?", "approve": {}}, "Go?", None, ["日本"]):
+        question = _parse_interrupt({**asked, "metadata": {"reason": reason}}, {})
+        assert question == Interrupt(id="i-1", name="tool_call", reason=reason)
+
+
+def test_a_question_says_which_call_it_is_about():
+    calls = {
+        "c-1": _call("c-1", "send", '{"to": "alice"}'),
+        "c-2": _call("c-2", "drop", '{"table": "users"}'),
+    }
+    before = deepcopy(calls)
+    about = {
+        "c-1": ("send", "**to**: `alice`"),
+        "c-2": ("drop", "**table**: `users`"),
+        "c-9": None,
+        None: None,
+    }
+    for (call_id, call), message in product(about.items(), ("Sure?", "", None)):
+        interrupt = {"reason": "tool_call", "message": message, "toolCallId": call_id}
+        question = _word_question(interrupt, calls)
+        first, _, rest = question.partition("\n\n")
+        if call is None:
+            assert question == (message or "tool_call")
+        else:
+            tool, arguments = call
+            assert first == (message or f"Approve call to {tool}?")
+            assert rest == f"- {arguments}"
+    assert calls == before
+
+
+def test_arguments_are_listed_under_the_question_or_counted():
+    for question, (arguments, shown) in product(("Go?", "a\n\nb"), ARGUMENTS):
+        text = json.dumps(arguments, ensure_ascii=False)
+        assert _with_arguments(question, text) == question + shown
+    # Nothing is said of a call without arguments.
+    for text in ("", "{}", "[]", "null", '""'):
+        assert _with_arguments("Go?", text) == "Go?"
+    # Text that is no JSON object shows from its start.
+    for text in ("{broken", '"x"', "日" * 5000):
+        listed = _with_arguments("Go?", text)
+        assert listed.startswith(f"Go?\n\n`{text[:100]}")
+        assert len(listed) <= 3900
+    for count, size in product((1, 5, 30, 200), (1, 200, 5000)):
+        arguments = {f"a{n}": "x" * size for n in range(count)}
+        listed = _with_arguments("Go?", json.dumps(arguments))
+        assert len(listed) <= 3900
+        named = [name for name in arguments if f"**{name}**: " in listed]
+        assert named == list(arguments) or listed.endswith(
+            f"{count} arguments, too many to show here"
+        )
+
+
+def _code_says(code: str) -> str:
+    """Read Markdown code as CommonMark does: the text it shows."""
+    if code.startswith("\n"):
+        opening, *lines = code[1:].split("\n")
+        assert re.fullmatch("`{3,}", opening)
+        # The first line of nothing but as many backticks closes the block.
+        closing = next(
+            n
+            for n, line in enumerate(lines)
+            if re.fullmatch("`{3,}", line) and len(line) >= len(opening)
+        )
+        assert closing == len(lines) - 1
+        return "\n".join(lines[:-1])
+    span = re.match(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", code)
+    assert span is not None
+    assert span.end() == len(code)
+    inside = span[2]
+    padded = inside.startswith(" ") and inside.endswith(" ") and inside.strip()
+    return inside[1:-1] if padded else inside
+
+
+def test_code_shows_the_text_it_quotes_whatever_backticks_it_holds():
+    for size in (1, 2, 3, 4):
+        for pieces in product(("a", "`", "```", " ", "\n", "日"), repeat=size):
+            text = "".join(pieces)
+            # Markdown does not show the spaces around a span.
+            if text == text.strip():
+                assert _code_says(_as_code(text)) == text
+
+
+def test_a_name_is_bold_only_when_nothing_in_it_is_markup():
+    for name in ("path", "file_path", "max-size", "x1", "報告", "x" * 100):
+        for limit in (1, 1000):
+            assert _as_name(name, limit) == f"**{name}**"
+    for name in ("a b", "**x**", "# x", "a.b", "path\n", "[x](y)", "`x`", "x" * 101):
+        assert _code_says(_as_name(name, 1000)) == name
+        assert _code_says(_as_name(name, 1)).startswith(name[0])
+    # A name that would not show is shown as the JSON it is.
+    for name in ("", " "):
+        assert _code_says(_as_name(name, 1000)) == json.dumps(name)
+
+
+def test_shortened_text_accounts_for_every_character():
+    for text, limit in product(("", "a", "abc", "日本語です", "x" * 50), (1, 3, 5, 49)):
+        cut = _shorten(text, limit)
+        if len(text) <= limit:
+            assert cut == text
+            continue
+        said = re.fullmatch(r"(.*)… \((\d+) more characters\)", cut)
+        assert said is not None
+        kept, left_out = said.groups()
+        assert len(kept) == limit
+        assert text.startswith(kept)
+        assert len(kept) + int(left_out) == len(text)
+
+
+def test_a_value_reads_as_text_that_shows():
+    for text in ("x", " x ", "日本", "null", '{"a": 1}', "a\nb"):
+        assert _as_text(text) == text
+    for value in ("", " ", "\n", None, True, 0, 1.5, [], {"k": ["あ"]}):
+        shown = _as_text(value)
+        assert shown.strip()
+        assert "\\u" not in shown
+        assert json.dumps(json.loads(shown)) == json.dumps(value)
+
+
+# --- choosing the widgets --------------------------------------------------------
+
+
+def test_a_value_is_asked_with_a_button_for_each_choice():
+    choices = ("S", "本番", 1, None, True, ["a"])
+    for size in (1, 2, 3):
+        for picked in permutations(choices, size):
+            schema = {"enum": list(picked)}
+            widgets = _widgets_for_value(schema)
+            assert widgets is not None
+            assert widgets.keys() == {"options"}
+            offered = [option["value"] for option in widgets["options"]]
+            assert json.dumps(offered) == json.dumps(picked)
+            # Naming the choices one by one asks the same.
+            one_of = {"oneOf": [{"const": choice} for choice in picked]}
+            assert _widgets_for_value(one_of) == widgets
+            titled = [{"const": choice, "title": "名前"} for choice in picked]
+            named = _widgets_for_value({"oneOf": titled})
+            assert named == {
+                "options": [{"label": "名前", "value": choice} for choice in picked]
+            }
+    assert _widgets_for_value({"type": "string"}) == {"input": {}}
+    for count in (0, 1, 25, 26):
+        asked = _widgets_for_value({"enum": list(range(count))})
+        assert (asked is None) == (count in (0, 26))
+    for schema in ({}, {"type": "number"}, {"type": "array"}, {"oneOf": [{}]}):
+        assert _widgets_for_value(schema) is None
+
+
+def test_a_field_is_asked_as_its_value_is_and_answers_as_the_object():
+    values = [
+        schema
+        for schema in (*(each for each, _ in WIDGETS), *UNANSWERABLE)
+        if schema.get("type") != "object"
+    ]
+    more = {"note": {"type": "string"}}
+    for value in values:
+        widgets = _widgets_for_value(value)
+        asked = _widgets_for_schema(value)
+        assert asked == (None if widgets is None else (widgets, None))
+        alone = {"type": "object", "properties": {"f": value}}
+        among = {"type": "object", "properties": {**more, "f": value}}
+        for schema in (alone, {**among, "required": ["f"]}):
+            before = deepcopy(schema)
+            chosen = _widgets_for_schema(schema)
+            assert schema == before
+            if widgets is None:
+                assert chosen is None
+            elif "input" in widgets:
+                assert chosen == (widgets, "f")
+            else:
+                assert chosen is not None
+                [shown, field] = chosen
+                assert field is None
+                for option, plain in zip(
+                    shown["options"], widgets["options"], strict=True
+                ):
+                    assert option == {**plain, "value": {"f": plain["value"]}}
+        # Two fields are more than one press answers, and so is one unknown.
+        assert _widgets_for_schema(among) is None
+        assert _widgets_for_schema({**among, "required": ["f", "note"]}) is None
+        assert _widgets_for_schema({**alone, "required": ["other"]}) is None

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import html
 import json
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import replace
-from itertools import product
+from itertools import permutations, product
 
 import pytest
 
+from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.interrupt_logic import (
     ANSWER_SOURCES,
     DEFAULT_OPTIONS,
@@ -18,6 +20,22 @@ from app.interrupt_logic import (
     InterruptOption,
     InterruptPrompt,
     Press,
+    _asked_form,
+    _clip,
+    _collection_metadata,
+    _escape_mrkdwn,
+    _fenced_json,
+    _form,
+    _form_blocks,
+    _form_button_interrupt,
+    _form_id,
+    _parse_decision,
+    _parse_input_field,
+    _parse_options,
+    _parse_structured_reason,
+    _parsed_answers,
+    _receipt_label,
+    _widget_group,
     add_overflow_notice,
     append_context_notice,
     build_agui_answers,
@@ -1361,3 +1379,226 @@ def test_an_answer_shows_in_place_of_whatever_widget_was_pressed():
         again = replace(press, blocks=[blocks[0]])
         given = show_answer(again, FORMS, presser_name="iwamot", answer=answer)
         assert given == [blocks[0]]
+
+
+# --- the parts, one by one -------------------------------------------------------
+
+
+def test_a_reason_is_structured_whole_or_not_at_all():
+    for reason, message, extra, declared in _reasons():
+        # A reason that is not rendered by its message is not structured.
+        whole = _expected(reason, message, extra, declared)
+        parsed = _parse_structured_reason(reason, 12_000)
+        if whole.text != message:
+            assert parsed is None
+            continue
+        assert parsed is not None
+        assert (parsed.text, parsed.input) == (message, whole.input)
+        # The default buttons are not the reason's to give.
+        asks = parsed.options or parsed.input is not None
+        assert parsed.options == (whole.options if asks else ())
+        assert bool(asks) == bool(declared)
+    for reason in OTHER_REASONS:
+        assert _parse_structured_reason(reason, 12_000) is None
+    cut = _parse_structured_reason({"message": "x" * 11}, 10)
+    assert cut == InterruptPrompt(text="x" * 9 + "…")
+
+
+def test_a_decision_keeps_welts_value_and_takes_the_looks_it_is_given():
+    for default in DEFAULT_OPTIONS:
+        assert _parse_decision({}, default) == default
+        for label, style in product(("Deploy", "本番"), ("primary", "danger")):
+            named = {"label": label}
+            styled = {"style": style}
+            assert _parse_decision(named, default) == replace(default, label=label)
+            assert _parse_decision(styled, default) == replace(default, style=style)
+            both = _parse_decision({**named, **styled}, default)
+            assert both == Opt(value=default.value, label=label, style=style)
+        for spec in (*BROKEN["approve"], None, []):
+            assert _parse_decision(spec, default) is None
+
+
+def test_options_are_read_in_order_or_not_at_all():
+    for written, options in OPTIONS:
+        before = deepcopy(written)
+        # As text, so that True and 1 are told apart.
+        assert repr(_parse_options(written)) == repr(options)
+        assert written == before
+    small = [pair for pair in OPTIONS if len(pair[0]) < 5]
+    for (one, first), (two, second) in product(small, repeat=2):
+        assert repr(_parse_options([*one, *two])) == repr((*first, *second))
+        for broken in BROKEN["options"]:
+            if isinstance(broken, list) and broken:
+                assert _parse_options([*one, *broken, *two]) is None
+    for broken in (*BROKEN["options"], None, {}):
+        assert _parse_options(broken) is None
+
+
+def test_a_text_field_takes_the_looks_it_is_given():
+    for written, field in INPUTS:
+        assert _parse_input_field(written) == field
+    for label, multiline in product(("City", "都市"), (True, False)):
+        both = {"label": label, "multiline": multiline}
+        assert _parse_input_field(both) == InterruptInput(label, multiline)
+    for broken in (*BROKEN["input"], None, []):
+        assert _parse_input_field(broken) is None
+
+
+def test_clipped_text_fits_and_shows_as_much_as_it_can():
+    for text, limit in product(("", "a", "abc", "日本語です", "x" * 50), (1, 3, 5, 49)):
+        clipped = _clip(text, limit)
+        if len(text) <= limit:
+            assert clipped == text
+        else:
+            assert _clipped(clipped, limit)
+            assert text.startswith(clipped[:-1])
+
+
+def test_fenced_json_reads_back_unless_it_is_cut():
+    for reason in (*OTHER_REASONS, {"k": "日本", "n": [1, {"a": None}]}):
+        whole = _fenced_json(reason, 12_000)
+        inside = whole.removeprefix("```\n").removesuffix("\n```")
+        assert json.dumps(json.loads(inside)) == json.dumps(reason)
+        for limit in (9, 12, max(9, len(whole) - 1), len(whole)):
+            fenced = _fenced_json(reason, limit)
+            assert fenced.startswith("```\n")
+            assert fenced.endswith("\n```")
+            assert len(fenced) == min(limit, len(whole))
+
+
+def test_a_schema_is_a_form_when_slack_can_show_it():
+    for schema, names in ((FORM, ["name", "size", "ok"]), (TIMED_FORM, ["at"])):
+        form = _form(schema)
+        assert form is not None
+        assert [each.name for each in form.fields] == names
+    for schema in ({"type": "object"}, {}, {"type": "array"}, None, "form"):
+        assert _form(schema) is None
+
+
+def test_each_question_has_a_form_id_of_its_own():
+    ids = [_form_id(index) for index in range(50)]
+    assert len(set(ids)) == 50
+    assert all(INTERRUPT_ACTION_PATTERN.match(each) for each in ids)
+    # No other widget of a question claims a form's blocks.
+    assert all(_widget_group(each) is None for each in ids)
+
+
+def test_the_blocks_of_a_form_name_its_question_and_nothing_else():
+    for index, interrupt_id, (schema, count) in product(
+        (0, 1, 10), IDS, ((FORM, 3), (TIMED_FORM, 1))
+    ):
+        asked = Interrupt(id=interrupt_id, name="q", reason="?", form_schema=schema)
+        *fields, actions = _form_blocks(asked, index)
+        assert [field["block_id"] for field in fields] == [
+            f"{_form_id(index)}.{n}" for n in range(count)
+        ]
+        read = [parse_action_answer(button) for button in actions["elements"]]
+        assert read == [(interrupt_id, None, "form"), (interrupt_id, None, "cancel")]
+    for schema in ({"type": "object"}, None):
+        asked = Interrupt(id="i-1", name="q", reason="?", form_schema=schema)
+        with pytest.raises(ValueError, match="i-1 has no form"):
+            _form_blocks(asked, 0)
+
+
+def test_a_forms_button_carries_the_question_it_answers():
+    for interrupt_id, more in product(IDS, ({}, {"v": "y"})):
+        value = json.dumps({**more, "iid": interrupt_id})
+        assert _form_button_interrupt(value) == interrupt_id
+    for value in (*NO_ENVELOPE, "{}"):
+        assert _form_button_interrupt(value) is None
+
+
+def test_metadata_holds_what_is_set_of_a_state():
+    for state, payload in _states():
+        before = deepcopy(state)
+        metadata = _collection_metadata(state)
+        assert metadata == {"event_type": "welt_interrupt", "event_payload": payload}
+        assert json.loads(json.dumps(metadata)) == metadata
+        assert state == before
+
+
+def test_only_whole_answers_are_read():
+    whole = {
+        f"i-{n}": ({"value": value, "source": source, "user": "U1"}, value, source)
+        for n, (value, source) in enumerate(product((*VALUES, ""), ANSWER_SOURCES))
+    }
+    recorded: dict[object, object] = {key: each[0] for key, each in whole.items()}
+    mangled: dict[object, object] = {
+        "m-1": "y",
+        "m-2": None,
+        "m-3": {},
+        "m-4": {"source": "option", "user": "U1"},
+        "m-5": {"value": "y", "user": "U1"},
+        "m-6": {"value": "y", "source": "option"},
+        "m-7": {"value": "y", "source": "button", "user": "U1"},
+        "m-8": {"value": "y", "source": "option", "user": None},
+        7: {"value": "y", "source": "option", "user": "U1"},
+    }
+    assert _parsed_answers({**mangled, **recorded}) == {
+        key: Answer(value=value, source=source, user="U1")
+        for key, (_, value, source) in whole.items()
+    }
+    assert _parsed_answers(mangled) == {}
+
+
+def test_the_form_of_a_question_is_found_by_the_place_it_was_asked_in():
+    for ids in permutations(FORMS.pending):
+        state = replace(FORMS, pending=ids)
+        for index, interrupt_id in enumerate(ids):
+            asked = _asked_form(state, interrupt_id)
+            if interrupt_id in NO_FORM:
+                assert asked is None
+                continue
+            assert asked == (
+                _form_id(index),
+                _form(FORMS.agui_forms[interrupt_id]),
+            )
+        assert _asked_form(state, "i-9") is None
+        # A form kept for a question that is not asked here is no form.
+        for interrupt_id in FORMS.agui_forms:
+            left = tuple(each for each in ids if each != interrupt_id)
+            assert _asked_form(replace(state, pending=left), interrupt_id) is None
+
+
+def test_an_escaped_name_holds_no_markup_and_reads_as_written():
+    for pieces in product(("&", "<", ">", "&lt;", "@U1", "岩"), repeat=3):
+        name = "".join(pieces)
+        escaped = _escape_mrkdwn(name)
+        assert "<" not in escaped
+        assert ">" not in escaped
+        assert html.unescape(escaped) == name
+
+
+def test_the_widgets_of_a_question_share_a_group_and_no_other_question_does():
+    def groups(kind: int, index: int) -> set[str | None]:
+        _, *widgets = _question_blocks(kind, index, "i-1")
+        return {_widget_group(block["block_id"]) for block in widgets}
+
+    for kind in range(len(QUESTIONS)):
+        each = [groups(kind, index) for index in range(12)]
+        assert all(len(group) == 1 and None not in group for group in each)
+        assert len(set().union(*each)) == 12
+    for block_id in (None, 1, "", "welt_interrupt_q_1", "options", "q_options_0"):
+        assert _widget_group(block_id) is None
+
+
+def test_a_receipt_is_labelled_by_the_block_that_was_pressed():
+    for kind, index in product(range(len(QUESTIONS)), (0, 10)):
+        body, *widgets = _question_blocks(kind, index, "i-1")
+        for block in widgets:
+            if block["type"] == "actions":
+                pressed = {
+                    button["action_id"]: button["text"]["text"]
+                    for button in block["elements"]
+                }
+            else:
+                pressed = {block["element"]["action_id"]: "Tokyo"}
+            for action_id, label in pressed.items():
+                assert _receipt_label(block, action_id, "Tokyo") == label
+                # The other blocks do not hold the widget.
+                for other in (body, *widgets):
+                    if other is not block:
+                        assert _receipt_label(other, action_id, "Tokyo") is None
+            assert _receipt_label(block, "welt_interrupt_99_0", "Tokyo") is None
+    for block in (None, "x", {}, {"type": "actions"}, {"type": "input"}):
+        assert _receipt_label(block, "welt_interrupt_0_0", "Tokyo") is None
