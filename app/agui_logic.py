@@ -30,12 +30,12 @@ from cobito import (
 
 from app.converse_logic import (
     ContentBlock,
-    DocumentBlock,
     FileSource,
     ImageBlock,
     Message,
     TextBlock,
     VideoBlock,
+    is_document_block,
 )
 from app.interrupt_logic import MAX_OPTIONS
 from app.stream_logic import (
@@ -155,10 +155,6 @@ def _is_text_block(block: ContentBlock) -> TypeGuard[TextBlock]:
     return "text" in block
 
 
-def _is_document_block(block: ContentBlock) -> TypeGuard[DocumentBlock]:
-    return "document" in block
-
-
 def _is_image_block(block: ContentBlock) -> TypeGuard[ImageBlock]:
     return "image" in block
 
@@ -168,7 +164,7 @@ def _is_video_block(block: ContentBlock) -> TypeGuard[VideoBlock]:
 
 
 def _build_part(block: ContentBlock) -> dict:
-    if _is_document_block(block):
+    if is_document_block(block):
         document = block["document"]
         part = _build_media_part("document", document["format"], document["source"])
         return {**part, "metadata": {"filename": document["name"]}}
