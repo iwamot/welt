@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from itertools import product
+from itertools import permutations, product
 
 from cobito import (
     CONVERSE_FORMATS,
@@ -34,6 +34,7 @@ from app.converse_logic import (
     build_image_block,
     build_video_block,
 )
+from app.interrupt_logic import build_interrupt_blocks
 from app.stream_logic import (
     CANCELLED,
     FinalStreamError,
@@ -360,6 +361,32 @@ def test_a_choice_is_labelled_by_its_title_or_else_its_value():
                 assert isinstance(question.reason, dict)
                 labels = [option["label"] for option in question.reason["options"]]
                 assert labels == [label for _, label in chosen]
+
+
+def test_every_choice_is_offered_with_a_label_that_shows():
+    choices = ["", " ", "prod", "日本", 0, None, ["あ"]]
+    for one, other in permutations(choices, 2):
+        for value in (
+            {"enum": [one, other]},
+            {"oneOf": [{"const": one}, {"const": other, "title": ""}]},
+        ):
+            wrapped = {"type": "object", "properties": {"env": value}}
+            for schema, field in ((value, None), (wrapped, "env")):
+                asked = {"id": "i-1", "reason": "ask", "message": "Where?"}
+                [question] = _stopped_on({**asked, "responseSchema": schema})
+                assert isinstance(question, Interrupt)
+                body, buttons = build_interrupt_blocks([question])
+                assert body["text"] == "Where?"
+                shown = [
+                    (button["text"]["text"], json.loads(button["value"])["v"])
+                    for button in buttons["elements"]
+                ]
+                assert [value for _, value in shown] == [
+                    choice if field is None else {field: choice}
+                    for choice in (one, other)
+                ]
+                assert all(label.strip() for label, _ in shown)
+                assert "\\u" not in "".join(label for label, _ in shown)
 
 
 def test_a_question_without_a_schema_is_its_reason():
