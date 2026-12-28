@@ -637,8 +637,7 @@ def _widgets_for_value(schema: dict) -> dict | None:
     # A value in an object has no label of its own to fall back on.
     return {
         "options": [
-            {"label": choice if isinstance(choice, str) else json.dumps(choice)}
-            | option
+            {"label": _as_text(choice)} | option
             for option in options
             for choice in [option["value"]]
         ]
