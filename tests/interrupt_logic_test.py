@@ -1579,7 +1579,9 @@ def test_a_form_becomes_a_receipt_saying_what_was_sent_and_by_whom():
         receipt = {
             "type": "context",
             "block_id": "welt_interrupt_f_0.receipt",
-            "elements": [{"type": "mrkdwn", "text": says.format(shown)}],
+            "elements": [
+                {"type": "mrkdwn", "text": says.format(shown), "verbatim": True}
+            ],
         }
         assert replaced == [*before[:start], receipt, *before[end:]]
         assert blocks == before
