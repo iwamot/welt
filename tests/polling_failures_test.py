@@ -1,22 +1,24 @@
-"""What starting to answer a queue gives when Slack does not say whose bot it is."""
+"""What starting to answer a queue gives when no client for it can be made."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection
 
 import boto3
+from botocore.exceptions import ProfileNotFound
 from cobito import QueuedRequest, poll_queue
-from footfault import Patch, Result, check, run
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
-from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import bolt_listeners
 from app.env import load_env
 from main import start_polling
-from tests.reply_failures_test import ANY_SLACK_CALL, BOT, CHANNEL, TEAM, response
+from tests.reply_failures_test import BOT, CHANNEL, TEAM, response
 
 QUEUE_URL = "https://sqs.us-west-2.amazonaws.com/123456789012/welt.fifo"
 REQUEST = QueuedRequest(channel=CHANNEL, prompt="Sum it up.")
+IDENTITY = response({"ok": True, "team_id": TEAM, "user_id": BOT})
+IDENTITY.headers = {"x-oauth-scopes": "chat:write,files:read"}
 
 
 def test_start_polling_raises_or_answers_as_the_bot_the_token_belongs_to():
@@ -27,11 +29,6 @@ def test_start_polling_raises_or_answers_as_the_bot_the_token_belongs_to():
     def client(service: str, *, region_name: str) -> object:
         assert (service, region_name) == ("sqs", "us-west-2")
         return queue
-
-    async def auth_test(_client: AsyncWebClient, **_: object) -> AsyncSlackResponse:
-        said = response({"ok": True, "team_id": TEAM, "user_id": BOT})
-        said.headers = {"x-oauth-scopes": "chat:write,files:read"}
-        return said
 
     # The task runs up to its first wait before the event loop ends, so this
     # has its one request answered without waiting for anything.
@@ -49,10 +46,13 @@ def test_start_polling_raises_or_answers_as_the_bot_the_token_belongs_to():
 
     runs = run(
         start_polling,
-        args=[env, AsyncWebClient("xoxb-test"), QUEUE_URL],
+        args=[env, AsyncWebClient("xoxb-test"), IDENTITY, QUEUE_URL],
         patches=[
-            Patch(boto3.client, fake=client),
-            Patch(AsyncWebClient.auth_test, fake=auth_test, failures=ANY_SLACK_CALL),
+            Patch(
+                boto3.client,
+                fake=client,
+                failures=[Failure(ProfileNotFound(profile="welt"))],
+            ),
             Patch(poll_queue, fake=poll),
             Patch(bolt_listeners.answer_queued_request, fake=answer_queued_request),
         ],
@@ -75,4 +75,5 @@ def test_start_polling_raises_or_answers_as_the_bot_the_token_belongs_to():
 
 async def test_nothing_is_polled_without_a_queue():
     env = load_env({"SLACK_BOT_TOKEN": "xoxb-test"})
-    assert await start_polling(env, AsyncWebClient("xoxb-test"), None) is None
+    client = AsyncWebClient("xoxb-test")
+    assert await start_polling(env, client, IDENTITY, None) is None

@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import signal
+from collections.abc import Awaitable, Callable
 
 import boto3
 from cobito import (
@@ -21,9 +22,11 @@ from cobito import (
 )
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncAck, AsyncApp
+from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import bolt_listeners
 from app.agent_service import init_client, init_url_client, log_local_mode
@@ -66,7 +69,18 @@ async def main() -> None:
     else:
         init_client(region_name=env.agent_region)
 
-    app = create_bolt_app(env)
+    # Given only the token, Bolt asks Slack whose it is when the first event
+    # arrives, and drops the event when that fails. So Welt asks before it
+    # connects, where a failure ends the start, and Bolt is given the answer.
+    async def authorize() -> AuthorizeResult:
+        return AuthorizeResult.from_auth_test_response(
+            auth_test_response=identity,
+            bot_token=env.slack_bot_token,
+            bot_scopes=identity.headers.get("x-oauth-scopes"),
+        )
+
+    app = create_bolt_app(env, authorize)
+    identity = await app.client.auth_test()
     handler = AsyncSocketModeHandler(app, slack_app_token)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -74,7 +88,7 @@ async def main() -> None:
         loop.add_signal_handler(signum, stop.set)
 
     await handler.connect_async()
-    polling = await start_polling(env, app.client, env.sqs_queue_url)
+    polling = await start_polling(env, app.client, identity, env.sqs_queue_url)
     await stop.wait()
     logger.info("Shutting down...")
     if polling is not None:
@@ -93,18 +107,22 @@ async def main() -> None:
 
 
 async def start_polling(
-    env: Env, client: AsyncWebClient, queue_url: str | None
+    env: Env,
+    client: AsyncWebClient,
+    identity: AsyncSlackResponse,
+    queue_url: str | None,
 ) -> asyncio.Task[None] | None:
     """
     Start answering the requests that arrive on SQS_QUEUE_URL's queue.
 
-    Nothing starts when the queue is not set. The workspace, Welt's own user
-    ID and the bot token's scopes are read once here: a queued request comes
-    with none of the context a Slack event carries.
+    Nothing starts when the queue is not set. A queued request comes with
+    none of the context a Slack event carries, so the workspace, Welt's own
+    user ID and the bot token's scopes come from what Slack said of the token.
 
     Args:
         env (Env): The validated configuration.
         client (AsyncWebClient): The Slack Web API client.
+        identity (AsyncSlackResponse): Slack's answer to auth.test.
         queue_url (str | None): The queue's URL, if one is set.
 
     Returns:
@@ -114,7 +132,6 @@ async def start_polling(
     if not queue_url:
         return None
     sqs = boto3.client("sqs", region_name=queue_region(queue_url))
-    identity = await client.auth_test()
     team_id = identity["team_id"]
     bot_user_id = identity["user_id"]
     bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
@@ -134,12 +151,16 @@ async def start_polling(
     return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 
 
-def create_bolt_app(env: Env) -> AsyncApp:
+def create_bolt_app(
+    env: Env, authorize: Callable[[], Awaitable[AuthorizeResult]]
+) -> AsyncApp:
     """
     Create and configure the Slack Bolt app instance.
 
     Args:
         env (Env): The validated configuration.
+        authorize (Callable[[], Awaitable[AuthorizeResult]]): Tells Bolt whose
+            the bot token is, for each event.
 
     Returns:
         AsyncApp: The configured Slack Bolt app instance.
@@ -147,6 +168,7 @@ def create_bolt_app(env: Env) -> AsyncApp:
     app = AsyncApp(
         token=env.slack_bot_token,
         before_authorize=before_authorize,
+        authorize=authorize,
         process_before_response=True,
     )
     app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))

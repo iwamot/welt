@@ -15,18 +15,23 @@ from collections.abc import Iterator
 
 import aiohttp
 import pytest
+from botocore.exceptions import ProfileNotFound
 from cobito import SHUTDOWN_TEXT, RotatingChatStream
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 import main
 from tests.reply_failures_test import (
     ANY_SLACK_CALL,
+    BOT,
     CHANNEL,
     PERSON,
     POST,
     TEAM,
     FakeSlack,
+    response,
 )
 
 HALF = "It is half"
@@ -58,6 +63,9 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight(
     slack = FakeSlack()
     reading: list[asyncio.Task[None]] = []
 
+    async def auth_test(_: AsyncWebClient) -> AsyncSlackResponse:
+        return response({"ok": True, "team_id": TEAM, "user_id": BOT})
+
     async def nothing(_: AsyncSocketModeHandler) -> None:
         pass
 
@@ -81,12 +89,17 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight(
         return reading[0]
 
     starting = [
+        Patch(AsyncWebClient.auth_test, fake=auth_test, failures=ANY_SLACK_CALL),
         Patch(
             AsyncSocketModeHandler.connect_async,
             fake=nothing,
             failures=SOCKET_FAILURES,
         ),
-        Patch(main.start_polling, fake=read_the_queue, failures=ANY_SLACK_CALL),
+        Patch(
+            main.start_polling,
+            fake=read_the_queue,
+            failures=[Failure(ProfileNotFound(profile="welt"))],
+        ),
     ]
     runs = run(
         main.main,
@@ -108,6 +121,10 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight(
     def a_failed_start_raises_why(result: Result) -> None:
         if not started(result):
             assert result.raised is result.failures()[0].effect
+
+    def nothing_connects_without_knowing_whose_token_it_is(result: Result) -> None:
+        if result.failed_calls(to=AsyncWebClient.auth_test):
+            assert not result.calls(to=AsyncSocketModeHandler.connect_async)
 
     def a_stop_raises_nothing(result: Result) -> None:
         if started(result):
@@ -131,6 +148,7 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight(
     check(
         runs,
         a_failed_start_raises_why,
+        nothing_connects_without_knowing_whose_token_it_is,
         a_stop_raises_nothing,
         a_stop_ends_the_reading_of_the_queue,
         a_stop_closes_the_reply_with_a_note_unless_slack_refused,
