@@ -41,9 +41,10 @@ value is otherwise indistinguishable from the press of that option.
 An AG-UI question whose `responseSchema` no press or text can answer is
 asked as a form (cobito's), one input per field under Send and Cancel. Its
 schema rides in the metadata, since the form is read with it when Send is
-pressed; until then, anyone can review and change any field. Send answers
-with the fields (`form`), and Cancel closes the question unanswered
-(`cancel`), which the agent hears as a cancelled resume.
+pressed; until then, anyone can review and change any field. A schema that is
+not an object is asked as a form of one field. Send answers with the fields,
+or with that one field's value (`form`), and Cancel closes the question
+unanswered (`cancel`), which the agent hears as a cancelled resume.
 """
 
 from __future__ import annotations
@@ -114,6 +115,10 @@ _INPUT_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "input_"
 # Their value carries the interrupt id; the answer is in the press's state.
 _FORM_SEND_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_send_"
 _FORM_CANCEL_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_cancel_"
+
+# The field of a form that asks for one value rather than an object of them,
+# which is also its label where the schema has no title.
+_VALUE_FIELD = "Answer"
 
 
 @dataclass(frozen=True)
@@ -546,8 +551,107 @@ def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
     )
 
 
-def _form(schema: object) -> Form | None:
-    form = parse_form(schema)
+def parse_form_schema(schema: dict) -> Form | str:
+    """
+    Read a question's schema as the form it is asked with.
+
+    A form is an object of fields and knows no null, so a value that is not an
+    object is asked as the only field of one, and a value that may be null as
+    a field that may be left empty. `build_form_payload` turns the fields back
+    into what the schema asks for.
+
+    Args:
+        schema (dict): The question's `responseSchema`.
+
+    Returns:
+        Form | str: The form, or why it cannot be asked in a message.
+    """
+    if schema.get("type") != "object":
+        if not _checks_choices(schema):
+            return "its choices cannot be offered in a form"
+        schema = {
+            "type": "object",
+            "properties": {_VALUE_FIELD: schema},
+            "required": [_VALUE_FIELD],
+        }
+    properties = schema.get("properties") or {}
+    fillable = {name: _without_null(spec) for name, spec in properties.items()}
+    return parse_form(
+        {
+            **schema,
+            "properties": {
+                name: properties[name] if spec is None else spec
+                for name, spec in fillable.items()
+            },
+            "required": [
+                name
+                for name in schema.get("required") or []
+                if fillable.get(name) is None
+            ],
+        }
+    )
+
+
+def _without_null(schema: dict) -> dict | None:
+    """
+    Read the schema of a value that may be null as the value's own.
+
+    Args:
+        schema (dict): The schema: `anyOf` it and null, as Pydantic writes
+            `X | None`, or with `"null"` as a second type.
+
+    Returns:
+        dict | None: The value's schema; None when it may not be null, or a
+            field could not hold the answer to it.
+    """
+    match schema:
+        case {"anyOf": [{"type": "null"}, dict(value)]}:
+            pass
+        case {"anyOf": [dict(value), {"type": "null"}]}:
+            pass
+        case {"type": ["null", kind] | [kind, "null"]}:
+            value = {"type": kind}
+        case _:
+            return None
+    around = {key: each for key, each in schema.items() if key not in ("anyOf", "type")}
+    value = {**value, **around}
+    return value if _checks_choices(value) else None
+
+
+def _checks_choices(schema: dict) -> bool:
+    """
+    Tell whether a form's field takes only the choices a schema names, if any.
+
+    A form offers only strings to choose from. A number is typed, whatever its
+    schema names.
+    """
+    return schema.get("type") == "string" or not {"enum", "const"} & schema.keys()
+
+
+def build_form_payload(schema: dict, fields: dict) -> object:
+    """
+    Build what a schema asks for from the fields its form was sent with.
+
+    Args:
+        schema (dict): The question's `responseSchema`.
+        fields (dict): The fields that were filled.
+
+    Returns:
+        object: The fields, with null for each that was left empty and may be
+            null, or the one value of a schema that is not an object.
+    """
+    if schema.get("type") != "object":
+        return fields.get(_VALUE_FIELD)
+    empty = {
+        name: None
+        for name, spec in schema["properties"].items()
+        if name not in fields and _without_null(spec) is not None
+    }
+    return {**fields, **empty}
+
+
+def _form(schema: dict | None) -> Form | None:
+    form = None if schema is None else parse_form_schema(schema)
     return None if isinstance(form, str) else form
 
 
@@ -819,14 +923,19 @@ def build_agui_answers(state: CollectionState) -> dict[str, object]:
     Returns:
         dict[str, object]: The payload per interrupt id, in pending order. A
             button's value is the payload itself, a typed answer goes into
-            the field its question takes, and a form's answer is its fields;
-            a cancelled question has `CANCELLED` instead.
+            the field its question takes, and a form's fields make up what
+            its schema asks for; a cancelled question has `CANCELLED` instead.
     """
     payloads: dict[str, object] = {}
     for interrupt_id in state.pending:
         answer = state.answers[interrupt_id]
         if answer.source == "cancel":
             payloads[interrupt_id] = CANCELLED
+            continue
+        if answer.source == "form" and isinstance(answer.value, dict):
+            payloads[interrupt_id] = build_form_payload(
+                state.agui_forms[interrupt_id], answer.value
+            )
             continue
         answer_field = state.agui_answer_fields.get(interrupt_id)
         typed_into_field = answer.source == "input" and answer_field is not None
