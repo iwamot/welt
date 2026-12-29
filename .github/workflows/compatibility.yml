@@ -14,6 +14,6 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.sha }}
       cancel-in-progress: true
-    uses: iwamot/workflows/.github/workflows/compatibility-python.yml@4ce9913ae099d8cb66af6bc86eb5d05022d8121d # v8.26.0
+    uses: iwamot/workflows/.github/workflows/compatibility-python.yml@c77e4fb76a152ec217a4c7f7a58d4a3903ee4030 # v8.26.1
     with:
       python-versions: '["3.12","3.13","3.14","3.15"]'
