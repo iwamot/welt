@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 
 from cobito import (
     METADATA_MAX_BYTES,
@@ -67,6 +67,7 @@ from cobito import (
 from slack_as_markdown import blocks_as_markdown
 
 from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PREFIX
+from app.converse_logic import ThreadSpan
 from app.stream_logic import CANCELLED, Interrupt
 
 # The metadata event type marking a message as Welt's interrupt collector.
@@ -749,6 +750,9 @@ class CollectionState:
     # The schema of each question asked as a form, by the ID of the
     # interrupt, to read its answer with.
     agui_forms: Mapping[str, dict] = field(default_factory=dict)
+    # The stretch of the Slack thread that run was given. None for questions
+    # an earlier version of Welt asked, which do not carry it.
+    agui_span: ThreadSpan | None = None
 
 
 def initial_collection_state(
@@ -756,6 +760,7 @@ def initial_collection_state(
     *,
     agui_thread_id: str,
     agui_messages: tuple[dict, ...] = (),
+    agui_span: ThreadSpan | None = None,
 ) -> CollectionState:
     """
     Build the collection state for a freshly posted button message.
@@ -764,6 +769,8 @@ def initial_collection_state(
         interrupts (Sequence[Interrupt]): The interrupts of one stop.
         agui_thread_id (str): The AG-UI thread they were asked on.
         agui_messages (tuple[dict, ...]): The messages held from that run.
+        agui_span (ThreadSpan | None): The stretch of the Slack thread that
+            run was given.
 
     Returns:
         CollectionState: The state — every interrupt pending, no answers yet.
@@ -783,6 +790,7 @@ def initial_collection_state(
             for interrupt in interrupts
             if interrupt.form_schema is not None
         },
+        agui_span=agui_span,
     )
 
 
@@ -993,6 +1001,11 @@ def _collection_metadata(state: CollectionState) -> dict:
             ),
             **({"agui_forms": dict(state.agui_forms)} if state.agui_forms else {}),
             **(
+                {}
+                if state.agui_span is None
+                else {"agui_span": asdict(state.agui_span)}
+            ),
+            **(
                 {"agui_messages": list(state.agui_messages)}
                 if state.agui_messages
                 else {}
@@ -1045,6 +1058,7 @@ def parse_collection_state(message: object) -> CollectionState | None:
         return None
     if not isinstance(answers, dict):
         return None
+    span = state.get("agui_span")
     return CollectionState(
         pending=pending_ids,
         answers=_parsed_answers(answers),
@@ -1053,6 +1067,7 @@ def parse_collection_state(message: object) -> CollectionState | None:
         agui_messages_key=state.get("agui_messages_key"),
         agui_answer_fields=state.get("agui_answer_fields", {}),
         agui_forms=state.get("agui_forms", {}),
+        agui_span=None if span is None else ThreadSpan(**span),
     )
 
 

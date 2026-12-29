@@ -32,8 +32,9 @@ from app.bolt_listeners import (
     stream_agent_reply_to_slack,
     stream_reply_with_interrupt_prompt,
 )
+from app.converse_logic import ThreadSpan
 from app.env import Env, load_env
-from app.interrupt_logic import Answer, CollectionState
+from app.interrupt_logic import Answer, CollectionState, parse_collection_state
 from app.reply_logic import AgentReplyError, FinalReplyError, RunStoppedError
 from app.stream_logic import (
     FinalStreamError,
@@ -234,7 +235,14 @@ def press_context() -> BaseContext:
     )
 
 
-def test_read_interrupted_conversation_stops_at_the_question_or_raises():
+@pytest.mark.parametrize(
+    "asked_at, span",
+    [(ASKED, None), ("1700000000.000400", ThreadSpan(newest_ts=POST))],
+    ids=["asked by an earlier version", "written in since the run started"],
+)
+def test_read_interrupted_conversation_gives_what_the_run_was_given_or_raises(
+    asked_at: str, span: ThreadSpan | None
+):
     slack = ThreadSlack()
 
     runs = run(
@@ -246,8 +254,9 @@ def test_read_interrupted_conversation_stops_at_the_question_or_raises():
             "file_cache": None,
             "channel_id": CHANNEL,
             "thread_ts": POST,
-            "message_ts": ASKED,
+            "message_ts": asked_at,
             "user_id": PERSON,
+            "span": span,
         },
         patches=[
             Patch(slack.conversations_replies, failures=ANY_SLACK_CALL),
@@ -261,7 +270,7 @@ def test_read_interrupted_conversation_stops_at_the_question_or_raises():
         failed = bool(result.failed_calls(to=slack.conversations_replies))
         assert (result.raised is not None) == failed
 
-    def what_came_from_the_question_on_is_left_out(result: Result) -> None:
+    def what_came_after_what_the_run_was_given_is_left_out(result: Result) -> None:
         if result.raised is None:
             conversation = json.dumps(result.return_value)
             assert "delete it" in conversation
@@ -271,7 +280,7 @@ def test_read_interrupted_conversation_stops_at_the_question_or_raises():
     check(
         runs,
         a_thread_that_could_not_be_read_is_raised,
-        what_came_from_the_question_on_is_left_out,
+        what_came_after_what_the_run_was_given_is_left_out,
     )
 
 
@@ -293,6 +302,7 @@ def test_resume_run_asks_the_agent_only_with_all_the_run_had(
         answers={"i-1": Answer(value="yes", source="option", user=PERSON)},
         agui_thread_id="t",
         agui_messages_key="paused",
+        agui_span=ThreadSpan(newest_ts=POST),
     )
 
     invoked = agent_service._get_client().invoke_agent_runtime
@@ -305,7 +315,7 @@ def test_resume_run_asks_the_agent_only_with_all_the_run_had(
             "file_cache": None,
             "channel_id": CHANNEL,
             "thread_ts": POST,
-            "message_ts": ASKED,
+            "message_ts": "1700000000.000400",
             "user_id": PERSON,
             "state": state,
             "session_id": "s-1",
@@ -322,6 +332,9 @@ def test_resume_run_asks_the_agent_only_with_all_the_run_had(
     )
     assert next(runs).return_value == [TextDelta("Ok")]
     assert [body.closed for body in agent.bodies] == [True]
+    [request] = agent.requests
+    assert "delete it" in request
+    assert "wait" not in request
 
     def a_failure_is_raised_unless_only_a_name_was_lost(result: Result) -> None:
         only_a_name = len(result.failed_calls(to=slack.users_info)) == len(
@@ -471,6 +484,7 @@ def test_stream_reply_asks_after_the_reply_and_says_when_its_run_is_not_kept(
             "events": events,
             "session_id": "s-1",
             "agui_thread_id": "t",
+            "span": ThreadSpan(newest_ts=POST),
         },
         patches=[
             *streaming(slack),
@@ -482,6 +496,10 @@ def test_stream_reply_asks_after_the_reply_and_says_when_its_run_is_not_kept(
     next(runs)
     assert says in slack.text()
     assert PAUSED_RUN_TOO_LARGE_TEXT not in json.dumps(asking)
+    if asked is QUESTION:
+        state = parse_collection_state(asking[0])
+        assert state is not None
+        assert state.agui_span == ThreadSpan(newest_ts=POST)
 
     def a_failed_slack_call_is_raised_and_a_failed_store_is_not(result: Result) -> None:
         stored = len(result.failed_calls(to=s3.put_object))

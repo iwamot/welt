@@ -67,8 +67,12 @@ from app.converse_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     ContentBlock,
     Message,
+    ThreadSpan,
     build_file_block,
     build_messages,
+    cut_to_span,
+    drop_trailing_bot_replies,
+    find_span,
 )
 from app.env import Env
 from app.file_cache_service import open_file_cache
@@ -282,6 +286,7 @@ async def answer_queued_request(
         reply_thread_ts=thread_ts,
         waiting_ts=thread_ts,
         read_replies=read_replies,
+        last_is_posted=not request.slack_message,
     )
 
 
@@ -299,6 +304,7 @@ async def answer_in_thread(
     reply_thread_ts: str,
     waiting_ts: str,
     read_replies: Callable[[], Awaitable[list[dict]]],
+    last_is_posted: bool = True,
 ) -> None:
     """
     Stream the agent's reply to a conversation into a Slack thread.
@@ -322,6 +328,8 @@ async def answer_in_thread(
         waiting_ts (str): The post to mark while the reply is worked on.
         read_replies (Callable[[], Awaitable[list[dict]]]): Reads the
             conversation, as Slack replies in chronological order.
+        last_is_posted (bool): Whether the thread shows what the last of
+            those replies says.
 
     Returns:
         None
@@ -370,6 +378,7 @@ async def answer_in_thread(
             # A resend gets a thread of its own too: the one the failed try
             # ran on may hold what it left there.
             agui_thread_id = build_thread_id(session_id, turn_id=str(uuid4()))
+            given = drop_trailing_bot_replies(sent, bot_user_id)
             # A failed Slack call stops the reading here, so the stream is
             # closed here too, and the agent's response with it.
             async with aclosing(
@@ -377,7 +386,7 @@ async def answer_in_thread(
                     agent_arn=env.agent_arn,
                     agent_qualifier=env.agent_qualifier,
                     messages=build_messages(
-                        sent,
+                        given,
                         bot_user_id=bot_user_id,
                         file_blocks_by_id=file_blocks,
                         display_names=display_names,
@@ -391,8 +400,7 @@ async def answer_in_thread(
                         )
                     ),
                     thread_id=agui_thread_id,
-                    # Only a queued request is asked by nobody.
-                    last_is_posted=runtime_user_id is not None,
+                    last_is_posted=last_is_posted,
                 )
             ) as stream:
                 await stream_reply_with_interrupt_prompt(
@@ -405,6 +413,15 @@ async def answer_in_thread(
                     session_id=session_id,
                     metadata=metadata,
                     agui_thread_id=agui_thread_id,
+                    span=find_span(
+                        given,
+                        thread_ts=reply_thread_ts,
+                        shortened_to=(
+                            None
+                            if metadata is None
+                            else metadata["event_payload"]["oldest_ts"]
+                        ),
+                    ),
                 )
 
         await send_with_resend(
@@ -554,6 +571,7 @@ async def stream_reply_with_interrupt_prompt(
     events: AsyncIterator[RenderEvent],
     session_id: str,
     agui_thread_id: str,
+    span: ThreadSpan | None,
     metadata: dict | None = None,
 ) -> None:
     """
@@ -578,6 +596,8 @@ async def stream_reply_with_interrupt_prompt(
         session_id (str): The AgentCore session ID for this conversation.
         agui_thread_id (str): The AG-UI thread the run is on, for its
             questions to be answered on.
+        span (ThreadSpan | None): The stretch of the thread the run was
+            given, for the answers to be sent with.
         metadata (dict | None): Message metadata for the streamed reply.
 
     Returns:
@@ -598,7 +618,10 @@ async def stream_reply_with_interrupt_prompt(
     )
     blocks = build_interrupt_blocks(interrupts)
     state = initial_collection_state(
-        interrupts, agui_thread_id=agui_thread_id, agui_messages=held
+        interrupts,
+        agui_thread_id=agui_thread_id,
+        agui_messages=held,
+        agui_span=span,
     )
     if env.paused_run_bucket is not None and must_store_messages(state):
         try:
@@ -937,6 +960,7 @@ async def respond_to_interrupt_action(
             events=_with_first(start, events),
             session_id=session_id,
             agui_thread_id=updated.agui_thread_id,
+            span=updated.agui_span,
         )
     except AgentSilenceTimeout:
         logger.warning("The agent went quiet (session: %s)", session_id)
@@ -1027,6 +1051,7 @@ async def resume_run(
         thread_ts=thread_ts,
         message_ts=message_ts,
         user_id=user_id,
+        span=state.agui_span,
     )
     async with aclosing(
         stream_agent_resume_events(
@@ -1054,13 +1079,15 @@ async def read_interrupted_conversation(
     thread_ts: str,
     message_ts: str,
     user_id: str,
+    span: ThreadSpan | None,
 ) -> list[Message]:
     """
-    Read the conversation as it stood when the agent asked its questions.
+    Read the conversation that the run which asked the questions was given.
 
-    A resumed AG-UI run carries the conversation too. What people
-    have written since the questions were posted is not part of the turn
-    being resumed, so it is left for the next one.
+    A resumed AG-UI run carries the conversation too. What the thread has
+    gained since that run started is no part of it: what people wrote is
+    for turns of its own, and what the run said is among the messages held
+    from it.
 
     Args:
         env (Env): The validated configuration.
@@ -1072,6 +1099,9 @@ async def read_interrupted_conversation(
         thread_ts (str): The thread's timestamp.
         message_ts (str): The timestamp of the message with the questions.
         user_id (str): The presser's Slack user ID.
+        span (ThreadSpan | None): The stretch of the thread that run was
+            given. None for questions an earlier version of Welt asked, which
+            get the thread up to them.
 
     Returns:
         list[Message]: The conversation.
@@ -1083,11 +1113,17 @@ async def read_interrupted_conversation(
         env=env,
         client=client,
         file_cache=file_cache,
-        replies=[reply for reply in replies if float(reply["ts"]) < float(message_ts)],
+        replies=(
+            [reply for reply in replies if float(reply["ts"]) < float(message_ts)]
+            if span is None
+            else cut_to_span(replies, span)
+        ),
         bot_user_id=context.bot_user_id,
         bot_token=context.bot_token,
         bot_scopes=bot_scopes_of(context),
     )
+    if span is None:
+        replies = drop_trailing_bot_replies(replies, context.bot_user_id)
     return build_messages(
         replies,
         bot_user_id=context.bot_user_id,

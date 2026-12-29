@@ -703,6 +703,40 @@ def test_a_run_that_stops_on_a_question_holds_what_the_thread_does_not_show():
         assert _read(state, *events, FINISH)[1] == []
 
 
+def test_a_resumed_run_is_given_each_message_once_in_order_under_its_own_id():
+    # The thread gives again what the run was given of it. A queued request
+    # whose opening says something else is not in it.
+    for size, posted, stops in product((1, 2, 3), (True, False), (1, 2)):
+        given: list[Message] = [
+            {"role": ("user", "assistant")[n % 2], "content": [{"text": f"{n}"}]}
+            for n in range(size)
+        ]
+        in_thread = given if posted else given[:-1]
+        sent = build_run_input(given, thread_id="t", run_id="r", message_id_prefix="t")[
+            "messages"
+        ]
+        known = frozenset(each["id"] for each in sent[: len(in_thread)])
+        for stop in range(stops):
+            # The run adds a call it said something before, and stops on it.
+            said = {**CALLED, "id": f"a-{stop}", "content": "Let me check."}
+            whole = [*sent, said]
+            state = RunState(
+                known_ids=known, sent_ids=frozenset(each["id"] for each in sent)
+            )
+            _, [*_, held, _] = _read(state, _snapshot(*whole), STOP)
+            assert isinstance(held, HeldMessages)
+            sent = build_run_input(
+                in_thread,
+                thread_id="t",
+                run_id="r",
+                message_id_prefix="t",
+                held=held.messages,
+                answers={"i-1": True},
+            )["messages"]
+            assert sent == whole
+            assert len({each["id"] for each in sent}) == len(sent)
+
+
 def test_a_stream_that_ends_before_its_run_ends_with_an_error():
     text = {"type": "TEXT_MESSAGE_CONTENT", "messageId": "a", "delta": "Ha"}
     started = ([], [{"error": "boom"}], [{"type": "RUN_STARTED"}, text])

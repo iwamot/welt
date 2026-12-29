@@ -11,7 +11,6 @@ from app.converse_logic import (
     DOCUMENT_NAME_MAX_LENGTH,
     ContentBlock,
     Message,
-    _drop_trailing_bot_replies,
     _file_blocks_of,
     _reply_to_message,
     _unique_document_name,
@@ -22,6 +21,9 @@ from app.converse_logic import (
     build_image_block,
     build_messages,
     build_video_block,
+    cut_to_span,
+    drop_trailing_bot_replies,
+    find_span,
     is_document_block,
     sanitize_document_name,
 )
@@ -270,7 +272,7 @@ def test_text_stands_in_where_blocks_say_nothing():
         assert _build([reply]) == [_says("user", f"@{speaker['user']}: look at this")]
 
 
-def test_a_thread_keeps_its_order_and_ends_on_something_welt_did_not_say():
+def test_a_thread_keeps_its_order_and_says_who_spoke():
     opening = {
         "user": WELT,
         "text": "**Open issues**",
@@ -291,12 +293,8 @@ def test_a_thread_keeps_its_order_and_ends_on_something_welt_did_not_say():
         for thread in product(posts, repeat=size):
             replies = [reply for reply, _ in thread]
             before = deepcopy(replies)
-            last = max(
-                (n for n, reply in enumerate(replies) if reply.get("user") != WELT),
-                default=-1,
-            )
             assert _build(replies) == [
-                message for _, message in thread[: last + 1] if message is not None
+                message for _, message in thread if message is not None
             ]
             assert replies == before
 
@@ -578,13 +576,58 @@ def test_only_welts_replies_at_the_end_are_dropped():
                 for n, user in enumerate(users)
             ]
             before = deepcopy(replies)
-            kept = _drop_trailing_bot_replies(replies, WELT)
+            kept = drop_trailing_bot_replies(replies, WELT)
             dropped = replies[len(kept) :]
             assert kept + dropped == replies
             assert all(reply.get("user") == WELT for reply in dropped)
             assert not kept or kept[-1].get("user") != WELT
-            assert _drop_trailing_bot_replies(replies, None) == replies
+            assert drop_trailing_bot_replies(replies, None) == replies
             assert replies == before
+
+
+def test_what_a_run_was_given_is_found_again_whatever_the_thread_gains():
+    # A Slack timestamp is seconds and microseconds, which order the posts.
+    stamps = [f"170000000{second}.00010{n}" for second in (0, 1) for n in (1, 2, 3)]
+    for given, shortened, later in product(range(1, 5), (False, True), range(3)):
+        for start in range(given) if shortened else (0,):
+            thread = [
+                {"user": "U0AAA", "ts": ts, "text": ts}
+                for ts in stamps[: given + later]
+            ]
+            sent = thread[start:given]
+            before = deepcopy(thread)
+            span = find_span(
+                sent,
+                thread_ts=stamps[0],
+                shortened_to=sent[0]["ts"] if shortened else None,
+            )
+            assert span is not None
+            assert cut_to_span(thread, span) == sent
+            # A queued request comes after the thread, and has no post.
+            request = {"text": "Sum up", "ts": sent[-1]["ts"]}
+            assert (
+                find_span(
+                    [*sent, request],
+                    thread_ts=stamps[0],
+                    shortened_to=span.oldest_ts,
+                )
+                == span
+            )
+            assert thread == before
+
+
+def test_a_post_that_starts_a_thread_is_all_its_run_was_given():
+    # Slack says when it was posted, but not as a reply: it is the thread's.
+    span = find_span(
+        [{"user": "U0AAA", "text": "hi"}],
+        thread_ts="1700000000.000100",
+        shortened_to=None,
+    )
+    assert span is not None
+    parent = {"user": "U0AAA", "ts": "1700000000.000100", "text": "hi"}
+    reply = {"user": WELT, "ts": "1700000000.000101", "text": "Sure?"}
+    assert cut_to_span([parent, reply], span) == [parent]
+    assert find_span([], thread_ts="1700000000.000100", shortened_to=None) is None
 
 
 def test_a_replys_files_are_parted_into_documents_and_media_in_order():

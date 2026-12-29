@@ -156,7 +156,7 @@ A run that waits for an answer is kept by the agent or by Welt, whichever the in
 | ag-ui-adk | The agent | A session service that stores sessions in a database, such as `DatabaseSessionService` |
 | ag-ui-openai-agents | Welt | `AG_UI_OPENAI_AGENTS_APPROVAL_SECRET`, and for what is too large for Slack, a [bucket](#large-approvals) |
 
-When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps the run in a [bucket](#large-approvals) if one is set, or else only the calls still waiting, and past that none, and says so under the question.
+When a run stops, Welt keeps what the run added to the conversation, its tool calls and their results, in the metadata of the question's message, and sends it back with the answer, after the messages the stopped run was sent. What people have written in the thread since that run started is left for turns of its own. An integration that keeps no paused run of its own, such as ag-ui-openai-agents, resumes from that. Slack keeps up to 4,000 bytes of metadata on a message; past that Welt keeps the run in a [bucket](#large-approvals) if one is set, or else only the calls still waiting, and past that none, and says so under the question.
 
 ### Forms
 

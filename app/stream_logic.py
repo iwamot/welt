@@ -44,8 +44,10 @@ CANCELLED = Cancelled()
 class HeldMessages:
     """What an AG-UI run that stopped on a question added to the conversation.
 
-    The run that answers the question is sent them back, so they are kept
-    with the question; the thread shows none of them.
+    The run that answers the question is sent them back, after the stretch
+    of the thread that this one was given (`ThreadSpan`), so they are kept
+    with the question. That stretch holds none of them: the text said before
+    the question is in the thread too, but after it.
     """
 
     messages: tuple[dict, ...]
