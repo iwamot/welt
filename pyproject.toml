@@ -24,7 +24,7 @@ dependencies = [
     # oldest turns when a conversation is resent.
     "cobito==0.21.4",
     # Reads a thread's messages as the Markdown the agent receives.
-    "slack-as-markdown==0.3.1",
+    "slack-as-markdown==0.3.2",
 ]
 
 # The dev group is included by `uv sync` and `uv run` by default (and
