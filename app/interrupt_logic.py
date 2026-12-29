@@ -83,6 +83,11 @@ METADATA_EVENT_TYPE = "welt_interrupt"
 # no rendering of the stop could be answered completely.
 _MARKDOWN_TEXT_MAX = 12000
 _MAX_BLOCKS = 50
+
+# Slack refuses a message with a markdown block once its blocks pass about
+# 13,000 bytes of JSON with every character escaped to ASCII (measured on
+# 2026-12-29, not documented).
+_LISTED_BLOCKS_MAX = 12_500
 # Slack's cap on a message's `text`. The bodies above share a smaller
 # budget, so only a stop carrying many questions comes near it.
 _FALLBACK_TEXT_MAX = 40000
@@ -437,9 +442,11 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
 
     Per interrupt, a markdown block carrying the body derived from its
     reason — the questions split the message's cumulative markdown budget
-    evenly — followed by its answering widget: an actions block with its
-    buttons, or an input block with its free-text field (dispatch_action,
-    so Enter submits a block_actions payload just like a button press). A
+    evenly — followed by a numbered list of its choices when their buttons
+    would read alike and the message has room for it, and by its answering
+    widget: an actions block with its buttons, or an input block with its
+    free-text field (dispatch_action, so Enter submits a block_actions
+    payload just like a button press). A
     press alone must identify which question was answered with what — a button
     carries the interrupt id and the option value in its `value`, a text
     field carries the interrupt id in its action_id (its value is whatever
@@ -456,12 +463,31 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
         ValueError: If the stop's questions need more blocks than one
             message holds.
     """
+    blocks = _build_question_blocks(interrupts, lists_alike=True)
+    if len(blocks) > _MAX_BLOCKS or len(json.dumps(blocks)) > _LISTED_BLOCKS_MAX:
+        # Choices that read alike are better than no question.
+        blocks = _build_question_blocks(interrupts, lists_alike=False)
+    if len(blocks) > _MAX_BLOCKS:
+        raise ValueError(
+            f"{len(interrupts)} interrupts need {len(blocks)} blocks, "
+            f"more than the {_MAX_BLOCKS} one Slack message holds"
+        )
+    return blocks
+
+
+def _build_question_blocks(
+    interrupts: Sequence[Interrupt], *, lists_alike: bool
+) -> list[dict]:
+    """Build the questions' blocks, with or without lists of alike choices."""
     blocks: list[dict] = []
     for index, interrupt in enumerate(interrupts):
         prompt = derive_interrupt_prompt(
             interrupt.reason, text_limit=_MARKDOWN_TEXT_MAX // len(interrupts)
         )
         blocks.append({"type": "markdown", "text": prompt.text})
+        if lists_alike and _are_labels_alike(prompt.options):
+            prompt = replace(prompt, options=_number_options(prompt.options))
+            blocks.extend(_list_options(prompt.options))
         if interrupt.form_schema is not None:
             blocks.extend(_form_blocks(interrupt, index))
             continue
@@ -512,12 +538,49 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
                     },
                 }
             )
-    if len(blocks) > _MAX_BLOCKS:
-        raise ValueError(
-            f"{len(interrupts)} interrupts need {len(blocks)} blocks, "
-            f"more than the {_MAX_BLOCKS} one Slack message holds"
-        )
     return blocks
+
+
+def _are_labels_alike(options: Sequence[InterruptOption]) -> bool:
+    """Tell whether cutting labels to fit their buttons makes any two the same."""
+    labels = {option.label for option in options}
+    return len({_clip(label, _BUTTON_LABEL_MAX) for label in labels}) < len(labels)
+
+
+def _number_options(
+    options: Sequence[InterruptOption],
+) -> tuple[InterruptOption, ...]:
+    """Put each option's number in front of its label, where no cut reaches it."""
+    return tuple(
+        replace(option, label=f"{number}. {option.label}")
+        for number, option in enumerate(options, start=1)
+    )
+
+
+def _list_options(options: Sequence[InterruptOption]) -> list[dict]:
+    """
+    List options in full above their buttons, in as few blocks as hold them.
+
+    The text is plain, so that a label reads the way its button shows it.
+
+    Args:
+        options (Sequence[InterruptOption]): The options.
+
+    Returns:
+        list[dict]: The section blocks, one option a line. A label is cut only
+            when it does not fit a block of its own.
+    """
+    texts: list[str] = []
+    for option in options:
+        line = _clip(option.label, _TEXT_OBJECT_MAX)
+        if texts and len(texts[-1]) + len("\n") + len(line) <= _TEXT_OBJECT_MAX:
+            texts[-1] += f"\n{line}"
+        else:
+            texts.append(line)
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": text}}
+        for text in texts
+    ]
 
 
 def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
