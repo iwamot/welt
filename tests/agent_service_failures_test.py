@@ -63,7 +63,7 @@ QUIET = Failure(ReadTimeoutError(endpoint_url=ENDPOINT))
 CUT_OFF = Failure(ResponseStreamingError(error="Connection broken: IncompleteRead"))
 BUSY = Failure(client_error(429, "ThrottlingException"))
 FORBIDDEN = Failure(client_error(403, "AccessDeniedException"))
-BROKEN = Failure(client_error(500, "RuntimeClientError"))
+BROKEN = Failure(client_error(424, "RuntimeClientError"))
 NOT_THERE = Failure(EndpointConnectionError(endpoint_url=ENDPOINT))
 PAYLOAD = {"threadId": "t", "messages": []}
 

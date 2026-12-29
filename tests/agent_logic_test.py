@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from itertools import product
 
 from botocore.exceptions import (
     ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
     EndpointConnectionError,
+    ProxyConnectionError,
     ReadTimeoutError,
+    ResponseStreamingError,
+    SSLError,
 )
+from botocore.parsers import ResponseParserFactory
 
 from app.agent_logic import (
     AgentBusy,
@@ -23,6 +30,7 @@ from app.agent_logic import (
     is_harness_arn,
     name_failure,
     parse_arn_region,
+    read_refusal_body,
     split_endpoint_arn,
 )
 
@@ -141,7 +149,12 @@ def test_a_failure_is_named_by_what_a_caller_can_do_about_it():
         (ReadTimeoutError(endpoint_url="https://aws"), AgentSilenceTimeout),
         (TimeoutError(), AgentSilenceTimeout),
         (EndpointConnectionError(endpoint_url="https://aws"), AgentUnreachable),
+        (ConnectTimeoutError(endpoint_url="https://aws"), AgentUnreachable),
+        (ProxyConnectionError(proxy_url="http://proxy"), AgentUnreachable),
+        (SSLError(endpoint_url="https://aws", error="expired"), AgentUnreachable),
         (ConnectionRefusedError(), AgentUnreachable),
+        (ConnectionClosedError(endpoint_url="https://aws"), None),
+        (ResponseStreamingError(error="cut off"), None),
         (ClientError({}, "InvokeAgentRuntime"), None),
         (ConnectionResetError(), None),
         (ValueError(), None),
@@ -149,6 +162,31 @@ def test_a_failure_is_named_by_what_a_caller_can_do_about_it():
     for error, name in names:
         named = name_failure(error)
         assert (None if named is None else type(named)) == name, error
+
+
+def test_a_refusal_of_any_body_is_parsed_with_what_it_says():
+    parser = ResponseParserFactory().create_parser("rest-json")
+    # What each body says: an object says it in `message`.
+    bodies = {
+        b'{"message": "no"}': "no",
+        b'{"code": 7, "message": "\xe6\x97\xa5\xe6\x9c\xac"}': "日本",
+        b'{"detail": "no"}': "",
+        b"": "",
+        b"upstream connect error": "upstream connect error",
+        b"<!DOCTYPE html><p>no</p>": "<!DOCTYPE html><p>no</p>",
+        "<p>é</p>".encode("latin-1"): "<p>\N{REPLACEMENT CHARACTER}</p>",
+        **{
+            json.dumps(value).encode(): json.dumps(value)
+            for value in ("no", ["no"], [], None, False, 7)
+        },
+    }
+    for status, (body, said) in product((302, 403, 429), bodies.items()):
+        parsed = parser.parse(
+            {"status_code": status, "headers": {}, "body": read_refusal_body(body)},
+            None,
+        )
+        assert parsed["ResponseMetadata"]["HTTPStatusCode"] == status
+        assert parsed["Error"]["Message"] == said, body
 
 
 def test_an_invocation_names_its_session_its_payload_and_only_a_known_user():

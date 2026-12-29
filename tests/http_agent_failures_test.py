@@ -26,7 +26,7 @@ from botocore.session import Session
 from footfault import Call, Failure, Patch, Result, check, run
 
 from app.http_agent_service import HttpAgentClient
-from tests.agent_server import Agent, CutOff, Refused, serve
+from tests.agent_server import Agent, CutOff, Refused, TurnedAway, serve
 
 ENDPOINT = "http://127.0.0.1"
 USER_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-User-Id"
@@ -46,12 +46,17 @@ SEND_FAILURES = [
 PASSING = [
     Failure(Refused(429, "ThrottlingException"), label="429"),
     Failure(Refused(409, "RetryableConflictException"), label="409"),
-    Failure(Refused(500, "RuntimeClientError"), label="500"),
-    Failure(Refused(503, "ServiceUnavailableException"), label="503"),
+    Failure(Refused(500, "InternalServerException"), label="500"),
+    Failure(TurnedAway(503, "application/json", b'"down"'), label="503 JSON string"),
 ]
 LASTING = [
     Failure(Refused(403, "AccessDeniedException"), label="403"),
     Failure(Refused(404, "ResourceNotFoundException"), label="404"),
+    Failure(Refused(424, "RuntimeClientError"), label="424"),
+    Failure(
+        TurnedAway(403, "text/html", "<p>refusé</p>".encode("latin-1")),
+        label="403 page in Latin-1",
+    ),
 ]
 # The most requests one turn takes.
 ATTEMPTS = 3
@@ -153,7 +158,7 @@ def test_invoke_gives_the_whole_reply_or_raises_and_leaves_no_refusal_open(
 
         def a_refusal_raised_says_its_status(result: Result) -> None:
             last = tries(result)[-1].failure
-            if last is not None and isinstance(last.effect, Refused):
+            if last is not None and isinstance(last.effect, Refused | TurnedAway):
                 error = result.raised
                 assert isinstance(error, ClientError)
                 status = error.response["ResponseMetadata"]["HTTPStatusCode"]
