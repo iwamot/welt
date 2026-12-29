@@ -20,6 +20,10 @@ from botocore.exceptions import ConnectionError as AwsConnectionError
 # InvokeAgentRuntime takes a runtimeSessionId of 33 to 256 characters.
 RUNTIME_SESSION_ID_MIN_LENGTH = 33
 
+# What InvokeAgentRuntime answers, with a 402, when the account is over a
+# quota, such as the sessions it may have at once.
+QUOTA_EXCEEDED_CODE = "ServiceQuotaExceededException"
+
 
 class AgentSilenceTimeout(Exception):
     """The agent sent nothing for long enough that the read timeout fired."""
@@ -151,6 +155,9 @@ def name_failure(error: Exception) -> Exception | None:
     raises one kind of error for all of those, and another for a connection
     lost later.
 
+    An account over a Runtime quota is told by its error code: from an agent
+    served elsewhere, the same status can mean something a wait does not mend.
+
     Args:
         error (Exception): What reading the agent's stream raised.
 
@@ -166,6 +173,8 @@ def name_failure(error: Exception) -> Exception | None:
     if isinstance(error, LocalAgentError):
         status = error.status
     elif isinstance(error, ClientError):
+        if error.response.get("Error", {}).get("Code") == QUOTA_EXCEEDED_CODE:
+            return AgentBusy()
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     else:
         return None
