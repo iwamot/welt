@@ -101,3 +101,38 @@ def extract_user_id_from_context(context: BaseContext) -> str | None:
         str | None: The user ID if available, None otherwise.
     """
     return context.actor_user_id or context.user_id
+
+
+def read_place_and_person(context: BaseContext) -> tuple[str, str]:
+    """
+    Read where a post or a press was made, and by whom.
+
+    Args:
+        context (BaseContext): The Bolt context object.
+
+    Returns:
+        tuple[str, str]: The channel ID and the user ID.
+
+    Raises:
+        ValueError: If the context names no channel or no user.
+    """
+    if context.channel_id is None:
+        raise ValueError("context.channel_id cannot be None")
+    user_id = extract_user_id_from_context(context)
+    if user_id is None:
+        raise ValueError("User ID could not be determined from context")
+    return context.channel_id, user_id
+
+
+def bot_scopes_of(context: BaseContext) -> Sequence[str] | None:
+    """
+    Read the scopes of the bot token a request was authorized with.
+
+    Args:
+        context (BaseContext): The Bolt context object.
+
+    Returns:
+        Sequence[str] | None: The scopes, or None when they are not known.
+    """
+    authorized = context.authorize_result
+    return None if authorized is None else authorized.bot_scopes

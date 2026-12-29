@@ -52,12 +52,11 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from app import agent_service, bolt_listeners, file_cache_service
 from app.bolt_listeners import (
     FORM_TOO_LARGE_TEXT,
-    RUN_STOPPED_TEXT,
     answer_in_thread,
 )
 from app.env import load_env
 from app.interrupt_logic import build_fallback_text
-from app.reply_logic import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT
+from app.reply_logic import AGENT_BUSY_TEXT, AGENT_UNREACHABLE_TEXT, RUN_STOPPED_TEXT
 
 TEAM = "T0AAA0001"
 CHANNEL = "C0AAA0001"

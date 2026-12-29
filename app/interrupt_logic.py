@@ -898,6 +898,49 @@ def has_room_for_answers(state: CollectionState) -> bool:
     return fits_metadata(replace(state, agui_messages=()))
 
 
+def must_store_messages(state: CollectionState) -> bool:
+    """
+    Tell whether the held messages need a place outside the metadata.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when messages are held and some would have to give way.
+    """
+    return bool(state.agui_messages) and not fits_metadata(state)
+
+
+def loses_form(state: CollectionState) -> bool:
+    """
+    Tell whether a question asked as a form could not be answered.
+
+    Slack would drop the metadata, and the form's schema with it.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when a form is asked and does not fit the metadata.
+    """
+    return bool(state.agui_forms) and not has_room_for_answers(state)
+
+
+def loses_paused_run(state: CollectionState) -> bool:
+    """
+    Tell whether nothing of the held messages is kept with the questions.
+
+    Args:
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True when messages are held and the metadata carries none of
+            them, not even the calls that wait for a result.
+    """
+    kept = build_collection_metadata(state)["event_payload"]
+    return bool(state.agui_messages) and "agui_messages" not in kept
+
+
 def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
     """
     Keep only the tool calls that have no result, and the messages they are in.
@@ -1146,6 +1189,83 @@ def read_form_answer(
         return None
     form_id, form = asked
     return read_form(form, form_id=form_id, state=press_state, time_zone=time_zone)
+
+
+def needs_time_zone(press: Press, state: CollectionState) -> bool:
+    """
+    Tell whether reading a press takes the presser's time zone.
+
+    Args:
+        press (Press): The press.
+        state (CollectionState): The collection state.
+
+    Returns:
+        bool: True for the Send of a form with a date-time field. Cancel
+            reads no field.
+    """
+    return press.source == "form" and form_needs_time_zone(state, press.interrupt_id)
+
+
+@dataclass(frozen=True)
+class AnswerTooLong:
+    """An answer the metadata has no room for while other questions are open."""
+
+
+ANSWER_TOO_LONG = AnswerTooLong()
+
+
+def take_answer(
+    press: Press,
+    state: CollectionState,
+    *,
+    user_id: str,
+    press_state: object,
+    time_zone: str | None,
+) -> CollectionState | list[str] | AnswerTooLong | str:
+    """
+    Take the answer a press gives to its question.
+
+    Args:
+        press (Press): The press.
+        state (CollectionState): The collection state.
+        user_id (str): The presser's Slack user ID.
+        press_state (object): The press's `state`, which holds every form
+            field's current value.
+        time_zone (str | None): The presser's time zone, for a press that
+            `needs_time_zone`.
+
+    Returns:
+        CollectionState | list[str] | AnswerTooLong | str: The state with the
+            answer recorded; the problems that keep a form from being sent,
+            one sentence each; `ANSWER_TOO_LONG`; or what the press is when
+            it answers nothing asked here, to follow "Ignoring" in the log.
+    """
+    value = press.choice
+    if press.source == "form":
+        read = read_form_answer(
+            state,
+            interrupt_id=press.interrupt_id,
+            press_state=press_state,
+            time_zone=time_zone,
+        )
+        if read is None:
+            return "a Send for a question not asked as a form"
+        if isinstance(read, list):
+            return read
+        value = read
+    updated = record_answer(
+        state,
+        interrupt_id=press.interrupt_id,
+        value=value,
+        source=press.source,
+        user_id=user_id,
+    )
+    if updated is None:
+        return "a button press for an unknown interrupt"
+    # The last answer goes straight to the agent, so it needs no room.
+    if not is_fully_answered(updated) and not has_room_for_answers(updated):
+        return ANSWER_TOO_LONG
+    return updated
 
 
 def show_form_answer_problems(

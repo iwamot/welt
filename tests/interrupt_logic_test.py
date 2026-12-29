@@ -12,6 +12,7 @@ import pytest
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
 from app.interrupt_logic import (
     ANSWER_SOURCES,
+    ANSWER_TOO_LONG,
     DEFAULT_OPTIONS,
     Answer,
     AskedMessage,
@@ -49,6 +50,10 @@ from app.interrupt_logic import (
     has_room_for_open_calls,
     initial_collection_state,
     is_fully_answered,
+    loses_form,
+    loses_paused_run,
+    must_store_messages,
+    needs_time_zone,
     open_calls,
     parse_action_answer,
     parse_button_value,
@@ -61,6 +66,7 @@ from app.interrupt_logic import (
     replace_answered_form,
     show_answer,
     show_form_answer_problems,
+    take_answer,
 )
 from app.stream_logic import CANCELLED, Interrupt
 
@@ -908,6 +914,49 @@ def test_only_the_calls_that_wait_need_room():
         assert state == before
 
 
+def test_a_paused_run_is_stored_unless_kept_whole_and_lost_when_none_is_kept():
+    def calling(token: str) -> dict:
+        calls = [_call("c-1", token)]
+        return {"id": "a-1", "role": "assistant", "toolCalls": calls}
+
+    small = {"id": "u-1", "role": "user", "content": "x"}
+    large = {"id": "u-1", "role": "user", "content": "x" * 5000}
+    # The messages held, whether they need storing, and whether none is kept
+    # when they are not stored.
+    runs: list[tuple[tuple[dict, ...], bool, bool]] = [
+        ((), False, False),
+        ((small,), False, False),
+        ((small, calling("t")), False, False),
+        # The call that waits is kept without the rest.
+        ((large, calling("t")), True, False),
+        ((large,), True, True),
+        ((small, calling("t" * 5000)), True, True),
+    ]
+    for (held, stores, lost), forms in product(runs, ({}, {"i-2": FORM})):
+        state = replace(EMPTY, agui_messages=held, agui_forms=forms)
+        before = deepcopy(state)
+        assert must_store_messages(state) == stores
+        assert loses_paused_run(state) == lost
+        assert state == before
+        # Once stored, there is nothing left to store or to lose.
+        stored = replace(state, agui_messages=(), agui_messages_key="k")
+        assert not must_store_messages(stored)
+        assert not loses_paused_run(stored)
+
+
+def test_a_form_is_lost_when_its_schema_does_not_fit_whatever_else_is_held():
+    large = ({"id": "a", "role": "user", "content": "x" * 5000},)
+    for (filler, cost), held in product(COSTS, ((), large)):
+        for size, lost in ((3000 // cost, False), (4000 // cost, True)):
+            schema = {**FORM, "description": filler * size}
+            state = replace(EMPTY, agui_messages=held, agui_forms={"i-2": schema})
+            assert loses_form(state) == lost
+            # Without a form there is none to lose, however little fits.
+            answer = Answer(value=filler * size, source="input", user="U1")
+            formless = replace(EMPTY, agui_messages=held, answers={"i-1": answer})
+            assert not loses_form(formless)
+
+
 def test_the_overflow_notice_goes_last_where_there_is_room():
     for count, text in product(range(51), ("too large", "日本 <b>")):
         blocks: list[dict] = [{"type": "divider"} for _ in range(count)]
@@ -1278,6 +1327,122 @@ def test_only_a_form_with_a_date_time_needs_the_pressers_time_zone():
     needs = {"i-1": False, "i-2": False, "i-3": True, "i-9": False}
     for interrupt_id, expected in needs.items():
         assert form_needs_time_zone(FORMS, interrupt_id) == expected
+
+
+def _press(source: str, interrupt_id: str, choice: object = None) -> Press:
+    return Press("welt_interrupt_0", interrupt_id, choice, source, [])
+
+
+def test_only_the_send_of_a_form_with_a_date_time_needs_a_time_zone():
+    needing = [
+        (source, interrupt_id)
+        for source, interrupt_id in product(ANSWER_SOURCES, (*FORMS.pending, "i-9"))
+        if needs_time_zone(_press(source, interrupt_id), FORMS)
+    ]
+    assert needing == [("form", "i-3")]
+
+
+def test_a_press_answers_its_own_question_with_what_it_chose():
+    earlier = Answer(value="y", source="option", user="U1")
+    pressed = [("option", value) for value in VALUES]
+    pressed += [("input", "日本"), ("cancel", None)]
+    for (source, choice), answered in product(pressed, ((), ("i-1",), FORMS.pending)):
+        state = replace(FORMS, answers=dict.fromkeys(answered, earlier))
+        before = deepcopy(state)
+        for interrupt_id in FORMS.pending:
+            taken = take_answer(
+                _press(source, interrupt_id, choice),
+                state,
+                user_id="U2",
+                # What a form holds is no part of another widget's answer.
+                press_state=_entered("a", "1", None),
+                time_zone=None,
+            )
+            assert isinstance(taken, CollectionState)
+            assert taken.answers[interrupt_id] == Answer(choice, source, "U2")
+            others = {*state.answers} - {interrupt_id}
+            assert {*taken.answers} == {*others, interrupt_id}
+            assert all(taken.answers[each] == earlier for each in others)
+            assert replace(taken, answers=state.answers) == before
+            assert state == before
+
+
+def test_a_sent_form_answers_with_its_fields_or_with_its_problems():
+    for name, size in product(("日本", None), ("3", "x", None)):
+        taken = take_answer(
+            _press("form", "i-1"),
+            FORMS,
+            user_id="U2",
+            press_state=_entered(name, size, None),
+            time_zone=None,
+        )
+        if name is not None and size == "3":
+            assert isinstance(taken, CollectionState)
+            sent = {"name": name, "size": 3}
+            assert taken.answers == {"i-1": Answer(sent, "form", "U2")}
+        else:
+            assert isinstance(taken, list)
+            assert taken
+
+
+def test_a_sent_date_time_is_read_in_the_pressers_time_zone():
+    entered = {"type": "datetimepicker", "selected_date_time": 1700000000}
+    for time_zone, at in (
+        ("Asia/Tokyo", "2023-11-15T07:13:20+09:00"),
+        ("America/New_York", "2023-11-14T17:13:20-05:00"),
+    ):
+        taken = take_answer(
+            _press("form", "i-3"),
+            FORMS,
+            user_id="U2",
+            press_state={
+                "values": {"welt_interrupt_f_2.0": {"welt_form_field": entered}}
+            },
+            time_zone=time_zone,
+        )
+        assert isinstance(taken, CollectionState)
+        assert taken.answers["i-3"].value == {"at": at}
+
+
+def test_a_press_that_answers_nothing_asked_here_says_what_it_is():
+    asked = dict.fromkeys(ANSWER_SOURCES, FORMS.pending)
+    # A Send answers only a question that was asked as a form.
+    asked["form"] = tuple(FORMS.agui_forms)
+    for source, interrupt_id in product(ANSWER_SOURCES, (*FORMS.pending, *NO_FORM)):
+        taken = take_answer(
+            _press(source, interrupt_id),
+            FORMS,
+            user_id="U2",
+            press_state=_entered("a", "1", None),
+            time_zone=None,
+        )
+        assert isinstance(taken, str) == (interrupt_id not in asked[source])
+        if isinstance(taken, str):
+            assert ("Send" in taken) == (source == "form")
+
+
+def test_an_answer_needs_room_only_while_another_question_is_open():
+    earlier = Answer(value="y", source="option", user="U1")
+    for (filler, cost), answered, source in product(
+        COSTS, product((False, True), repeat=2), ("input", "form")
+    ):
+        others = [
+            each for each, yes in zip(("i-2", "i-3"), answered, strict=True) if yes
+        ]
+        state = replace(FORMS, answers=dict.fromkeys(others, earlier))
+        for size, fits in ((2000 // cost, True), (4000 // cost, False)):
+            text = filler * size
+            taken = take_answer(
+                _press(source, "i-1", text if source == "input" else None),
+                state,
+                user_id="U2",
+                press_state=_entered(text, "1", None),
+                time_zone=None,
+            )
+            if fits or all(answered):
+                assert isinstance(taken, CollectionState)
+            else:
+                assert taken is ANSWER_TOO_LONG
 
 
 def test_what_is_wrong_shows_under_the_form_which_stays():
