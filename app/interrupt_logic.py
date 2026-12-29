@@ -41,9 +41,10 @@ value is otherwise indistinguishable from the press of that option.
 An AG-UI question whose `responseSchema` no press or text can answer is
 asked as a form (cobito's), one input per field under Send and Cancel. Its
 schema rides in the metadata, since the form is read with it when Send is
-pressed; until then, anyone can review and change any field. Send answers
-with the fields (`form`), and Cancel closes the question unanswered
-(`cancel`), which the agent hears as a cancelled resume.
+pressed; until then, anyone can review and change any field. A schema that is
+not an object is asked as a form of one field. Send answers with the fields,
+or with that one field's value (`form`), and Cancel closes the question
+unanswered (`cancel`), which the agent hears as a cancelled resume.
 """
 
 from __future__ import annotations
@@ -83,6 +84,11 @@ METADATA_EVENT_TYPE = "welt_interrupt"
 # no rendering of the stop could be answered completely.
 _MARKDOWN_TEXT_MAX = 12000
 _MAX_BLOCKS = 50
+
+# Slack refuses a message with a markdown block once its blocks pass about
+# 13,000 bytes of JSON with every character escaped to ASCII (measured on
+# 2026-12-29, not documented).
+_LISTED_BLOCKS_MAX = 12_500
 # Slack's cap on a message's `text`. The bodies above share a smaller
 # budget, so only a stop carrying many questions comes near it.
 _FALLBACK_TEXT_MAX = 40000
@@ -114,6 +120,10 @@ _INPUT_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "input_"
 # Their value carries the interrupt id; the answer is in the press's state.
 _FORM_SEND_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_send_"
 _FORM_CANCEL_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_cancel_"
+
+# The field of a form that asks for one value rather than an object of them,
+# which is also its label where the schema has no title.
+_VALUE_FIELD = "Answer"
 
 
 @dataclass(frozen=True)
@@ -437,9 +447,11 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
 
     Per interrupt, a markdown block carrying the body derived from its
     reason — the questions split the message's cumulative markdown budget
-    evenly — followed by its answering widget: an actions block with its
-    buttons, or an input block with its free-text field (dispatch_action,
-    so Enter submits a block_actions payload just like a button press). A
+    evenly — followed by a numbered list of its choices when their buttons
+    would read alike and the message has room for it, and by its answering
+    widget: an actions block with its buttons, or an input block with its
+    free-text field (dispatch_action, so Enter submits a block_actions
+    payload just like a button press). A
     press alone must identify which question was answered with what — a button
     carries the interrupt id and the option value in its `value`, a text
     field carries the interrupt id in its action_id (its value is whatever
@@ -456,12 +468,31 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
         ValueError: If the stop's questions need more blocks than one
             message holds.
     """
+    blocks = _build_question_blocks(interrupts, lists_alike=True)
+    if len(blocks) > _MAX_BLOCKS or len(json.dumps(blocks)) > _LISTED_BLOCKS_MAX:
+        # Choices that read alike are better than no question.
+        blocks = _build_question_blocks(interrupts, lists_alike=False)
+    if len(blocks) > _MAX_BLOCKS:
+        raise ValueError(
+            f"{len(interrupts)} interrupts need {len(blocks)} blocks, "
+            f"more than the {_MAX_BLOCKS} one Slack message holds"
+        )
+    return blocks
+
+
+def _build_question_blocks(
+    interrupts: Sequence[Interrupt], *, lists_alike: bool
+) -> list[dict]:
+    """Build the questions' blocks, with or without lists of alike choices."""
     blocks: list[dict] = []
     for index, interrupt in enumerate(interrupts):
         prompt = derive_interrupt_prompt(
             interrupt.reason, text_limit=_MARKDOWN_TEXT_MAX // len(interrupts)
         )
         blocks.append({"type": "markdown", "text": prompt.text})
+        if lists_alike and _are_labels_alike(prompt.options):
+            prompt = replace(prompt, options=_number_options(prompt.options))
+            blocks.extend(_list_options(prompt.options))
         if interrupt.form_schema is not None:
             blocks.extend(_form_blocks(interrupt, index))
             continue
@@ -512,12 +543,49 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
                     },
                 }
             )
-    if len(blocks) > _MAX_BLOCKS:
-        raise ValueError(
-            f"{len(interrupts)} interrupts need {len(blocks)} blocks, "
-            f"more than the {_MAX_BLOCKS} one Slack message holds"
-        )
     return blocks
+
+
+def _are_labels_alike(options: Sequence[InterruptOption]) -> bool:
+    """Tell whether cutting labels to fit their buttons makes any two the same."""
+    labels = {option.label for option in options}
+    return len({_clip(label, _BUTTON_LABEL_MAX) for label in labels}) < len(labels)
+
+
+def _number_options(
+    options: Sequence[InterruptOption],
+) -> tuple[InterruptOption, ...]:
+    """Put each option's number in front of its label, where no cut reaches it."""
+    return tuple(
+        replace(option, label=f"{number}. {option.label}")
+        for number, option in enumerate(options, start=1)
+    )
+
+
+def _list_options(options: Sequence[InterruptOption]) -> list[dict]:
+    """
+    List options in full above their buttons, in as few blocks as hold them.
+
+    The text is plain, so that a label reads the way its button shows it.
+
+    Args:
+        options (Sequence[InterruptOption]): The options.
+
+    Returns:
+        list[dict]: The section blocks, one option a line. A label is cut only
+            when it does not fit a block of its own.
+    """
+    texts: list[str] = []
+    for option in options:
+        line = _clip(option.label, _TEXT_OBJECT_MAX)
+        if texts and len(texts[-1]) + len("\n") + len(line) <= _TEXT_OBJECT_MAX:
+            texts[-1] += f"\n{line}"
+        else:
+            texts.append(line)
+    return [
+        {"type": "section", "text": {"type": "plain_text", "text": text}}
+        for text in texts
+    ]
 
 
 def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
@@ -546,8 +614,107 @@ def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
     )
 
 
-def _form(schema: object) -> Form | None:
-    form = parse_form(schema)
+def parse_form_schema(schema: dict) -> Form | str:
+    """
+    Read a question's schema as the form it is asked with.
+
+    A form is an object of fields and knows no null, so a value that is not an
+    object is asked as the only field of one, and a value that may be null as
+    a field that may be left empty. `build_form_payload` turns the fields back
+    into what the schema asks for.
+
+    Args:
+        schema (dict): The question's `responseSchema`.
+
+    Returns:
+        Form | str: The form, or why it cannot be asked in a message.
+    """
+    if schema.get("type") != "object":
+        if not _checks_choices(schema):
+            return "its choices cannot be offered in a form"
+        schema = {
+            "type": "object",
+            "properties": {_VALUE_FIELD: schema},
+            "required": [_VALUE_FIELD],
+        }
+    properties = schema.get("properties") or {}
+    fillable = {name: _without_null(spec) for name, spec in properties.items()}
+    return parse_form(
+        {
+            **schema,
+            "properties": {
+                name: properties[name] if spec is None else spec
+                for name, spec in fillable.items()
+            },
+            "required": [
+                name
+                for name in schema.get("required") or []
+                if fillable.get(name) is None
+            ],
+        }
+    )
+
+
+def _without_null(schema: dict) -> dict | None:
+    """
+    Read the schema of a value that may be null as the value's own.
+
+    Args:
+        schema (dict): The schema: `anyOf` it and null, as Pydantic writes
+            `X | None`, or with `"null"` as a second type.
+
+    Returns:
+        dict | None: The value's schema; None when it may not be null, or a
+            field could not hold the answer to it.
+    """
+    match schema:
+        case {"anyOf": [{"type": "null"}, dict(value)]}:
+            pass
+        case {"anyOf": [dict(value), {"type": "null"}]}:
+            pass
+        case {"type": ["null", kind] | [kind, "null"]}:
+            value = {"type": kind}
+        case _:
+            return None
+    around = {key: each for key, each in schema.items() if key not in ("anyOf", "type")}
+    value = {**value, **around}
+    return value if _checks_choices(value) else None
+
+
+def _checks_choices(schema: dict) -> bool:
+    """
+    Tell whether a form's field takes only the choices a schema names, if any.
+
+    A form offers only strings to choose from. A number is typed, whatever its
+    schema names.
+    """
+    return schema.get("type") == "string" or not {"enum", "const"} & schema.keys()
+
+
+def build_form_payload(schema: dict, fields: dict) -> object:
+    """
+    Build what a schema asks for from the fields its form was sent with.
+
+    Args:
+        schema (dict): The question's `responseSchema`.
+        fields (dict): The fields that were filled.
+
+    Returns:
+        object: The fields, with null for each that was left empty and may be
+            null, or the one value of a schema that is not an object.
+    """
+    if schema.get("type") != "object":
+        return fields.get(_VALUE_FIELD)
+    empty = {
+        name: None
+        for name, spec in schema["properties"].items()
+        if name not in fields and _without_null(spec) is not None
+    }
+    return {**fields, **empty}
+
+
+def _form(schema: dict | None) -> Form | None:
+    form = None if schema is None else parse_form_schema(schema)
     return None if isinstance(form, str) else form
 
 
@@ -819,14 +986,19 @@ def build_agui_answers(state: CollectionState) -> dict[str, object]:
     Returns:
         dict[str, object]: The payload per interrupt id, in pending order. A
             button's value is the payload itself, a typed answer goes into
-            the field its question takes, and a form's answer is its fields;
-            a cancelled question has `CANCELLED` instead.
+            the field its question takes, and a form's fields make up what
+            its schema asks for; a cancelled question has `CANCELLED` instead.
     """
     payloads: dict[str, object] = {}
     for interrupt_id in state.pending:
         answer = state.answers[interrupt_id]
         if answer.source == "cancel":
             payloads[interrupt_id] = CANCELLED
+            continue
+        if answer.source == "form" and isinstance(answer.value, dict):
+            payloads[interrupt_id] = build_form_payload(
+                state.agui_forms[interrupt_id], answer.value
+            )
             continue
         answer_field = state.agui_answer_fields.get(interrupt_id)
         typed_into_field = answer.source == "input" and answer_field is not None

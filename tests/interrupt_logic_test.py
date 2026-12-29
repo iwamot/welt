@@ -5,7 +5,7 @@ import json
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import replace
-from itertools import permutations, product
+from itertools import pairwise, permutations, product
 
 import pytest
 
@@ -22,8 +22,10 @@ from app.interrupt_logic import (
     InterruptOption,
     InterruptPrompt,
     Press,
+    _are_labels_alike,
     _as_json,
     _asked_form,
+    _checks_choices,
     _clip,
     _collection_metadata,
     _escape_mrkdwn,
@@ -32,6 +34,8 @@ from app.interrupt_logic import (
     _form_blocks,
     _form_button_interrupt,
     _form_id,
+    _list_options,
+    _number_options,
     _parse_decision,
     _parse_input_field,
     _parse_options,
@@ -39,11 +43,13 @@ from app.interrupt_logic import (
     _parsed_answers,
     _receipt_label,
     _widget_group,
+    _without_null,
     add_overflow_notice,
     append_context_notice,
     build_agui_answers,
     build_collection_metadata,
     build_fallback_text,
+    build_form_payload,
     build_interrupt_blocks,
     derive_interrupt_prompt,
     fits_button,
@@ -61,6 +67,7 @@ from app.interrupt_logic import (
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
+    parse_form_schema,
     read_asked_message,
     read_form_answer,
     read_press,
@@ -546,6 +553,57 @@ def test_a_stop_renders_whole_or_not_at_all():
                 build_interrupt_blocks(interrupts)
 
 
+# Slack shows 75 characters of a button's label and takes 3,000 in a section.
+# These differ only in how they end, which is past what a button shows.
+SAME_START = (
+    "Deploy the release to the production cluster in the region of the team in "
+)
+ALIKE = [f"{SAME_START}{end}" for end in ("Tokyo", "Osaka", "東京", "Tokyo & <b>*x*")]
+
+
+def test_choices_whose_buttons_would_read_alike_are_listed_and_numbered():
+    short = ["Cancel", "Later"]
+    for size in (1, 2, 3, 4):
+        for labels in permutations((*ALIKE[:3], *short), size):
+            options = [{"value": n, "label": text} for n, text in enumerate(labels)]
+            asked = Interrupt(
+                id="i-1", name="q", reason={"message": "Which?", "options": options}
+            )
+            other = Interrupt(id="i-2", name="q", reason="Go?")
+            blocks = build_interrupt_blocks([asked, other])
+            [body, *listed, buttons] = blocks[:-2]
+            assert body == {"type": "markdown", "text": "Which?"}
+            assert blocks[-2] == {"type": "markdown", "text": "Go?"}
+            shown = [button["text"]["text"] for button in buttons["elements"]]
+            assert all(len(label) <= 75 for label in shown)
+            # Whatever they read, they answer as they did.
+            assert [
+                parse_button_value(button["value"]) for button in buttons["elements"]
+            ] == [("i-1", n) for n in range(size)]
+            alike = len({*labels} & {*ALIKE}) > 1
+            if not alike:
+                assert listed == []
+                for label, text in zip(shown, labels, strict=True):
+                    assert label == text or label == text[:74] + "…"
+                continue
+            # The list says each choice whole, and each button which it is.
+            lines = "\n".join(block["text"]["text"] for block in listed).split("\n")
+            assert lines == [f"{n}. {text}" for n, text in enumerate(labels, start=1)]
+            for n, label in enumerate(shown, start=1):
+                assert label.startswith(f"{n}. ")
+            # Once one is pressed, the list still says what its number means.
+            replaced = replace_answered_blocks(
+                blocks,
+                action_id=buttons["elements"][-1]["action_id"],
+                presser_name="A",
+                answer=size - 1,
+            )
+            assert replaced is not None
+            assert replaced[: 1 + len(listed)] == [body, *listed]
+            receipt = replaced[1 + len(listed)]["elements"][0]["text"]
+            assert receipt.startswith(f"“{size}. ")
+
+
 def test_a_form_slack_cannot_show_is_refused():
     for schema in ({"type": "object"}, {}, {"type": "array"}):
         question = Interrupt(id="i-1", name="q", reason="?", form_schema=schema)
@@ -781,6 +839,10 @@ def test_the_agent_gets_each_answer_as_its_question_takes_it():
                 each: field
                 for each, (_, field, _) in zip(IDS, answers, strict=False)
                 if field is not None
+            },
+            agui_forms={
+                each: {"type": "object", "properties": {"approved": {}}}
+                for each in IDS[:2]
             },
         )
         sent = build_agui_answers(state)
@@ -1586,6 +1648,86 @@ def test_a_reason_is_structured_whole_or_not_at_all():
     assert cut == InterruptPrompt(text="x" * 9 + "…")
 
 
+def test_alike_choices_are_listed_only_where_the_message_has_room():
+    # Slack takes about 13,000 bytes of blocks as JSON escaped to ASCII, and 50
+    # blocks, in a message with a markdown block.
+    seen = set()
+    for char, length, size, others in product(
+        ("x", "あ"), (80, 300, 600, 1700), (2, 5, 25), (0, 10, 23)
+    ):
+        labels = [f"{char * length}{n:02}" for n in range(size)]
+        reason = {
+            "message": "Which?",
+            "options": [{"value": n, "label": text} for n, text in enumerate(labels)],
+        }
+        asked = Interrupt(id="i-1", name="q", reason=reason)
+        rest = [Interrupt(id=f"o-{n}", name="q", reason="Go?") for n in range(others)]
+        blocks = build_interrupt_blocks([asked, *rest])
+        alone = 2 * (1 + others)
+        listed = len(blocks) > alone
+        seen.add(listed)
+        if listed:
+            assert len(blocks) <= 50
+            assert len(json.dumps(blocks)) <= 13_000
+        else:
+            wanted = "\n".join(f"{n}. {text}" for n, text in enumerate(labels, start=1))
+            whole = len(json.dumps(blocks)) + len(json.dumps(wanted))
+            assert whole > 12_000 or alone + 1 + len(wanted) // 3000 > 50
+        shown = [button["text"]["text"] for button in blocks[-alone + 1]["elements"]]
+        assert [label.startswith("1. ") for label in shown[:1]] == [listed]
+    assert seen == {True, False}
+
+
+def test_labels_are_alike_when_only_the_cut_makes_them_so():
+    def alike(*labels: str) -> bool:
+        return _are_labels_alike([Opt(value=None, label=label) for label in labels])
+
+    for one, other in permutations((*ALIKE, "Cancel", "x" * 75, "x" * 74 + "y"), 2):
+        assert alike(one, other) == (one in ALIKE and other in ALIKE)
+        assert alike("Later", one, other) == alike(one, other)
+        # A label an agent gave twice reads alike whole, so a list adds nothing.
+        assert not alike(one, one)
+    assert alike("x" * 76, "x" * 77)
+    assert alike("x" * 76, "x" * 74 + "…")
+    assert not alike()
+
+
+def test_numbered_options_differ_from_the_given_only_by_their_number():
+    given = [
+        Opt(value=n, label=label, style=style)
+        for n, (label, style) in enumerate(product(ALIKE, (None, "danger")))
+    ]
+    for size in range(len(given) + 1):
+        numbered = _number_options(given[:size])
+        assert len(numbered) == size
+        for n, (option, plain) in enumerate(zip(numbered, given, strict=False)):
+            assert option.label.partition(". ") == (str(n + 1), ". ", plain.label)
+            assert replace(option, label=plain.label) == plain
+
+
+def test_a_list_says_every_option_in_blocks_slack_takes():
+    lengths = (1, 80, 1499, 1500, 2999, 3000)
+    for size in (1, 2, 3):
+        for chosen in product(lengths, repeat=size):
+            labels = [f"{n}" * length for n, length in enumerate(chosen)]
+            blocks = _list_options([Opt(value=None, label=label) for label in labels])
+            texts = [block["text"]["text"] for block in blocks]
+            assert "\n".join(texts) == "\n".join(labels)
+            assert all(len(text) <= 3000 for text in texts)
+            # No two blocks in a row would fit one.
+            for one, other in pairwise(texts):
+                first, *_ = other.split("\n")
+                assert len(one) + 1 + len(first) > 3000
+            for block in blocks:
+                assert block["type"] == "section"
+                assert block["text"]["type"] == "plain_text"
+    [cut] = _list_options([Opt(value=None, label="x" * 3001)])
+    assert _clipped(cut["text"]["text"], 3000)
+    # As many of the longest choices as a question takes leave room for it.
+    long = [Opt(value=None, label="x" * 3000)] * 25
+    assert len(_list_options(long)) <= 48
+
+
 def test_a_decision_keeps_welts_value_and_takes_the_looks_it_is_given():
     for default in DEFAULT_OPTIONS:
         assert _parse_decision({}, default) == default
@@ -1684,8 +1826,129 @@ def test_a_schema_is_a_form_when_slack_can_show_it():
         form = _form(schema)
         assert form is not None
         assert [each.name for each in form.fields] == names
-    for schema in ({"type": "object"}, {}, {"type": "array"}, None, "form"):
+    for schema in ({"type": "object"}, {}, {"type": "array"}, None):
         assert _form(schema) is None
+
+
+# Schemas of one value, and the field a form asks each with.
+VALUE_SCHEMAS: list[tuple[dict, str]] = [
+    ({"type": "string"}, "text"),
+    ({"type": "string", "maxLength": 5}, "text"),
+    ({"type": "string", "format": "date"}, "date"),
+    ({"type": "string", "enum": ["S", "L"]}, "choice"),
+    ({"type": "integer", "minimum": 1}, "integer"),
+    ({"type": "number"}, "number"),
+    ({"type": "boolean"}, "boolean"),
+    ({"type": "array", "items": {"enum": ["a", "b"]}}, "choices"),
+]
+# Schemas whose choices a form's field would not hold the answer to.
+LOOSE_CHOICES: list[dict] = [
+    {"type": "integer", "enum": [1, 2]},
+    {"type": "number", "const": 1.5},
+    {"enum": [1, "a"]},
+]
+
+
+def _nullable(schema: dict) -> list[dict]:
+    """The ways to write the schema of a value that may be null."""
+    null = {"type": "null"}
+    ways = [{"anyOf": [schema, null]}, {"anyOf": [null, schema]}]
+    if "enum" not in schema and "const" not in schema:
+        kind = schema["type"]
+        ways += [{**schema, "type": [kind, "null"]}, {**schema, "type": ["null", kind]}]
+    return ways
+
+
+def test_a_form_requires_a_value_unless_it_may_be_null():
+    for (schema, kind), title in product(VALUE_SCHEMAS, (None, "Size")):
+        named = {} if title is None else {"title": title}
+        for spec, required in (
+            ({**schema, **named}, True),
+            *(({**way, **named}, False) for way in _nullable(schema)),
+        ):
+            before = deepcopy(spec)
+            alone = parse_form_schema(spec)
+            assert not isinstance(alone, str)
+            [field] = alone.fields
+            assert (field.kind, field.required) == (kind, required)
+            assert field.title == (title or "Answer")
+            for listed in ([], ["f"], ["f", "other"]):
+                among = {
+                    "type": "object",
+                    "properties": {"other": {"type": "string"}, "f": spec},
+                    "required": listed,
+                }
+                form = parse_form_schema(among)
+                assert not isinstance(form, str)
+                [other, field] = form.fields
+                assert other.required == ("other" in listed)
+                assert (field.name, field.kind) == ("f", kind)
+                assert field.required == (required and "f" in listed)
+            assert spec == before
+    for schema in LOOSE_CHOICES:
+        for spec in (schema, *_nullable(schema)):
+            assert isinstance(parse_form_schema(spec), str)
+
+
+def test_a_value_that_may_be_null_is_read_as_what_else_it_may_be():
+    notes = {"title": "Size", "default": None}
+    for schema, _ in VALUE_SCHEMAS:
+        assert _without_null(schema) is None
+        for way in _nullable(schema):
+            assert _without_null(way) == schema
+            # What is said beside the types is said of the value.
+            assert _without_null({**way, **notes}) == {**schema, **notes}
+    for schema in LOOSE_CHOICES:
+        assert all(_without_null(way) is None for way in _nullable(schema))
+    text, number = {"type": "string"}, {"type": "number"}
+    for several in (
+        {"anyOf": [text, number]},
+        {"anyOf": [text, number, {"type": "null"}]},
+        {"anyOf": [text]},
+        {"type": ["string", "number"]},
+        {"type": ["string", "number", "null"]},
+        {},
+    ):
+        assert _without_null(several) is None
+
+
+def test_only_the_choices_of_a_string_are_checked_by_a_form():
+    assert all(_checks_choices(schema) for schema, _ in VALUE_SCHEMAS)
+    assert not any(_checks_choices(schema) for schema in LOOSE_CHOICES)
+
+
+def test_a_payload_has_null_for_each_field_left_empty_that_may_be_null():
+    fields = {"a": 1, "b": "x", "c": False}
+    for filled in product((False, True), repeat=3):
+        for nullable in product((False, True), repeat=3):
+            schema = {
+                "type": "object",
+                "properties": {
+                    name: {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                    if may
+                    else {"type": "string"}
+                    for name, may in zip(fields, nullable, strict=True)
+                },
+            }
+            given = {
+                name: value
+                for (name, value), yes in zip(fields.items(), filled, strict=True)
+                if yes
+            }
+            before = deepcopy(given)
+            payload = build_form_payload(schema, given)
+            assert given == before
+            assert payload == {
+                name: value if yes else None
+                for (name, value), yes, may in zip(
+                    fields.items(), filled, nullable, strict=True
+                )
+                if yes or may
+            }
+    # A value that is not an object is sent as itself.
+    for value in fields.values():
+        assert build_form_payload({"type": "integer"}, {"Answer": value}) is value
+    assert build_form_payload({"type": ["integer", "null"]}, {}) is None
 
 
 def test_each_question_has_a_form_id_of_its_own():

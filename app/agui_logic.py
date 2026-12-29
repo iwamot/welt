@@ -25,7 +25,6 @@ from cobito import (
     Thinking,
     ToolResult,
     ToolUse,
-    parse_form,
 )
 
 from app.converse_logic import (
@@ -37,7 +36,7 @@ from app.converse_logic import (
     VideoBlock,
     is_document_block,
 )
-from app.interrupt_logic import MAX_OPTIONS, fits_button
+from app.interrupt_logic import MAX_OPTIONS, fits_button, parse_form_schema
 from app.stream_logic import (
     Cancelled,
     FinalStreamError,
@@ -130,7 +129,9 @@ def build_run_input(
         body["resume"] = [
             {"interruptId": interrupt_id, "status": "cancelled"}
             if isinstance(answer, Cancelled)
-            else {"interruptId": interrupt_id, "status": "resolved", "payload": answer}
+            else {"interruptId": interrupt_id, "status": "resolved"}
+            # AG-UI has no null payload: an answer that is null is none.
+            | ({} if answer is None else {"payload": answer})
             for interrupt_id, answer in answers.items()
         ]
     return body
@@ -411,7 +412,8 @@ def _parse_interrupt(
     The widgets are chosen so that the value an answer submits is the
     `payload` the agent asked for, which then goes back unchanged. A schema
     that one press or one text cannot answer, such as an object with two
-    required fields, is asked as a form instead.
+    required fields, or a string of limited length, is asked as a form
+    instead.
 
     Without a `responseSchema`, the question is whatever the agent's own
     code gave as its reason, read by Welt's reason contract, so an agent can
@@ -436,22 +438,23 @@ def _parse_interrupt(
         return Interrupt(
             id=interrupt_id, name=name, reason=metadata.get("reason", message)
         )
-    chosen = _widgets_for_schema(schema)
+    asked = _inline_definitions(schema)
+    chosen = _widgets_for_schema(asked)
     if chosen is None:
         # What one press or one text cannot answer is asked as a form.
-        form = parse_form(schema)
-        if isinstance(form, str):
+        form_schema = _choose_form_schema(asked)
+        if isinstance(form_schema, str):
             return FinalStreamError(
                 message=(
                     f"the agent asked for an answer Welt cannot collect, "
-                    f"since {form} ({schema})"
+                    f"since {form_schema} ({schema})"
                 )
             )
         return Interrupt(
             id=interrupt_id,
             name=name,
             reason={"message": message},
-            form_schema=schema,
+            form_schema=form_schema,
         )
     widgets, answer_field = chosen
     return Interrupt(
@@ -578,6 +581,75 @@ def _as_code(text: str) -> str:
     return f"{ticks}{pad}{text}{pad}{ticks}"
 
 
+def _inline_definitions(schema: dict) -> dict:
+    """
+    Put a schema's `$defs` where it refers to them.
+
+    Pydantic defines each enum and model there, however simple.
+
+    Args:
+        schema (dict): A JSON Schema.
+
+    Returns:
+        dict: The schema without references, save for those within the
+            definition they refer to, which no widget can ask for, and those
+            to anywhere else.
+    """
+    definitions = {
+        f"#/$defs/{name}": definition
+        for name, definition in schema.get("$defs", {}).items()
+    }
+
+    def inline(node: dict, within: frozenset[str]) -> dict:
+        reference = node.get("$ref")
+        if reference not in definitions or reference in within:
+            return {key: inline_any(each, within) for key, each in node.items()}
+        around = {key: each for key, each in node.items() if key != "$ref"}
+        return inline({**definitions[reference], **around}, within | {reference})
+
+    def inline_any(value: object, within: frozenset[str]) -> object:
+        if isinstance(value, dict):
+            return inline(value, within)
+        if isinstance(value, list):
+            return [inline_any(each, within) for each in value]
+        return value
+
+    return inline(
+        {key: each for key, each in schema.items() if key != "$defs"}, frozenset()
+    )
+
+
+def _choose_form_schema(schema: dict) -> dict | str:
+    """
+    Choose what of a response schema to ask as a form.
+
+    Args:
+        schema (dict): The interrupt's `responseSchema`.
+
+    Returns:
+        dict | str: The schema, or the one field it takes alone where a form
+            cannot ask for the others, which may be left out; or why neither
+            can be asked.
+    """
+    form = parse_form_schema(schema)
+    if not isinstance(form, str):
+        return schema
+    name = _find_only_field(schema)
+    if name is None:
+        return form
+    alone = {**schema, "properties": {name: schema["properties"][name]}}
+    return form if isinstance(parse_form_schema(alone), str) else alone
+
+
+def _find_only_field(schema: dict) -> str | None:
+    """Find the field of an object that takes one, and None for any other."""
+    properties = schema.get("properties") or {}
+    # The fields that are not required, such as an approval's edited
+    # arguments, are left out.
+    names = schema.get("required") or list(properties)
+    return names[0] if len(names) == 1 and names[0] in properties else None
+
+
 def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
     """
     Choose the widgets whose answers fit a response schema.
@@ -588,22 +660,19 @@ def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
     Returns:
         tuple[dict, str | None] | None: The widget keys of Welt's reason
             contract, and the field a typed answer goes into; None for a
-            schema that asks for more than one press or one text, or offers
-            a choice too long for a button to carry.
+            schema that asks for more than one press or one text, offers a
+            choice too long for a button to carry, or limits what may be
+            typed.
     """
     if schema.get("type") != "object":
         widgets = _widgets_for_value(schema)
         if widgets is None or not _fit_buttons(widgets.get("options", ())):
             return None
         return widgets, None
-    properties = schema.get("properties") or {}
-    # The fields that are not required, such as an approval's edited
-    # arguments, are left out.
-    names = schema.get("required") or list(properties)
-    if len(names) != 1 or names[0] not in properties:
+    name = _find_only_field(schema)
+    if name is None:
         return None
-    [name] = names
-    widgets = _widgets_for_value(properties[name])
+    widgets = _widgets_for_value(schema["properties"][name])
     if widgets is None:
         return None
     if "input" in widgets:
@@ -638,7 +707,7 @@ def _widgets_for_value(schema: dict) -> dict | None:
             {"value": True, "label": "Approve", "style": "primary"},
             {"value": False, "label": "Reject", "style": "danger"},
         ]
-    elif schema.get("type") == "string":
+    elif schema.get("type") == "string" and not _limits_text(schema):
         return {"input": {}}
     if options is None or not 0 < len(options) <= MAX_OPTIONS:
         return None
@@ -650,3 +719,10 @@ def _widgets_for_value(schema: dict) -> dict | None:
             for choice in [option["value"]]
         ]
     }
+
+
+def _limits_text(schema: dict) -> bool:
+    """Tell whether a string is limited in a way that a form checks."""
+    return schema.get("format") in ("date", "date-time") or bool(
+        {"minLength", "maxLength"} & schema.keys()
+    )
