@@ -313,6 +313,24 @@ def _parse_decision(spec: object, default: InterruptOption) -> InterruptOption |
     return InterruptOption(value=default.value, label=label, style=style)
 
 
+def fits_button(value: object) -> bool:
+    """
+    Tell whether a button can carry a value as its answer.
+
+    Args:
+        value (object): The value, any JSON value.
+
+    Returns:
+        bool: True when its JSON fits a button beside the interrupt's id.
+    """
+    return len(_as_json(value)) <= _OPTION_VALUE_MAX
+
+
+def _as_json(value: object) -> str:
+    """Write a value the way a button carries it."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def _parse_options(options: object) -> tuple[InterruptOption, ...] | None:
     """
     Parse a structured reason's `options` field, all-or-nothing.
@@ -335,12 +353,13 @@ def _parse_options(options: object) -> tuple[InterruptOption, ...] | None:
         if "value" not in option:
             return None
         value = option["value"]
-        rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        if len(rendered) > _OPTION_VALUE_MAX:
+        if not fits_button(value):
             return None
         # An option without a label is labelled by its value: as itself
         # when it is text, as the JSON it is otherwise.
-        label = option.get("label", value if isinstance(value, str) else rendered)
+        label = option.get(
+            "label", value if isinstance(value, str) else _as_json(value)
+        )
         if not isinstance(label, str) or not label:
             return None
         # Read by presence, not by None: an explicit null is a malformed
@@ -461,11 +480,7 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
                         "text": _clip(option.label, _BUTTON_LABEL_MAX),
                     },
                     "action_id": f"{INTERRUPT_ACTION_PREFIX}{index}_{option_index}",
-                    "value": json.dumps(
-                        {"iid": interrupt.id, "v": option.value},
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
+                    "value": _as_json({"iid": interrupt.id, "v": option.value}),
                 }
                 if option.style is not None:
                     element["style"] = option.style
