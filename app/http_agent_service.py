@@ -20,7 +20,7 @@ from botocore.retries.standard import (
     StandardRetryConditions,
 )
 
-from app.agent_logic import build_invoke_headers
+from app.agent_logic import build_invoke_headers, read_refusal_body
 
 
 class HttpAgentClient:
@@ -103,7 +103,7 @@ class HttpAgentClient:
                         {
                             "headers": response.headers,
                             "status_code": response.status_code,
-                            "body": response.content,
+                            "body": read_refusal_body(response.content),
                         },
                         self._operation.output_shape,
                     )

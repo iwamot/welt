@@ -11,13 +11,11 @@ conversation `converse_logic` reads.
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Literal
 
-from botocore.exceptions import (
-    ClientError,
-    EndpointConnectionError,
-    ReadTimeoutError,
-)
+from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ConnectionError as AwsConnectionError
 
 # InvokeAgentRuntime takes a runtimeSessionId of 33 to 256 characters.
 RUNTIME_SESSION_ID_MIN_LENGTH = 33
@@ -148,6 +146,11 @@ def name_failure(error: Exception) -> Exception | None:
     reporting a broken reply. The timeout comes in two flavours, boto3's and
     the socket's.
 
+    A connection that was never made means the agent is not there: refused,
+    unanswered, or stopped at the name, the proxy or the certificate. boto3
+    raises one kind of error for all of those, and another for a connection
+    lost later.
+
     Args:
         error (Exception): What reading the agent's stream raised.
 
@@ -158,7 +161,7 @@ def name_failure(error: Exception) -> Exception | None:
     """
     if isinstance(error, (ReadTimeoutError, TimeoutError)):
         return AgentSilenceTimeout()
-    if isinstance(error, (EndpointConnectionError, ConnectionRefusedError)):
+    if isinstance(error, (AwsConnectionError, ConnectionRefusedError)):
         return AgentUnreachable()
     if isinstance(error, LocalAgentError):
         status = error.status
@@ -172,6 +175,31 @@ def name_failure(error: Exception) -> Exception | None:
         case "unreachable":
             return AgentUnreachable()
     return None
+
+
+def read_refusal_body(body: bytes) -> bytes:
+    """
+    Give a refusal's body in a form botocore's parser takes.
+
+    The parser reads UTF-8, and takes any JSON in it for an object, as AWS
+    sends. An agent served elsewhere, or a proxy in front of it, may answer
+    with a JSON string or a page in another encoding, which becomes the
+    message here.
+
+    Args:
+        body (bytes): The body, as it came.
+
+    Returns:
+        bytes: The body, as UTF-8 that is a JSON object or no JSON at all.
+    """
+    text = body.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text.encode()
+    if isinstance(parsed, dict):
+        return text.encode()
+    return json.dumps({"message": text}).encode()
 
 
 def build_invoke_headers(

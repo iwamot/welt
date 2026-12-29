@@ -22,6 +22,14 @@ class Refused(NamedTuple):
     code: str
 
 
+class TurnedAway(NamedTuple):
+    """A refusal by an agent served elsewhere, or by a proxy in front of it."""
+
+    status: int
+    content_type: str
+    body: bytes
+
+
 class CutOff(NamedTuple):
     """The agent's reply, broken off after so many lines."""
 
@@ -45,7 +53,7 @@ class Stalled(NamedTuple):
     seconds: float
 
 
-Answer = Whole | Refused | CutOff | Ended | Stalled
+Answer = Whole | Refused | TurnedAway | CutOff | Ended | Stalled
 
 
 class Agent:
@@ -79,6 +87,12 @@ def serve(agent: Agent) -> ThreadingHTTPServer:
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("X-Amzn-ErrorType", code)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                case TurnedAway(status=status, content_type=content_type, body=body):
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)

@@ -290,7 +290,7 @@ QUIET = Failure(ReadTimeoutError(endpoint_url=ENDPOINT))
 BUSY = Failure(client_error(429, "ThrottlingException"))
 FORBIDDEN = Failure(client_error(403, "AccessDeniedException"))
 MISSING = Failure(EndpointConnectionError(endpoint_url=ENDPOINT))
-BROKEN = Failure(client_error(500, "RuntimeClientError"))
+BROKEN = Failure(client_error(424, "RuntimeClientError"))
 CUT_OFF = Failure(ResponseStreamingError(error="Connection broken: IncompleteRead"))
 # Another try cannot get past the agent's silence or refusal, so each ends
 # the reply on a note of its own. Any other failure, when it ends the reply,
@@ -384,7 +384,7 @@ DOWNLOAD_LASTING = [answer_with(403), answer_with(200, "text/html")]
 # How an S3 call fails: the bucket refuses it, or it cannot be reached.
 S3_FAILURES = [
     Failure(S3Error("AccessDenied")),
-    Failure(ConnectionError("endpoint unreachable")),
+    Failure(EndpointConnectionError(endpoint_url="https://s3.us-west-2.amazonaws.com")),
 ]
 
 # How the S3 client fails to be made: the profile it is to use is not there.
