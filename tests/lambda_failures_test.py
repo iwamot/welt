@@ -32,6 +32,7 @@ from lambda_function import (
     _get_handler,
     _slack_environ,
     create_bolt_app,
+    just_ack,
     lambda_handler,
 )
 from tests.reply_failures_test import (
@@ -252,3 +253,22 @@ def test_create_bolt_app_raises_when_slack_does_not_know_the_bot():
     runs = run(create_bolt_app, args=[env, SLACK_KEY], patches=[ASK_SLACK])
     assert isinstance(next(runs).return_value, App)
     check(runs, slack_not_knowing_the_bot_is_raised)
+
+
+def test_a_request_is_acknowledged_or_the_failure_comes_out():
+    class Bolt:
+        def ack(self) -> None:
+            pass
+
+    bolt = Bolt()
+    runs = run(
+        just_ack,
+        args=lambda: [bolt.ack],
+        patches=[Patch(bolt.ack, failures=[Failure(BoltError("not acknowledged"))])],
+    )
+    assert len(next(runs).calls()) == 1
+
+    def the_failure_comes_out(result: Result) -> None:
+        assert [result.raised] == [failure.effect for failure in result.failures()]
+
+    check(runs, the_failure_comes_out)

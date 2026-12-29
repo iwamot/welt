@@ -81,7 +81,11 @@ async def main() -> None:
         polling.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await polling
-    await handler.close_async()
+    # The replies in flight are still to be closed, whatever comes of this.
+    try:
+        await handler.close_async()
+    except Exception:
+        logger.debug("Failed to close the Slack connection", exc_info=True)
     # Bolt runs the listeners as untracked tasks, so the replies in flight
     # are cancelled when the loop closes and never reach their own cleanup.
     # Their messages are closed here instead, while there is still a loop.
