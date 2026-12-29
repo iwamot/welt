@@ -54,8 +54,9 @@ _http_client: HttpAgentClient | None = None
 # a stalled connection dies while a healthy long-running stream keeps going.
 # The standard retry mode retries what the service model marks retryable —
 # notably the 409 RetryableConflictException a session mid-provision or
-# mid-teardown answers with — where the default legacy mode only retries
-# throttling codes and 5xx.
+# mid-teardown answers with. It is named here so that a legacy mode set in the
+# environment or a shared AWS config file, which only retries throttling codes
+# and 5xx, does not take its place.
 _CLIENT_CONFIG = Config(read_timeout=60, retries={"mode": "standard"})
 
 # Where local mode finds the agent: the AgentCore SDK's local server, which
