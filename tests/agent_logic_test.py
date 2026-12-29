@@ -126,9 +126,13 @@ def test_only_a_status_that_settles_the_cause_is_classified():
         assert classify_refusal(status) == expected
 
 
-def _refused(status: int) -> ClientError:
+def _refused(status: int, code: str = "") -> ClientError:
     return ClientError(
-        {"ResponseMetadata": {"HTTPStatusCode": status}}, "InvokeAgentRuntime"
+        {
+            "Error": {"Code": code, "Message": ""},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        "InvokeAgentRuntime",
     )
 
 
@@ -137,7 +141,7 @@ def test_a_failure_is_named_by_what_a_caller_can_do_about_it():
     refusals = {
         **dict.fromkeys((409, 429), AgentBusy),
         **dict.fromkeys((401, 403, 404), AgentUnreachable),
-        **dict.fromkeys((400, 424, 500, 502, 503), None),
+        **dict.fromkeys((400, 402, 424, 500, 502, 503), None),
     }
     names: list[tuple[Exception, type[Exception] | None]] = [
         *(
@@ -146,6 +150,9 @@ def test_a_failure_is_named_by_what_a_caller_can_do_about_it():
                 (_refused, LocalAgentError), refusals.items()
             )
         ),
+        # Over a Runtime quota, unlike any other 402.
+        (_refused(402, "ServiceQuotaExceededException"), AgentBusy),
+        (_refused(402, "402"), None),
         (ReadTimeoutError(endpoint_url="https://aws"), AgentSilenceTimeout),
         (TimeoutError(), AgentSilenceTimeout),
         (EndpointConnectionError(endpoint_url="https://aws"), AgentUnreachable),

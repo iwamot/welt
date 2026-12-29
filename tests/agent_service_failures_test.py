@@ -62,6 +62,7 @@ ENDPOINT = "https://bedrock-agentcore.us-west-2.amazonaws.com"
 QUIET = Failure(ReadTimeoutError(endpoint_url=ENDPOINT))
 CUT_OFF = Failure(ResponseStreamingError(error="Connection broken: IncompleteRead"))
 BUSY = Failure(client_error(429, "ThrottlingException"))
+OVER_QUOTA = Failure(client_error(402, "ServiceQuotaExceededException"))
 FORBIDDEN = Failure(client_error(403, "AccessDeniedException"))
 BROKEN = Failure(client_error(424, "RuntimeClientError"))
 NOT_THERE = Failure(EndpointConnectionError(endpoint_url=ENDPOINT))
@@ -325,6 +326,7 @@ def test_name_failures_says_which_kind_ended_the_stream():
     names: dict[Failure, type[Exception] | None] = {
         QUIET: AgentSilenceTimeout,
         BUSY: AgentBusy,
+        OVER_QUOTA: AgentBusy,
         FORBIDDEN: AgentUnreachable,
         CUT_OFF: None,
     }
