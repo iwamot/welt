@@ -25,6 +25,7 @@ from app.interrupt_logic import (
     _are_labels_alike,
     _as_json,
     _asked_form,
+    _build_question_blocks,
     _checks_choices,
     _clip,
     _collection_metadata,
@@ -1678,6 +1679,63 @@ def test_alike_choices_are_listed_only_where_the_message_has_room():
         shown = [button["text"]["text"] for button in blocks[-alone + 1]["elements"]]
         assert [label.startswith("1. ") for label in shown[:1]] == [listed]
     assert seen == {True, False}
+
+
+def test_the_blocks_of_each_question_follow_each_other_however_many_there_are():
+    choices = [ALIKE[0], "Cancel", ALIKE[1]]
+    options = [{"value": n, "label": text} for n, text in enumerate(choices)]
+    cut = f"{SAME_START[:74]}…"
+    numbered = [f"{n}. {text}" for n, text in enumerate(choices, start=1)]
+    listing = {"type": "section", "text": _plain("\n".join(numbered))}
+
+    def asked(kind: int | None, n: int) -> Interrupt:
+        if kind is None:
+            reason: object = {"message": "Which?", "options": options}
+        else:
+            reason = QUESTIONS[kind][0]
+        return Interrupt(id=f"i-{n}", name="q", reason=reason)
+
+    def expected(kind: int | None, n: int, *, lists_alike: bool) -> list[dict]:
+        if kind is not None:
+            return _question_blocks(kind, n, f"i-{n}")
+        labels = [cut, "Cancel", cut]
+        if lists_alike:
+            labels = [f"1. {SAME_START[:71]}…", "2. Cancel", f"3. {SAME_START[:71]}…"]
+        elements = [
+            {
+                "type": "button",
+                "text": _plain(label),
+                "action_id": f"welt_interrupt_{n}_{place}",
+                "value": {"iid": f"i-{n}", "v": place},
+            }
+            for place, label in enumerate(labels)
+        ]
+        group = f"welt_interrupt_q_{n}_options"
+        return [
+            {"type": "markdown", "text": "Which?"},
+            *([listing] if lists_alike else []),
+            {"type": "actions", "block_id": group, "elements": elements},
+        ]
+
+    # None is the question whose buttons read alike once cut.
+    kinds = (None, *range(len(QUESTIONS)))
+    # The last asks for more blocks than a message holds, which is not for this
+    # function to refuse.
+    stops = [
+        *(stop for count in range(3) for stop in product(kinds, repeat=count)),
+        (None,) * 30,
+    ]
+    for stop, lists_alike in product(stops, (True, False)):
+        interrupts = [asked(kind, n) for n, kind in enumerate(stop)]
+        before = deepcopy(interrupts)
+        blocks = _build_question_blocks(interrupts, lists_alike=lists_alike)
+        wanted = [
+            block
+            for n, kind in enumerate(stop)
+            for block in expected(kind, n, lists_alike=lists_alike)
+        ]
+        assert json.dumps(_with_values_read(blocks)) == json.dumps(wanted)
+        assert interrupts == before
 
 
 def test_labels_are_alike_when_only_the_cut_makes_them_so():
