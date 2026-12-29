@@ -142,6 +142,8 @@ An object that takes one property is one with a single required property, or a s
 
 A button carries up to 1,800 characters of JSON as its answer. When a choice is longer, a string property is asked as a form, whose select has no such limit, and a schema that is not an object ends the reply with an error.
 
+Choices whose buttons would read alike, since a button shows 75 characters, are listed in full above the buttons, and each button starts with its choice's number, as long as the message has room for the list.
+
 The interrupt's `message` is the question, and a question about a tool call (`toolCallId`) shows the call's arguments under it, long ones cut short. Without a message or a call, Welt shows the interrupt's `reason` and `metadata`. Keep an interrupt's `id` to 128 characters: Welt carries it inside the question's Slack widgets, whose values Slack caps in length.
 
 In ag-ui-strands, `ToolBehavior(interrupt_on_call=True)` asks for approval before a tool runs, without the tool knowing. A tool that calls `tool_context.interrupt` itself gets its answer as `{"response": <answer>}`, and its `reason` arrives in `metadata.reason`, so it can word its own buttons.

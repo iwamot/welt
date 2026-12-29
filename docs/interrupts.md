@@ -97,6 +97,8 @@ A reason carrying `message` alone declares no widget, and is answered by the def
 
 Matching is all-or-nothing: one malformed field, one key beyond `message` / `approve` / `reject` / `options` / `input`, or a value Slack cannot render — an empty `message`, an `options` key with no options at all, more than 25 buttons across all of them, an option `value` whose JSON runs past 1800 characters, a `style` other than `primary` or `danger`, an option answering with the `true` or `false` a named decision already answers with — drops the whole reason to the fallback rendering, with no partial repair. Labels that overrun Slack's element caps are clipped instead, the way bodies are.
 
+A button shows 75 characters of its label. When that leaves two buttons of a question reading alike, the question lists all of its choices in full above the buttons, numbered, and each button starts with its choice's number. Without room for the list in the message, the buttons stay as they are.
+
 ## Behavior details
 
 - **Who can answer**: anyone who can see the thread — the trust boundary is channel membership. The answered question's widgets are replaced with a context-line receipt — `“answer” — answered by name` — carrying the button's label or the submitted text.
