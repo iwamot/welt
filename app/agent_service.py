@@ -164,7 +164,7 @@ def stream_agent_events(
             or None for a turn on nobody's behalf.
         thread_id (str): The AG-UI thread to run on (`build_thread_id`).
         last_is_posted (bool): Whether the last message is in the thread, as
-            a queued request is not.
+            a queued request is not when its opening says something else.
 
     Returns:
         AsyncGenerator[RenderEvent, None]: Text deltas, tool-use

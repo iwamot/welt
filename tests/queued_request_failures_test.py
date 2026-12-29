@@ -7,7 +7,9 @@ call that failure brings about.
 
 Nobody Slack verified sent the request, so whatever fails, the agent is told
 no one's identity, and hears the request as the last words of the
-conversation. The request is not delivered again once its opening is posted,
+conversation. When the agent stops on a question, the request is held with it
+only if its opening said something else, since the thread shows it otherwise.
+The request is not delivered again once its opening is posted,
 so an answer that returns has left the whole reply, or a note, in the thread.
 """
 
@@ -15,12 +17,16 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from cobito import QueuedRequest
 from footfault import Result, check, run
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import agent_service
 from app.bolt_listeners import answer_queued_request
+from app.converse_logic import ThreadSpan
 from app.env import load_env
+from app.interrupt_logic import parse_collection_state
 from tests.reply_failures_test import (
     AGENT_ARN,
     BOT,
@@ -28,6 +34,7 @@ from tests.reply_failures_test import (
     FINISHED,
     NOTES,
     POST,
+    QUESTION,
     RUN,
     TEAM,
     Agent,
@@ -41,6 +48,17 @@ from tests.reply_failures_test import (
 
 PROMPT = "Summarize today's alerts."
 REPLY = "Two alerts fired."
+CALLED = {
+    "id": "a-1",
+    "role": "assistant",
+    "toolCalls": [
+        {
+            "id": "c-1",
+            "type": "function",
+            "function": {"name": "delete_file", "arguments": "{}"},
+        }
+    ],
+}
 
 
 class RequestAgent(Agent):
@@ -55,24 +73,49 @@ class RequestAgent(Agent):
         assert isinstance(payload, bytes)
         message = json.loads(payload)["messages"][-1]
         self.last.append((message["role"], message["content"]))
+        self.lines = sse(
+            {"type": "RUN_STARTED", **RUN},
+            *text_message("m1", REPLY),
+            {
+                "type": "MESSAGES_SNAPSHOT",
+                "messages": [*json.loads(payload)["messages"], CALLED],
+            },
+            {**FINISHED, "outcome": {"type": "interrupt", "interrupts": [QUESTION]}},
+        )
         return super().invoke(**kwargs)
 
 
-def test_a_request_is_answered_as_no_one_or_leaves_a_note():
+class AskedSlack(FakeSlack):
+    """The thread, keeping what the questions posted in it carry."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[dict[str, object]] = []
+
+    async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
+        if "metadata" in kwargs:
+            self.asked.append(kwargs)
+        return await super().chat_postMessage(**kwargs)
+
+
+@pytest.mark.parametrize("slack_message", [None, "Today's alerts"])
+def test_a_request_is_answered_as_no_one_or_leaves_a_note(slack_message: str | None):
     env = load_env({"AGENT_ARN": AGENT_ARN, "SLACK_BOT_TOKEN": "xoxb-test"})
     agent_service.init_client(region_name="us-west-2")
-    slack = FakeSlack()
+    slack = AskedSlack()
     agent = RequestAgent()
-    agent.lines = sse(
-        {"type": "RUN_STARTED", **RUN}, *text_message("m1", REPLY), FINISHED
-    )
 
     runs = run(
         answer_queued_request,
         kwargs={
             "env": env,
             "client": slack,
-            "request": QueuedRequest(channel=CHANNEL, prompt=PROMPT, thread_ts=POST),
+            "request": QueuedRequest(
+                channel=CHANNEL,
+                prompt=PROMPT,
+                slack_message=slack_message,
+                thread_ts=POST,
+            ),
             "thread_ts": POST,
             "team_id": TEAM,
             "bot_user_id": BOT,
@@ -82,8 +125,14 @@ def test_a_request_is_answered_as_no_one_or_leaves_a_note():
         reset=[slack, agent, just_started],
     )
     next(runs)
-    assert slack.text() == REPLY
+    whole = slack.text()
+    assert whole.startswith(REPLY)
     assert len(agent.requests) == 1
+    state = parse_collection_state(slack.asked[0])
+    assert state is not None
+    assert state.agui_span == ThreadSpan(newest_ts=POST)
+    held = [message.get("content") for message in state.agui_messages]
+    assert held == ([None] if slack_message is None else [PROMPT, None])
 
     def the_agent_is_told_of_no_user(result: Result) -> None:
         for asker in agent.askers:
@@ -98,7 +147,7 @@ def test_a_request_is_answered_as_no_one_or_leaves_a_note():
     ) -> None:
         if result.raised is None:
             text = slack.text()
-            assert text == REPLY or any(note in text for note in NOTES), text
+            assert text == whole or any(note in text for note in NOTES), text
 
     def an_answer_raises_only_when_its_note_could_not_be_posted(
         result: Result,

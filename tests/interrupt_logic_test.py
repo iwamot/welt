@@ -10,6 +10,7 @@ from itertools import permutations, product
 import pytest
 
 from app.bolt_logic import INTERRUPT_ACTION_PATTERN
+from app.converse_logic import ThreadSpan
 from app.interrupt_logic import (
     ANSWER_SOURCES,
     ANSWER_TOO_LONG,
@@ -562,13 +563,18 @@ def _states() -> Iterator[tuple[CollectionState, dict]]:
         {"i-1": ("true", "input", "U1"), "i-2": (None, "cancel", "U1")},
     ]
     messages = ({"id": "a", "role": "user", "content": "日本"},)
-    for answers, held, key, fields, forms, thread in product(
+    for answers, held, key, fields, forms, thread, span in product(
         recorded,
         ((), messages),
         (None, "paused-runs/1.json"),
         ({}, {"i-1": "name"}),
         ({}, {"i-2": FORM}),
         ("thread-1", "日本"),
+        (
+            None,
+            ThreadSpan(newest_ts="1700000000.000200"),
+            ThreadSpan(newest_ts="1700000000.000200", oldest_ts="1700000000.000100"),
+        ),
     ):
         state = CollectionState(
             pending=IDS,
@@ -581,6 +587,7 @@ def _states() -> Iterator[tuple[CollectionState, dict]]:
             agui_messages_key=key,
             agui_answer_fields=fields,
             agui_forms=forms,
+            agui_span=span,
         )
         payload = {
             "pending": list(IDS),
@@ -596,6 +603,10 @@ def _states() -> Iterator[tuple[CollectionState, dict]]:
             ("agui_messages_key", key),
             ("agui_answer_fields", fields),
             ("agui_forms", forms),
+            (
+                "agui_span",
+                span and {"newest_ts": span.newest_ts, "oldest_ts": span.oldest_ts},
+            ),
         ):
             if value:
                 payload[name] = value
@@ -682,18 +693,22 @@ def test_a_mangled_answer_is_dropped_and_the_others_kept():
 
 def test_a_new_message_waits_for_every_question_and_keeps_what_answers_it():
     kinds: list[dict] = [{}, {"answer_field": "name"}, {"form_schema": FORM}]
-    for count, held in product(range(1, 4), ((), ({"id": "a", "role": "user"},))):
+    span = ThreadSpan(newest_ts="1700000000.000200")
+    for count, held, given in product(
+        range(1, 4), ((), ({"id": "a", "role": "user"},)), (None, span)
+    ):
         for chosen in product(kinds, repeat=count):
             interrupts = [
                 Interrupt(id=IDS[n], name="q", reason=None, **kind)
                 for n, kind in enumerate(chosen)
             ]
             state = initial_collection_state(
-                interrupts, agui_thread_id="t", agui_messages=held
+                interrupts, agui_thread_id="t", agui_messages=held, agui_span=given
             )
             assert state.pending == IDS[:count]
             assert state.answers == {}
             assert (state.agui_thread_id, state.agui_messages) == ("t", held)
+            assert state.agui_span == given
             assert state.agui_messages_key is None
             for interrupt_id, kind in zip(IDS, chosen, strict=False):
                 field = state.agui_answer_fields.get(interrupt_id)

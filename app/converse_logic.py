@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from typing import Literal, TypedDict, TypeGuard
 
 from cobito import FileToFetch, build_reply_text, is_bot_reply
@@ -82,6 +83,21 @@ class Message(TypedDict):
     content: list[ContentBlock]
 
 
+@dataclass(frozen=True)
+class ThreadSpan:
+    """The stretch of a thread that a run was given.
+
+    A run that stops on a question is given the conversation again with the
+    answer, and people and Welt may have written in the thread since it
+    started.
+    """
+
+    newest_ts: str
+    # Where the conversation was shortened to; None when it was not, and
+    # starts wherever the thread is read from.
+    oldest_ts: str | None = None
+
+
 # The longest document name Converse accepts.
 DOCUMENT_NAME_MAX_LENGTH = 200
 
@@ -105,28 +121,23 @@ def build_messages(
     message holds a widget. A message with no blocks is one posted as text,
     and then its text is all there is.
 
-    Trailing bot replies (e.g. a stale loading message) are dropped, so the
-    conversation ends on something a person said: models that take no
-    assistant prefill, Claude Sonnet 4.6 among them, refuse a conversation
-    that ends on an assistant message. What opens the answer to a request from
-    outside Slack is Welt's post but not its words
-    (`cobito.is_bot_reply`), so it becomes a `user` message with no name
-    in front; the rest of Welt's become `assistant` messages. A post of
+    What opens the answer to a request from outside Slack is Welt's post but
+    not its words (`cobito.is_bot_reply`), so it becomes a `user` message with
+    no name in front; the rest of Welt's become `assistant` messages. A post of
     Welt's that says nothing, or only whitespace, is skipped so no blank
-    content block is sent.
-    Everyone else becomes a `user` message prefixed with their name so
-    the model can attribute turns — always, even where the message says
-    nothing (e.g. a mention-only call): the prefix keeps the text block
-    non-blank for Converse, and the model sees who pinged it without
-    saying anything. That text block is also what lets a reply carry a
-    document at all: Converse refuses a message holding a document and no
-    text ("A text block must be included when using documents"). File blocks
-    go on the user message of the reply that carried the file, documents
-    ahead of the text and images and videos behind it — an order Welt keeps
-    for readability, since Converse accepts any.
-    Documents sharing a name are renamed apart, because Converse rejects a
-    request whose messages carry two documents under one name — a thread
-    where the same file name is uploaded twice would otherwise fail.
+    content block is sent. Everyone else becomes a `user` message prefixed with
+    their name so the model can attribute turns — always, even where the
+    message says nothing (e.g. a mention-only call): the prefix keeps the text
+    block non-blank for Converse, and the model sees who pinged it without
+    saying anything. That text block is also what lets a reply carry a document
+    at all: Converse refuses a message holding a document and no text ("A text
+    block must be included when using documents"). File blocks go on the user
+    message of the reply that carried the file, documents ahead of the text and
+    images and videos behind it — an order Welt keeps for readability, since
+    Converse accepts any. Documents sharing a name are renamed apart, because
+    Converse rejects a request whose messages carry two documents under one
+    name — a thread where the same file name is uploaded twice would otherwise
+    fail.
 
     Args:
         replies (list[dict]): Slack replies in chronological order.
@@ -140,7 +151,7 @@ def build_messages(
         list[Message]: The conversation as Converse-shaped messages.
     """
     messages: list[Message] = []
-    for reply in _drop_trailing_bot_replies(replies, bot_user_id):
+    for reply in replies:
         message = _reply_to_message(
             reply,
             bot_user_id=bot_user_id,
@@ -241,15 +252,70 @@ def _unique_document_name(name: str, taken: Collection[str]) -> str:
         counter += 1
 
 
-def _drop_trailing_bot_replies(
+def drop_trailing_bot_replies(
     replies: list[dict], bot_user_id: str | None
 ) -> list[dict]:
+    """
+    Drop the bot's posts a conversation would end on.
+
+    Such a post (e.g. a stale loading message) is not what is being
+    answered, and models that take no assistant prefill, Claude Sonnet 4.6
+    among them, refuse a conversation that ends on an assistant message.
+
+    Args:
+        replies (list[dict]): Slack replies in chronological order.
+        bot_user_id (str | None): The bot's own user ID.
+
+    Returns:
+        list[dict]: The replies up to the last the bot did not post.
+    """
     result = list(replies)
     if bot_user_id is None:
         return result
     while result and result[-1].get("user") == bot_user_id:
         result.pop()
     return result
+
+
+def find_span(
+    replies: list[dict], *, thread_ts: str, shortened_to: str | None
+) -> ThreadSpan | None:
+    """
+    Find the stretch of the thread that a run is given.
+
+    Args:
+        replies (list[dict]): The replies the run is given, in chronological
+            order. A queued request has the timestamp of the newest post
+            before it.
+        thread_ts (str): The thread's timestamp, which is that of a post that
+            starts a thread: it carries none of its own.
+        shortened_to (str | None): The timestamp of the oldest reply, when
+            older ones were left out for the agent to take the conversation.
+
+    Returns:
+        ThreadSpan | None: The stretch, or None for no replies.
+    """
+    if not replies:
+        return None
+    return ThreadSpan(
+        newest_ts=replies[-1].get("ts", thread_ts), oldest_ts=shortened_to
+    )
+
+
+def cut_to_span(replies: list[dict], span: ThreadSpan) -> list[dict]:
+    """
+    Keep the part of a thread that a run was given.
+
+    Args:
+        replies (list[dict]): The thread's replies.
+        span (ThreadSpan): The stretch the run was given.
+
+    Returns:
+        list[dict]: The replies within it, both ends included.
+    """
+    oldest = float(span.oldest_ts or 0)
+    newest = float(span.newest_ts)
+    return [reply for reply in replies if oldest <= float(reply["ts"]) <= newest]
 
 
 def _reply_to_message(
