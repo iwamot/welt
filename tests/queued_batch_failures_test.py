@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 from collections.abc import Collection
 
-import aiohttp
 from cobito import QueuedRequest
 from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
@@ -26,7 +25,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from app import bolt_listeners
 from app.env import load_env
 from lambda_function import _answer_queued_records
-from tests.reply_failures_test import AGENT_ARN, BOT, CHANNEL, TEAM, slack_error
+from tests.reply_failures_test import AGENT_ARN, ANY_SLACK_CALL, BOT, CHANNEL, TEAM
 
 FIRST, SECOND = "Sum up today's sales.", "Compare them with yesterday's."
 BODIES = {
@@ -38,13 +37,6 @@ FAILED = "batchItemFailures"
 REQUESTS = {"m-1": FIRST, "m-3": SECOND}
 RECORDS = [{"messageId": m, "body": body} for m, body in BODIES.items()]
 
-# How a Slack call fails: Slack answers with an error, the connection drops
-# again after the SDK's one retry, or the call times out.
-ANY_SLACK_CALL = [
-    Failure(slack_error("internal_error")),
-    Failure(aiohttp.ServerDisconnectedError),
-    Failure(TimeoutError),
-]
 ANSWER_FAILURE = Failure(RuntimeError("the reply failed"))
 
 

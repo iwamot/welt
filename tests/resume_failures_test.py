@@ -6,13 +6,14 @@ date-time, which reads the presser's time zone first: it marks the question,
 records the answer under it, reads the thread, resumes the agent on
 AgentCore Runtime, and streams the rest of the reply. Slack and the agent are the fakes of
 `reply_failures_test`, and each run fails one of the calls, at every
-position and in every way that call can fail, and, once more, each call
+position and in each way that leads to an end of its own, and, once more, each call
 that failure brought about, such as the post of a note.
 
-Whatever fails, no streamed message may be left open unless Slack refused
-to close it twice, the reaction that went on must come off unless taking it
-off is what failed, and every response from the agent must be closed by the
-time the handler returns. The press raises only when a note could not be
+Whatever fails, no streamed message may be left open unless closing it
+failed twice, or it opened with no answer from Slack and the thread could
+not be read to find it. The reaction that went on must come off unless
+taking it off is what failed, and every response from the agent must be
+closed by the time the handler returns. The press raises only when a note could not be
 posted. Otherwise the thread must end with either the whole reply or one
 note. A resume that fails before its reply started puts its note under the
 question and opens no reply; the note says why, as a reply's does, and is
@@ -81,6 +82,7 @@ from tests.reply_failures_test import (
     FakeSlack,
     just_started,
     notes_left,
+    opened_unfound,
     patches,
     response,
     shutdown_finds_nothing_to_close,
@@ -620,10 +622,11 @@ def test_one_failed_call_leaves_what_the_press_brings_or_one_note_and_nothing_op
     def every_updated_message_says_what_it_shows(result: Result) -> None:
         assert slack.previews_say_the_same()
 
-    def no_message_is_left_open_unless_slack_refused_to_close_it(
+    def no_message_is_left_open_unless_it_could_not_be_closed(
         result: Result,
     ) -> None:
-        if len(result.failed_calls(to=slack.chat_stopStream)) < closes:
+        failed = len(result.failed_calls(to=slack.chat_stopStream))
+        if failed < closes and not opened_unfound(slack, result):
             assert not slack.open
 
     def no_stream_is_kept_as_open(result: Result) -> None:
@@ -656,7 +659,7 @@ def test_one_failed_call_leaves_what_the_press_brings_or_one_note_and_nothing_op
     check(
         runs,
         every_updated_message_says_what_it_shows,
-        no_message_is_left_open_unless_slack_refused_to_close_it,
+        no_message_is_left_open_unless_it_could_not_be_closed,
         no_stream_is_kept_as_open,
         the_reaction_comes_off_unless_taking_it_off_failed,
         every_response_from_the_agent_is_closed,

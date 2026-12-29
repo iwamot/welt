@@ -12,7 +12,7 @@ import json
 
 import aiohttp
 import pytest
-from cobito import FileToFetch, RotatingChatStream, TextDelta
+from cobito import FileOutput, FileToFetch, RotatingChatStream, TextDelta
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.context.base_context import BaseContext
 from slack_sdk.errors import SlackApiError
@@ -53,6 +53,7 @@ from tests.reply_failures_test import (
     DOWNLOAD_LASTING,
     DOWNLOAD_PASSING,
     FINISHED,
+    IMAGE,
     IMAGE_FILE,
     IMAGE_URL,
     LARGE_SCHEMA,
@@ -416,18 +417,21 @@ ENDED_WITH: dict[Failure, type[Exception]] = {
 def test_stream_agent_reply_gives_the_questions_or_raises_what_ended_the_reply():
     slack = FakeSlack()
     streamer = streamer_on(slack)
-    events = Events(*PARTS, QUESTION, HeldMessages(HELD))
+    chart = FileOutput(name="chart.png", data=IMAGE)
+    events = Events(PARTS[0], chart, PARTS[1], QUESTION, HeldMessages(HELD))
     runs = run(
         stream_agent_reply_to_slack,
         kwargs={"streamer": streamer, "events": events},
         patches=[
             *streaming(slack),
+            Patch(slack.files_upload_v2, failures=ANY_SLACK_CALL),
             Patch(Events.__anext__, failures=[*ENDED_WITH]),
         ],
         reset=[slack, streamer, events, just_started],
     )
     assert next(runs).return_value == ([QUESTION], HELD)
     assert slack.text() == "Part 0. Part 1. "
+    assert slack.uploaded == [(chart.name, chart.data)]
     assert not slack.open
 
     def a_slack_call_that_failed_is_raised(result: Result) -> None:
