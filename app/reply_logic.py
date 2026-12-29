@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from cobito import TIMEOUT_TEXT
+
 from app.agent_logic import AgentBusy, AgentSilenceTimeout, AgentUnreachable
-from app.stream_logic import FinalStreamError, RunStopped, StreamError
+from app.stream_logic import FinalStreamError, RenderEvent, RunStopped, StreamError
 
 # Part of the fixed texts of Welt's own messages (see `bolt_listeners`).
 AGENT_BUSY_TEXT = ":warning: The agent is busy right now. Please try again in a moment."
 AGENT_UNREACHABLE_TEXT = (
     ":warning: Could not reach the agent. Please tell whoever runs this bot."
 )
+RESUME_FAILURE_TEXT = (
+    ":warning: Could not resume the agent. The approval may have "
+    "expired or already been answered — ask again if needed."
+)
+RUN_STOPPED_TEXT = ":warning: The agent stopped before it finished."
 
 
 class AgentReplyError(Exception):
@@ -69,3 +76,29 @@ def refusal_text(error: AgentBusy | AgentUnreachable) -> str:
         str: The text.
     """
     return AGENT_BUSY_TEXT if isinstance(error, AgentBusy) else AGENT_UNREACHABLE_TEXT
+
+
+def read_resume_start(
+    first: RenderEvent | None, failure: Exception | None
+) -> RenderEvent | str:
+    """
+    Judge from how a resume started whether there is a reply to stream.
+
+    Args:
+        first (RenderEvent | None): The first event of the resumed run, or
+            None when there was none.
+        failure (Exception | None): What waiting for that event failed with.
+
+    Returns:
+        RenderEvent | str: The event the reply starts with, or the notice to
+            put under the questions when the resume gave no reply.
+    """
+    if isinstance(failure, AgentSilenceTimeout):
+        return TIMEOUT_TEXT
+    if isinstance(failure, (AgentBusy, AgentUnreachable)):
+        return refusal_text(failure)
+    if isinstance(first, RunStopped):
+        return RUN_STOPPED_TEXT
+    if first is None or isinstance(first, StreamError):
+        return RESUME_FAILURE_TEXT
+    return first

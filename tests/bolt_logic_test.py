@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from itertools import product
 
+import pytest
+from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.context.base_context import BaseContext
 
 from app.bolt_logic import (
     INTERRUPT_ACTION_PATTERN,
+    bot_scopes_of,
     describe_skipped_delivery,
     extract_user_id_from_context,
     is_handled_delivery,
+    read_place_and_person,
     should_skip_event,
 )
 
@@ -73,6 +77,32 @@ def test_the_user_is_the_actor_when_slack_names_one():
         named = [each for each in (actor, user) if each is not None]
         context = BaseContext(actor_user_id=actor, user_id=user)
         assert extract_user_id_from_context(context) == next(iter(named), None)
+
+
+def test_a_place_and_a_person_are_read_together_or_the_missing_one_is_named():
+    for channel, actor, user in product(
+        ("C1", None), ("U_ACTOR", None), ("U_USER", None)
+    ):
+        context = BaseContext(channel_id=channel, actor_user_id=actor, user_id=user)
+        if channel is None:
+            with pytest.raises(ValueError, match="channel_id"):
+                read_place_and_person(context)
+        elif actor is None and user is None:
+            with pytest.raises(ValueError, match="User ID"):
+                read_place_and_person(context)
+        else:
+            place, person = read_place_and_person(context)
+            assert place == channel
+            assert person in {actor, user} - {None}
+
+
+def test_the_scopes_are_those_the_request_was_authorized_with():
+    assert bot_scopes_of(BaseContext()) is None
+    for scopes in (None, [], ["files:read"], ["chat:write", "files:read"]):
+        authorized = AuthorizeResult(
+            enterprise_id=None, team_id="T1", bot_scopes=scopes, user_scopes=["admin"]
+        )
+        assert bot_scopes_of(BaseContext(authorize_result=authorized)) == scopes
 
 
 # Slack's reasons for delivering an event again, and whether the delivery
