@@ -132,15 +132,20 @@ A run that ends with an interrupt becomes a question in the thread, and the answ
 |---|---|
 | A boolean | Approve / Reject |
 | A string | A text field |
+| A string of `format` `date` or `date-time`, or with a `minLength` or `maxLength` | A form, as [below](#forms), which checks the answer |
+| A number or an integer | A form |
 | An `enum` of up to 25 values | A button per value |
 | A `oneOf` of up to 25 `{"const": <value>, "title": <label>}` | A button per value, worded by its `title` |
 | An object that takes one property, as `{"approved": boolean}` does | As that property is |
 | Any other object of fields, as `{"name": string, "size": number}` is | A form, as [below](#forms) |
+| A boolean, a string, a number, an integer or a choice of strings, or else null, as Pydantic writes `X \| None` | A form, whose field may be left empty |
 | None | What `metadata.reason` asks for, read as a [reason](interrupts.md#how-a-question-renders), or Approve / Reject |
 
 An object that takes one property is one with a single required property, or a single property when none is required. Any other schema ends the reply with an error, since Welt has no widget for it.
 
-A button carries up to 1,800 characters of JSON as its answer. When a choice is longer, a string property is asked as a form, whose select has no such limit, and a schema that is not an object ends the reply with an error.
+A button carries up to 1,800 characters of JSON as its answer. When a choice is longer, or there are more than 25, choices of `type` `string` are asked as a form, whose select has no such limit and takes up to 100, and other choices that are not in an object end the reply with an error.
+
+A `$ref` into the schema's own `$defs` is read as what it refers to.
 
 Choices whose buttons would read alike, since a button shows 75 characters, are listed in full above the buttons, and each button starts with its choice's number, as long as the message has room for the list.
 
@@ -174,9 +179,11 @@ An object that no single button or text field can answer, such as one with two r
 | A string of `format` `date` or `date-time` | A date or date-time picker |
 | Any other string, a number, or an integer | A text input |
 
-A form takes up to 100 options in a select, and no nested objects; a schema it cannot show whole ends the reply with an error that says why. Send checks the fields against the schema and, until they pass, says under the form what to fix. A date-time is read in the presser's Slack time zone, since Slack shows the picker in the viewer's own, and written with its offset.
+A property that may be null, as `{"anyOf": [{"type": "integer"}, {"type": "null"}]}` is, has the field of what else it may be. A schema that is not an object is asked as a form of one field, labelled by its `title`, or `Answer`.
 
-Send resumes the run with the fields that were filled as the `payload`. Cancel resumes it with the question `cancelled`, which each integration hands the agent its own way: ag-ui-langgraph gives `interrupt()` the value `"__agui_cancelled__"`, @ag-ui/mastra declines the tool call, and ag-ui-adk passes `{"cancelled": true}`.
+A form takes up to 100 options in a select, and no nested objects. When it cannot show a schema whole, it asks for the one property the object takes, if it takes one; otherwise the reply ends with an error that says why. Send checks the fields against the schema and, until they pass, says under the form what to fix. It checks `minLength`, `maxLength`, `minimum`, `maximum`, `minItems` and `maxItems`, and not a `pattern` or an exclusive limit. A date-time is read in the presser's Slack time zone, since Slack shows the picker in the viewer's own, and written with its offset.
+
+Send resumes the run with the fields that were filled as the `payload`, or with the value itself when the schema is not an object. A field left empty is sent as null when its schema allows null, and is left out otherwise. AG-UI has no null `payload`, so a schema that is not an object gets an answer without one; ag-ui-langgraph 0.1.0 cannot resume from that, so ask there with an object that has the value as a property. Cancel resumes it with the question `cancelled`, which each integration hands the agent its own way: ag-ui-langgraph gives `interrupt()` the value `"__agui_cancelled__"`, @ag-ui/mastra declines the tool call, and ag-ui-adk passes `{"cancelled": true}`.
 
 The form's schema is kept with the question in the message's metadata, since Send reads the fields with it. A form too large to keep there is not asked, and Welt says so in the thread.
 

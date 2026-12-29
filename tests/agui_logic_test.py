@@ -28,11 +28,15 @@ from app.agui_logic import (
     _build_media_part,
     _build_message,
     _build_part,
+    _choose_form_schema,
     _ends_text,
+    _find_only_field,
     _fit_buttons,
+    _inline_definitions,
     _is_image_block,
     _is_text_block,
     _is_video_block,
+    _limits_text,
     _parse_interrupt,
     _shorten,
     _unstreamed_reply,
@@ -58,10 +62,13 @@ from app.converse_logic import (
     is_document_block,
 )
 from app.interrupt_logic import (
+    CollectionState,
+    Press,
+    build_agui_answers,
     build_interrupt_blocks,
     initial_collection_state,
     parse_button_value,
-    read_form_answer,
+    take_answer,
 )
 from app.stream_logic import (
     CANCELLED,
@@ -138,7 +145,10 @@ def test_a_resuming_run_answers_every_question_in_order():
                     assert each["status"] == "cancelled"
                     assert "payload" not in each
                 else:
-                    assert (each["status"], each["payload"]) == ("resolved", answer)
+                    assert each["status"] == "resolved"
+                    # AG-UI's payload is any JSON value but null.
+                    assert ("payload" in each) == (answer is not None)
+                    assert each.get("payload") == answer
 
 
 def test_a_file_travels_as_the_part_of_its_kind():
@@ -317,7 +327,26 @@ WIDGETS: list[tuple[dict, list | str | None]] = [
         ["a", "b"],
     ),
 ]
+LIMITED: list[dict] = [
+    {"type": "string", "format": "date"},
+    {"type": "string", "format": "date-time"},
+    {"type": "string", "minLength": 2},
+    {"type": "string", "maxLength": 5, "title": "Code"},
+]
 A_FORM: list[dict] = [
+    *LIMITED,
+    *({"type": "object", "properties": {"f": value}} for value in LIMITED),
+    {"type": "number"},
+    {"type": "integer", "minimum": 1, "maximum": 5},
+    {"type": "string", "enum": [f"{n}" for n in range(26)]},
+    {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+    {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    {"type": ["boolean", "null"]},
+    {
+        "type": "object",
+        "properties": {"n": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+        "required": ["n"],
+    },
     {"type": "object", "properties": {"size": {"type": "number"}}},
     {
         "type": "object",
@@ -330,8 +359,11 @@ A_FORM: list[dict] = [
     },
 ]
 UNANSWERABLE: list[dict] = [
-    {"type": "number"},
     {"type": "array"},
+    {"type": "integer", "enum": list(range(26))},
+    {"anyOf": [{"type": "integer", "enum": [1, 2]}, {"type": "null"}]},
+    {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+    {"$ref": "#/$defs/missing"},
     {},
     {"enum": []},
     {"oneOf": []},
@@ -417,7 +449,7 @@ def test_every_choice_is_offered_with_a_label_that_shows():
                 assert "\\u" not in "".join(label for label, _ in shown)
 
 
-def test_a_choice_of_any_length_is_offered_as_itself_or_ends_in_an_error():
+def test_a_choice_of_any_length_is_offered_as_itself():
     asked = {"id": "i-1", "reason": "ask", "message": "Which?"}
     # Slack takes 2,000 characters in a button's value, and Welt needs some.
     for text, count in product(("x", "あ", '"'), (1, 800, 1700, 1795, 1900, 2100)):
@@ -435,10 +467,6 @@ def test_a_choice_of_any_length_is_offered_as_itself_or_ends_in_an_error():
                 (field, [{"env": choice} for choice in choices]),
             ):
                 [question] = _stopped_on({**asked, "responseSchema": schema})
-                if isinstance(question, FinalStreamError):
-                    assert schema is value
-                    assert size > 1700
-                    continue
                 assert isinstance(question, Interrupt)
                 [_, widget, *_] = build_interrupt_blocks([question])
                 if question.form_schema is None:
@@ -448,25 +476,109 @@ def test_a_choice_of_any_length_is_offered_as_itself_or_ends_in_an_error():
                     pressed = [parse_button_value(carried) for carried in values]
                     assert pressed == [("i-1", answer) for answer in answers]
                     continue
-                assert schema is field
                 assert size > 1700
-                action_id = widget["element"]["action_id"]
                 sent = [
-                    read_form_answer(
-                        initial_collection_state([question], agui_thread_id="t"),
-                        interrupt_id="i-1",
-                        press_state={
-                            "values": {
-                                widget["block_id"]: {
-                                    action_id: {"selected_option": option}
-                                }
-                            }
-                        },
-                        time_zone=None,
-                    )
+                    _send(question, {"selected_option": option})
                     for option in widget["element"]["options"]
                 ]
-                assert sent == answers
+                assert sent == [{"payload": answer} for answer in answers]
+
+
+def _send(question: Interrupt, entered: dict) -> dict | None:
+    """
+    What a run is resumed with when the one field of a question's form holds
+    what was entered, but for the question and its status; None when Send says
+    what to fix instead.
+    """
+    state = initial_collection_state([question], agui_thread_id="t")
+    [_, field, _] = build_interrupt_blocks([question])
+    taken = take_answer(
+        Press("welt_interrupt_form_send_0", question.id, None, "form", []),
+        state,
+        user_id="U1",
+        press_state={
+            "values": {field["block_id"]: {field["element"]["action_id"]: entered}}
+        },
+        time_zone="Asia/Tokyo",
+    )
+    if isinstance(taken, list):
+        return None
+    assert isinstance(taken, CollectionState)
+    body = build_run_input(
+        [],
+        thread_id="t",
+        run_id="r",
+        message_id_prefix="m",
+        answers=build_agui_answers(taken),
+    )
+    [sent] = body["resume"]
+    assert (sent.pop("interruptId"), sent.pop("status")) == (question.id, "resolved")
+    return sent
+
+
+# Schemas of one value with what may be entered in the field each is asked
+# with, and the value JSON Schema takes for it, or WRONG when it takes none.
+WRONG = object()
+ENTERED: list[tuple[dict, list[tuple[dict, object]]]] = [
+    (
+        {"type": "integer"},
+        [({"value": "3"}, 3), ({"value": "-3"}, -3), ({"value": "x"}, WRONG)],
+    ),
+    ({"type": "number"}, [({"value": "1.5"}, 1.5), ({"value": "x"}, WRONG)]),
+    (
+        {"type": "integer", "minimum": 1, "maximum": 5},
+        [({"value": f"{n}"}, n if 1 <= n <= 5 else WRONG) for n in (-1, 0, 1, 3, 5, 6)],
+    ),
+    (
+        {"type": "string", "minLength": 2, "maxLength": 4},
+        [
+            ({"value": char * n}, char * n if 2 <= n <= 4 else WRONG)
+            for char, n in product("xあ", (1, 2, 3, 4, 5))
+        ],
+    ),
+    (
+        {"type": "string", "format": "date"},
+        [({"selected_date": "2026-02-28"}, "2026-02-28")],
+    ),
+    (
+        {"type": "string", "format": "date-time"},
+        [({"selected_date_time": 1700000000}, "2023-11-15T07:13:20+09:00")],
+    ),
+]
+
+
+def test_a_value_is_asked_with_a_check_and_sent_in_the_shape_of_its_schema():
+    for value, entries in ENTERED:
+        null = {"type": "null"}
+        for spec, may_be_null in (
+            (value, False),
+            ({"anyOf": [value, null]}, True),
+            ({"anyOf": [null, value], "default": None, "title": "V"}, True),
+            ({**value, "type": [value["type"], "null"]}, True),
+        ):
+            field = {"type": "object", "properties": {"f": spec}}
+            wrapped = {**field, "required": ["f"]}
+            # One that cannot be asked, and may be left out.
+            extra = {"properties": {"args": {"type": "object"}, "f": spec}}
+            for schema in (spec, field, wrapped, {**wrapped, **extra}):
+                asked = {"id": "i-1", "reason": "ask", "message": "?"}
+                [question] = _stopped_on({**asked, "responseSchema": schema})
+                assert isinstance(question, Interrupt)
+                for entered, answer in entries:
+                    sent = _send(question, entered)
+                    if answer is WRONG:
+                        assert sent is None
+                    else:
+                        shaped = answer if schema is spec else {"f": answer}
+                        assert sent == {"payload": shaped}
+                empty = _send(question, {})
+                if may_be_null:
+                    # A null that is the whole answer has no payload.
+                    assert empty == ({} if schema is spec else {"payload": {"f": None}})
+                elif schema is field:
+                    assert empty == {"payload": {}}
+                else:
+                    assert empty is None
 
 
 def test_a_question_without_a_schema_is_its_reason():
@@ -1133,6 +1245,100 @@ def test_a_value_is_asked_with_a_button_for_each_choice():
         assert (asked is None) == (count in (0, 26))
     for schema in ({}, {"type": "number"}, {"type": "array"}, {"oneOf": [{}]}):
         assert _widgets_for_value(schema) is None
+
+
+def test_only_the_limits_a_form_checks_keep_a_string_from_a_text_field():
+    limits: list[dict] = [
+        {"format": "date"},
+        {"format": "date-time"},
+        {"minLength": 0},
+        {"maxLength": 5},
+    ]
+    free: list[dict] = [{}, {"format": "email"}, {"pattern": "^a"}, {"title": "Name"}]
+    for one, other in product((*limits, *free), repeat=2):
+        schema = {"type": "string", **one, **other}
+        # The later of two formats is the schema's.
+        limited = schema.get("format") in ("date", "date-time") or any(
+            key in schema for key in ("minLength", "maxLength")
+        )
+        assert _limits_text(schema) == limited
+        assert _widgets_for_value(schema) == (None if limited else {"input": {}})
+
+
+def test_a_reference_reads_as_what_it_refers_to():
+    # As Pydantic writes an enum, and a model that holds one.
+    size = {"type": "string", "enum": ["S", "L"], "title": "Size"}
+    box = {"type": "object", "properties": {"size": {"$ref": "#/$defs/Size"}}}
+    whole_box = {"type": "object", "properties": {"size": size}}
+    definitions = {"Size": size, "Box": box}
+    for name, whole in (("Size", size), ("Box", whole_box)):
+        reference = {"$ref": f"#/$defs/{name}"}
+        for wrap in (
+            lambda each: each,
+            lambda each: {**each, "default": None},
+            lambda each: {"type": "object", "properties": {"a": each, "b": each}},
+            lambda each: {"anyOf": [each, {"type": "null"}], "default": "S"},
+            lambda each: {"type": "array", "items": each},
+        ):
+            schema = {**wrap(reference), "$defs": definitions}
+            before = deepcopy(schema)
+            assert _inline_definitions(schema) == wrap(whole)
+            assert schema == before
+    # Without definitions, a schema is as it came.
+    for schema in (*(each for each, _ in WIDGETS), *A_FORM, *UNANSWERABLE):
+        assert _inline_definitions(schema) == schema
+    # One that never ends is left where it starts again.
+    node = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}
+    endless = {"$ref": "#/$defs/Node", "$defs": {"Node": node}}
+    assert _inline_definitions(endless) == node
+
+
+def test_a_reference_is_asked_as_what_it_refers_to():
+    size = {"type": "string", "enum": ["S", "L"]}
+    reference = {"$ref": "#/$defs/Size"}
+    for spec, plain in (
+        (reference, size),
+        ({"anyOf": [reference, {"type": "null"}]}, {"anyOf": [size, {"type": "null"}]}),
+    ):
+        for wrap in (
+            lambda each: each,
+            lambda each: {"type": "object", "properties": {"f": each}},
+        ):
+            asked = {"id": "i-1", "reason": "ask", "message": "?"}
+            schema = {**wrap(spec), "$defs": {"Size": size}}
+            given = _stopped_on({**asked, "responseSchema": schema})
+            assert given == _stopped_on({**asked, "responseSchema": wrap(plain)})
+            assert isinstance(given[0], Interrupt)
+
+
+def test_a_form_asks_all_it_can_or_the_one_field_that_is_needed():
+    number, text, args = {"type": "number"}, {"type": "string"}, {"type": "object"}
+    for needed, other in product((number, text, args), repeat=2):
+        for required in (["n"], ["n", "o"], []):
+            properties = {"n": needed, "o": other}
+            schema = {"type": "object", "properties": properties, "required": required}
+            chosen = _choose_form_schema(schema)
+            if args not in (needed, other):
+                assert chosen == schema
+            elif required == ["n"] and needed is not args:
+                assert chosen == {**schema, "properties": {"n": needed}}
+            else:
+                assert isinstance(chosen, str)
+
+
+def test_the_only_field_is_the_one_required_or_the_one_there_is():
+    names = ("a", "b", "c")
+    for size in range(4):
+        properties = {name: {"type": "string"} for name in names[:size]}
+        for count in range(3):
+            for required in permutations((*names, "z"), count):
+                schema = {"type": "object", "properties": properties}
+                if required:
+                    schema["required"] = list(required)
+                taken = required or tuple(properties)
+                only = taken[0] if len(taken) == 1 else None
+                expected = only if only in properties else None
+                assert _find_only_field(schema) == expected
 
 
 def test_options_fit_when_every_one_of_them_does():

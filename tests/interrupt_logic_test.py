@@ -25,6 +25,7 @@ from app.interrupt_logic import (
     _are_labels_alike,
     _as_json,
     _asked_form,
+    _checks_choices,
     _clip,
     _collection_metadata,
     _escape_mrkdwn,
@@ -42,11 +43,13 @@ from app.interrupt_logic import (
     _parsed_answers,
     _receipt_label,
     _widget_group,
+    _without_null,
     add_overflow_notice,
     append_context_notice,
     build_agui_answers,
     build_collection_metadata,
     build_fallback_text,
+    build_form_payload,
     build_interrupt_blocks,
     derive_interrupt_prompt,
     fits_button,
@@ -64,6 +67,7 @@ from app.interrupt_logic import (
     parse_action_answer,
     parse_button_value,
     parse_collection_state,
+    parse_form_schema,
     read_asked_message,
     read_form_answer,
     read_press,
@@ -835,6 +839,10 @@ def test_the_agent_gets_each_answer_as_its_question_takes_it():
                 each: field
                 for each, (_, field, _) in zip(IDS, answers, strict=False)
                 if field is not None
+            },
+            agui_forms={
+                each: {"type": "object", "properties": {"approved": {}}}
+                for each in IDS[:2]
             },
         )
         sent = build_agui_answers(state)
@@ -1818,8 +1826,129 @@ def test_a_schema_is_a_form_when_slack_can_show_it():
         form = _form(schema)
         assert form is not None
         assert [each.name for each in form.fields] == names
-    for schema in ({"type": "object"}, {}, {"type": "array"}, None, "form"):
+    for schema in ({"type": "object"}, {}, {"type": "array"}, None):
         assert _form(schema) is None
+
+
+# Schemas of one value, and the field a form asks each with.
+VALUE_SCHEMAS: list[tuple[dict, str]] = [
+    ({"type": "string"}, "text"),
+    ({"type": "string", "maxLength": 5}, "text"),
+    ({"type": "string", "format": "date"}, "date"),
+    ({"type": "string", "enum": ["S", "L"]}, "choice"),
+    ({"type": "integer", "minimum": 1}, "integer"),
+    ({"type": "number"}, "number"),
+    ({"type": "boolean"}, "boolean"),
+    ({"type": "array", "items": {"enum": ["a", "b"]}}, "choices"),
+]
+# Schemas whose choices a form's field would not hold the answer to.
+LOOSE_CHOICES: list[dict] = [
+    {"type": "integer", "enum": [1, 2]},
+    {"type": "number", "const": 1.5},
+    {"enum": [1, "a"]},
+]
+
+
+def _nullable(schema: dict) -> list[dict]:
+    """The ways to write the schema of a value that may be null."""
+    null = {"type": "null"}
+    ways = [{"anyOf": [schema, null]}, {"anyOf": [null, schema]}]
+    if "enum" not in schema and "const" not in schema:
+        kind = schema["type"]
+        ways += [{**schema, "type": [kind, "null"]}, {**schema, "type": ["null", kind]}]
+    return ways
+
+
+def test_a_form_requires_a_value_unless_it_may_be_null():
+    for (schema, kind), title in product(VALUE_SCHEMAS, (None, "Size")):
+        named = {} if title is None else {"title": title}
+        for spec, required in (
+            ({**schema, **named}, True),
+            *(({**way, **named}, False) for way in _nullable(schema)),
+        ):
+            before = deepcopy(spec)
+            alone = parse_form_schema(spec)
+            assert not isinstance(alone, str)
+            [field] = alone.fields
+            assert (field.kind, field.required) == (kind, required)
+            assert field.title == (title or "Answer")
+            for listed in ([], ["f"], ["f", "other"]):
+                among = {
+                    "type": "object",
+                    "properties": {"other": {"type": "string"}, "f": spec},
+                    "required": listed,
+                }
+                form = parse_form_schema(among)
+                assert not isinstance(form, str)
+                [other, field] = form.fields
+                assert other.required == ("other" in listed)
+                assert (field.name, field.kind) == ("f", kind)
+                assert field.required == (required and "f" in listed)
+            assert spec == before
+    for schema in LOOSE_CHOICES:
+        for spec in (schema, *_nullable(schema)):
+            assert isinstance(parse_form_schema(spec), str)
+
+
+def test_a_value_that_may_be_null_is_read_as_what_else_it_may_be():
+    notes = {"title": "Size", "default": None}
+    for schema, _ in VALUE_SCHEMAS:
+        assert _without_null(schema) is None
+        for way in _nullable(schema):
+            assert _without_null(way) == schema
+            # What is said beside the types is said of the value.
+            assert _without_null({**way, **notes}) == {**schema, **notes}
+    for schema in LOOSE_CHOICES:
+        assert all(_without_null(way) is None for way in _nullable(schema))
+    text, number = {"type": "string"}, {"type": "number"}
+    for several in (
+        {"anyOf": [text, number]},
+        {"anyOf": [text, number, {"type": "null"}]},
+        {"anyOf": [text]},
+        {"type": ["string", "number"]},
+        {"type": ["string", "number", "null"]},
+        {},
+    ):
+        assert _without_null(several) is None
+
+
+def test_only_the_choices_of_a_string_are_checked_by_a_form():
+    assert all(_checks_choices(schema) for schema, _ in VALUE_SCHEMAS)
+    assert not any(_checks_choices(schema) for schema in LOOSE_CHOICES)
+
+
+def test_a_payload_has_null_for_each_field_left_empty_that_may_be_null():
+    fields = {"a": 1, "b": "x", "c": False}
+    for filled in product((False, True), repeat=3):
+        for nullable in product((False, True), repeat=3):
+            schema = {
+                "type": "object",
+                "properties": {
+                    name: {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                    if may
+                    else {"type": "string"}
+                    for name, may in zip(fields, nullable, strict=True)
+                },
+            }
+            given = {
+                name: value
+                for (name, value), yes in zip(fields.items(), filled, strict=True)
+                if yes
+            }
+            before = deepcopy(given)
+            payload = build_form_payload(schema, given)
+            assert given == before
+            assert payload == {
+                name: value if yes else None
+                for (name, value), yes, may in zip(
+                    fields.items(), filled, nullable, strict=True
+                )
+                if yes or may
+            }
+    # A value that is not an object is sent as itself.
+    for value in fields.values():
+        assert build_form_payload({"type": "integer"}, {"Answer": value}) is value
+    assert build_form_payload({"type": ["integer", "null"]}, {}) is None
 
 
 def test_each_question_has_a_form_id_of_its_own():
