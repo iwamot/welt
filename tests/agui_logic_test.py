@@ -29,6 +29,7 @@ from app.agui_logic import (
     _build_message,
     _build_part,
     _ends_text,
+    _fit_buttons,
     _is_image_block,
     _is_text_block,
     _is_video_block,
@@ -56,7 +57,12 @@ from app.converse_logic import (
     build_video_block,
     is_document_block,
 )
-from app.interrupt_logic import build_interrupt_blocks
+from app.interrupt_logic import (
+    build_interrupt_blocks,
+    initial_collection_state,
+    parse_button_value,
+    read_form_answer,
+)
 from app.stream_logic import (
     CANCELLED,
     FinalStreamError,
@@ -409,6 +415,58 @@ def test_every_choice_is_offered_with_a_label_that_shows():
                 ]
                 assert all(label.strip() for label, _ in shown)
                 assert "\\u" not in "".join(label for label, _ in shown)
+
+
+def test_a_choice_of_any_length_is_offered_as_itself_or_ends_in_an_error():
+    asked = {"id": "i-1", "reason": "ask", "message": "Which?"}
+    # Slack takes 2,000 characters in a button's value, and Welt needs some.
+    for text, count in product(("x", "あ", '"'), (1, 800, 1700, 1795, 1900, 2100)):
+        long = text * count
+        size = len(json.dumps(long, ensure_ascii=False))
+        titled = [{"const": "b"}, {"const": long, "title": "L"}]
+        for choices, named in (
+            ([long, "b"], {"enum": [long, "b"]}),
+            (["b", long], {"oneOf": titled}),
+        ):
+            value = {"type": "string", **named}
+            field = {"type": "object", "properties": {"env": value}}
+            for schema, answers in (
+                (value, choices),
+                (field, [{"env": choice} for choice in choices]),
+            ):
+                [question] = _stopped_on({**asked, "responseSchema": schema})
+                if isinstance(question, FinalStreamError):
+                    assert schema is value
+                    assert size > 1700
+                    continue
+                assert isinstance(question, Interrupt)
+                [_, widget, *_] = build_interrupt_blocks([question])
+                if question.form_schema is None:
+                    assert size <= 2000
+                    values = [button["value"] for button in widget["elements"]]
+                    assert all(len(carried) <= 2000 for carried in values)
+                    pressed = [parse_button_value(carried) for carried in values]
+                    assert pressed == [("i-1", answer) for answer in answers]
+                    continue
+                assert schema is field
+                assert size > 1700
+                action_id = widget["element"]["action_id"]
+                sent = [
+                    read_form_answer(
+                        initial_collection_state([question], agui_thread_id="t"),
+                        interrupt_id="i-1",
+                        press_state={
+                            "values": {
+                                widget["block_id"]: {
+                                    action_id: {"selected_option": option}
+                                }
+                            }
+                        },
+                        time_zone=None,
+                    )
+                    for option in widget["element"]["options"]
+                ]
+                assert sent == answers
 
 
 def test_a_question_without_a_schema_is_its_reason():
@@ -1041,6 +1099,13 @@ def test_a_value_is_asked_with_a_button_for_each_choice():
         assert (asked is None) == (count in (0, 26))
     for schema in ({}, {"type": "number"}, {"type": "array"}, {"oneOf": [{}]}):
         assert _widgets_for_value(schema) is None
+
+
+def test_options_fit_when_every_one_of_them_does():
+    short, long = {"value": "x", "label": "X"}, {"value": "x" * 2000, "label": "X"}
+    for size in range(4):
+        for options in product((short, long), repeat=size):
+            assert _fit_buttons(options) == (long not in options)
 
 
 def test_a_field_is_asked_as_its_value_is_and_answers_as_the_object():

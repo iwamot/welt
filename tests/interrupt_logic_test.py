@@ -21,6 +21,7 @@ from app.interrupt_logic import (
     InterruptOption,
     InterruptPrompt,
     Press,
+    _as_json,
     _asked_form,
     _clip,
     _collection_metadata,
@@ -44,6 +45,7 @@ from app.interrupt_logic import (
     build_fallback_text,
     build_interrupt_blocks,
     derive_interrupt_prompt,
+    fits_button,
     fits_metadata,
     form_needs_time_zone,
     has_room_for_answers,
@@ -1597,6 +1599,37 @@ def test_options_are_read_in_order_or_not_at_all():
                 assert _parse_options([*one, *broken, *two]) is None
     for broken in (*BROKEN["options"], None, {}):
         assert _parse_options(broken) is None
+
+
+def test_json_is_written_compactly_and_reads_back():
+    for value in (None, True, 1.5, "", "日本", 'a "b"\n', [1, "あ"], {"k": {"v": []}}):
+        written = _as_json(value)
+        assert json.dumps(json.loads(written)) == json.dumps(value)
+        assert "\\u" not in written
+        assert not {", ", ": "} & {written[at : at + 2] for at in range(len(written))}
+
+
+def test_a_value_fits_a_button_while_its_json_is_within_1800_characters():
+    # A quote and a backslash take two characters each in JSON.
+    for text, cost in (("x", 1), ("あ", 1), ('"', 2), ("\\", 2)):
+        for wrap, around in (
+            (lambda choice: choice, len('""')),
+            (lambda choice: {"env": choice}, len('{"env":""}')),
+        ):
+            for spent in (1798, 1800, 1802):
+                value = wrap(text * ((spent - around) // cost))
+                assert fits_button(value) == (spent <= 1800)
+                if not fits_button(value):
+                    continue
+                # Slack takes 2,000, the interrupt's id included.
+                reason = {"message": "Which?", "options": [{"value": value}]}
+                asked = Interrupt(id="i" * 128, name="ask", reason=reason)
+                [_, buttons] = build_interrupt_blocks([asked])
+                [button] = buttons["elements"]
+                assert len(button["value"]) <= 2000
+                assert parse_button_value(button["value"]) == (asked.id, value)
+    for value in (None, True, 0, "", [], {}):
+        assert fits_button(value)
 
 
 def test_a_text_field_takes_the_looks_it_is_given():

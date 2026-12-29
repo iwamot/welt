@@ -37,7 +37,7 @@ from app.converse_logic import (
     VideoBlock,
     is_document_block,
 )
-from app.interrupt_logic import MAX_OPTIONS
+from app.interrupt_logic import MAX_OPTIONS, fits_button
 from app.stream_logic import (
     Cancelled,
     FinalStreamError,
@@ -588,11 +588,14 @@ def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
     Returns:
         tuple[dict, str | None] | None: The widget keys of Welt's reason
             contract, and the field a typed answer goes into; None for a
-            schema that asks for more than one press or one text.
+            schema that asks for more than one press or one text, or offers
+            a choice too long for a button to carry.
     """
     if schema.get("type") != "object":
         widgets = _widgets_for_value(schema)
-        return None if widgets is None else (widgets, None)
+        if widgets is None or not _fit_buttons(widgets.get("options", ())):
+            return None
+        return widgets, None
     properties = schema.get("properties") or {}
     # The fields that are not required, such as an approval's edited
     # arguments, are left out.
@@ -608,7 +611,12 @@ def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
     options = [
         {**option, "value": {name: option["value"]}} for option in widgets["options"]
     ]
-    return {"options": options}, None
+    return ({"options": options}, None) if _fit_buttons(options) else None
+
+
+def _fit_buttons(options: Sequence[dict]) -> bool:
+    """Tell whether every option's answer fits the button it is pressed on."""
+    return all(fits_button(option["value"]) for option in options)
 
 
 def _widgets_for_value(schema: dict) -> dict | None:
