@@ -12,7 +12,7 @@ workflows:
     '.github/workflows/release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
-        - 'iwamot/actions@75ce6095856a3db0068d78e93a745bff6a32d6dc'
+        - 'iwamot/actions@2e725fb00c43377ac20138d283ca34b63683afec'
         - 'jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7'
         - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/renovate.yml': []
@@ -63,9 +63,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'iwamot/actions@75ce6095856a3db0068d78e93a745bff6a32d6dc':
-        ref: 'v2.21.2'
-        commit: 'sha1-75ce6095856a3db0068d78e93a745bff6a32d6dc'
+    'iwamot/actions@2e725fb00c43377ac20138d283ca34b63683afec':
+        ref: 'v2.21.4'
+        commit: 'sha1-2e725fb00c43377ac20138d283ca34b63683afec'
         owner_id: 16149
         repo_id: 1215968540
         uses:
