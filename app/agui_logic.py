@@ -17,7 +17,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TypeGuard
+from typing import TypeGuard, assert_never
 
 from cobito import (
     CONVERSE_FORMATS,
@@ -36,8 +36,11 @@ from app.converse_logic import (
     VideoBlock,
     is_document_block,
 )
-from app.interrupt_logic import MAX_OPTIONS, fits_button, parse_form_schema
+from app.form_logic import QuestionForm, read_question_form
+from app.interrupt_logic import MAX_OPTIONS, fits_button
+from app.json_logic import entries_in, fields_in, read_json, text_in
 from app.stream_logic import (
+    AguiMessage,
     Cancelled,
     FinalStreamError,
     HeldMessages,
@@ -45,6 +48,8 @@ from app.stream_logic import (
     RenderEvent,
     RunStopped,
     StreamError,
+    ToolCall,
+    is_message,
     parse_file_output,
 )
 
@@ -90,7 +95,7 @@ def build_run_input(
     thread_id: str,
     run_id: str,
     message_id_prefix: str,
-    held: Sequence[dict] = (),
+    held: Sequence[AguiMessage] = (),
     answers: Mapping[str, object] | None = None,
 ) -> dict:
     """
@@ -102,7 +107,7 @@ def build_run_input(
         run_id (str): An ID unique to this run.
         message_id_prefix (str): What the messages' IDs start with. AG-UI
             requires one per message; Converse messages carry none.
-        held (Sequence[dict]): The messages held from the run being resumed
+        held (Sequence[AguiMessage]): The messages held from the run being resumed
             (`HeldMessages`), which go after the conversation.
         answers (Mapping[str, object] | None): The answers to the open
             questions by interrupt ID, for a run that resumes; `CANCELLED`
@@ -179,11 +184,26 @@ def _build_part(block: ContentBlock) -> dict:
 
 
 def _build_media_part(kind: str, file_format: str, source: FileSource) -> dict:
-    _, mime_types = CONVERSE_FORMATS[file_format]
     return {
         "type": kind,
-        "source": {"type": "data", "value": source["bytes"], "mimeType": mime_types[0]},
+        "source": {
+            "type": "data",
+            "value": source["bytes"],
+            "mimeType": _mime_type(file_format),
+        },
     }
+
+
+def _mime_type(file_format: str) -> str:
+    """Give the MIME type of a Converse format, the general one for any other."""
+    _, mime_types = CONVERSE_FORMATS.get(file_format, (None, ()))
+    return next(iter(mime_types), "application/octet-stream")
+
+
+# How far into a schema its references are replaced, counting each reference
+# too. A field's choices may be this deep: a reference to an object, in whose
+# `properties` a field refers to an `anyOf` of what refers to them.
+_INLINED_LEVELS = 9
 
 
 @dataclass(frozen=True)
@@ -203,7 +223,7 @@ class RunState:
     # The IDs of all the messages the run was sent, which are not its reply.
     sent_ids: frozenset[str] = frozenset()
     # The conversation, as the last snapshot showed it.
-    conversation: tuple[dict, ...] = ()
+    conversation: tuple[AguiMessage, ...] = ()
     # The reply's text so far.
     streamed: str = ""
     # The text message being streamed, and whether it has ended. None when a
@@ -212,6 +232,99 @@ class RunState:
     text_closed: bool = False
     # Whether the run said it ended.
     ended: bool = False
+
+
+@dataclass(frozen=True)
+class Run:
+    """A run to ask an agent for."""
+
+    # The `RunAgentInput`.
+    body: dict
+    # What is known of it before its first event.
+    state: RunState
+
+
+def run_payload(run: Run) -> bytes:
+    """
+    Write a run as the body of the request that asks for it.
+
+    Args:
+        run (Run): The run.
+
+    Returns:
+        bytes: Its `RunAgentInput`, as JSON.
+    """
+    return json.dumps(run.body).encode()
+
+
+def build_run(
+    messages: Sequence[Message], *, thread_id: str, run_id: str, last_is_posted: bool
+) -> Run:
+    """
+    Build the run of a conversation's turn.
+
+    Args:
+        messages (Sequence[Message]): The conversation, Converse-shaped.
+        thread_id (str): The AG-UI thread to run on (`build_thread_id`).
+        run_id (str): An ID unique to this run.
+        last_is_posted (bool): Whether the last message is in the thread, as
+            a queued request is not when its opening says something else.
+
+    Returns:
+        Run: The run.
+    """
+    body = build_run_input(
+        messages, thread_id=thread_id, run_id=run_id, message_id_prefix=thread_id
+    )
+    ids = [message["id"] for message in body["messages"]]
+    return Run(
+        body,
+        RunState(
+            known_ids=frozenset(ids if last_is_posted else ids[:-1]),
+            sent_ids=frozenset(ids),
+        ),
+    )
+
+
+def build_resumed_run(
+    messages: Sequence[Message],
+    *,
+    held: Sequence[AguiMessage],
+    answers: Mapping[str, object],
+    thread_id: str,
+    run_id: str,
+) -> Run:
+    """
+    Build the run that goes on with one that stopped on questions.
+
+    AG-UI resumes with a new run on the same thread, which carries the
+    conversation as any run does. One that stops again shows what was held
+    before as well, and it is held again with the rest.
+
+    Args:
+        messages (Sequence[Message]): The conversation the stopped run was
+            given.
+        held (Sequence[AguiMessage]): The messages held from that run.
+        answers (Mapping[str, object]): The answer per interrupt ID.
+        thread_id (str): The AG-UI thread the questions were asked on.
+        run_id (str): An ID unique to this run.
+
+    Returns:
+        Run: The run.
+    """
+    body = build_run_input(
+        messages,
+        thread_id=thread_id,
+        run_id=run_id,
+        message_id_prefix=thread_id,
+        held=held,
+        answers=answers,
+    )
+    ids = [message["id"] for message in body["messages"]]
+    return Run(
+        body,
+        RunState(known_ids=frozenset(ids[: len(messages)]), sent_ids=frozenset(ids)),
+    )
 
 
 def read_event(state: RunState, event: dict) -> tuple[RunState, list[RenderEvent]]:
@@ -232,7 +345,9 @@ def read_event(state: RunState, event: dict) -> tuple[RunState, list[RenderEvent
     kind = event.get("type")
     if kind == "MESSAGES_SNAPSHOT":
         shown = tuple(
-            message for message in event["messages"] if message["role"] in _HELD_ROLES
+            message
+            for message in entries_in(event, "messages")
+            if is_message(message) and message["role"] in _HELD_ROLES
         )
         state = replace(state, conversation=shown)
     if _ends_text(state, event):
@@ -244,7 +359,7 @@ def read_event(state: RunState, event: dict) -> tuple[RunState, list[RenderEvent
     }
     rendered: list[RenderEvent] = []
     for each in parse_agui_event(event, calls):
-        state, spaced = _with_gap(state, each, event.get("messageId"))
+        state, spaced = _with_gap(state, each, text_in(event, "messageId"))
         rendered.append(spaced)
     if kind in ("RUN_FINISHED", "RUN_ERROR"):
         state = replace(state, ended=True)
@@ -300,7 +415,7 @@ def _ends_text(state: RunState, event: dict) -> bool:
     return (
         event.get("type") == "TEXT_MESSAGE_CHUNK"
         and bool(state.text_id)
-        and event.get("messageId", state.text_id) != state.text_id
+        and (text_in(event, "messageId") or state.text_id) != state.text_id
     )
 
 
@@ -332,7 +447,7 @@ def _unstreamed_reply(state: RunState) -> str | None:
     if not state.conversation:
         return None
     last = state.conversation[-1]
-    text = last.get("content")
+    text = text_in(last, "content")
     if last["role"] != "assistant" or last["id"] in state.sent_ids or not text:
         return None
     # The IDs a message is streamed and shown under can differ.
@@ -340,7 +455,7 @@ def _unstreamed_reply(state: RunState) -> str | None:
 
 
 def parse_agui_event(
-    event: dict, calls: Mapping[str, dict] = MappingProxyType({})
+    event: dict, calls: Mapping[str, ToolCall] = MappingProxyType({})
 ) -> list[RenderEvent]:
     """
     Classify one AG-UI event into render events.
@@ -350,7 +465,7 @@ def parse_agui_event(
 
     Args:
         event (dict): One decoded event of the run.
-        calls (Mapping[str, dict]): The conversation's tool calls by ID, for
+        calls (Mapping[str, ToolCall]): The conversation's tool calls by ID, for
             a question to say which one it is about.
 
     Returns:
@@ -366,45 +481,85 @@ def parse_agui_event(
             # gives the reply.
             return []
         case "TEXT_MESSAGE_CONTENT" | "TEXT_MESSAGE_CHUNK":
-            delta = event.get("delta")
+            delta = text_in(event, "delta")
             return [TextDelta(text=delta)] if delta else []
         case "REASONING_START":
             # Only that the model thinks shows: the reasoning may repeat the
             # system prompt, and some models send none of it.
-            return [Thinking(thinking_id=event.get("messageId"))]
+            return [Thinking(thinking_id=text_in(event, "messageId"))]
         case "TOOL_CALL_START":
-            return [
-                ToolUse(name=event["toolCallName"], tool_use_id=event["toolCallId"])
-            ]
+            return _tool_use(event)
         case "TOOL_CALL_CHUNK":
             # Only the chunk that opens a call names the tool.
-            name = event.get("toolCallName")
-            return (
-                [ToolUse(name=name, tool_use_id=event.get("toolCallId"))]
-                if name
-                else []
-            )
+            return _tool_use(event)
         case "TOOL_CALL_RESULT":
             # AG-UI's result says nothing about whether the tool failed.
-            return [ToolResult(tool_use_id=event["toolCallId"], error=False)]
+            return [ToolResult(tool_use_id=text_in(event, "toolCallId"), error=False)]
         case "CUSTOM" if event.get("name") == FILE_EVENT_NAME:
-            value = event.get("value")
-            file = parse_file_output(value) if isinstance(value, dict) else None
+            file = parse_file_output(fields_in(event, "value"))
             return [file] if file is not None else []
         case "RUN_FINISHED":
-            outcome = event.get("outcome") or {}
-            if outcome.get("type") == "cancelled":
-                return [RunStopped("the run was cancelled")]
-            if outcome.get("type") != "interrupt":
-                return []
-            return [_parse_interrupt(each, calls) for each in outcome["interrupts"]]
+            return _read_outcome(fields_in(event, "outcome"), calls)
         case "RUN_ERROR":
-            return [StreamError(message=event.get("message") or "unknown error")]
-    return []
+            return [StreamError(message=text_in(event, "message") or "unknown error")]
+        case _:
+            return []
+
+
+def _tool_use(event: dict) -> list[RenderEvent]:
+    """Read the tool an event says is called, if it names one."""
+    name = text_in(event, "toolCallName")
+    return (
+        [ToolUse(name=name, tool_use_id=text_in(event, "toolCallId"))] if name else []
+    )
+
+
+def _read_outcome(outcome: dict, calls: Mapping[str, ToolCall]) -> list[RenderEvent]:
+    """Read what a run finished with: nothing to render, unless it stopped."""
+    match outcome.get("type"):
+        case "cancelled":
+            return [RunStopped("the run was cancelled")]
+        case "interrupt":
+            questions = outcome.get("interrupts")
+            if not isinstance(questions, list):
+                return [FinalStreamError("the agent stopped without its questions")]
+            return [_parse_interrupt(each, calls) for each in questions]
+        case _:
+            return []
+
+
+@dataclass(frozen=True)
+class _AskedInterrupt:
+    """One entry of an outcome's `interrupts`, as far as Welt reads it."""
+
+    id: str
+    # What the question is about, which is also its last resort for words.
+    reason: str
+    message: str | None
+    # The conversation's call that the question is about.
+    tool_call_id: str | None
+    metadata: dict
+    # The `responseSchema`, whatever the agent gave; None for none.
+    schema: object
+
+
+def _read_interrupt(interrupt: object) -> _AskedInterrupt | None:
+    """Read one entry of an outcome's `interrupts`, None for what is none."""
+    interrupt_id, reason = text_in(interrupt, "id"), text_in(interrupt, "reason")
+    if not isinstance(interrupt, dict) or not interrupt_id or reason is None:
+        return None
+    return _AskedInterrupt(
+        id=interrupt_id,
+        reason=reason,
+        message=text_in(interrupt, "message"),
+        tool_call_id=text_in(interrupt, "toolCallId"),
+        metadata=fields_in(interrupt, "metadata"),
+        schema=interrupt.get("responseSchema"),
+    )
 
 
 def _parse_interrupt(
-    interrupt: dict, calls: Mapping[str, dict]
+    interrupt: object, calls: Mapping[str, ToolCall]
 ) -> Interrupt | StreamError:
     """
     Turn an AG-UI interrupt into a question Welt renders.
@@ -421,97 +576,150 @@ def _parse_interrupt(
     `metadata.reason`.
 
     Args:
-        interrupt (dict): One entry of the outcome's `interrupts`.
-        calls (Mapping[str, dict]): The conversation's tool calls by ID.
+        interrupt (object): One entry of the outcome's `interrupts`.
+        calls (Mapping[str, ToolCall]): The conversation's tool calls by ID.
 
     Returns:
-        Interrupt | StreamError: The question, or an error when neither the
-            widgets nor a form can produce the answer it asks for. Asking it
-            anyway would resume the agent with an answer it did not ask for.
+        Interrupt | StreamError: The question, or an error when it cannot be
+            read, or neither the widgets nor a form can produce the answer it
+            asks for. Asking it anyway would resume the agent with an answer
+            it did not ask for.
     """
-    interrupt_id = interrupt["id"]
-    name = interrupt["reason"]
-    message = _word_question(interrupt, calls)
-    schema = interrupt.get("responseSchema")
-    if schema is None:
-        metadata = interrupt.get("metadata") or {}
+    asked = _read_interrupt(interrupt)
+    if asked is None:
+        return FinalStreamError("the agent asked a question Welt cannot read")
+    message = _word_question(asked, calls)
+    if asked.schema is None:
         return Interrupt(
-            id=interrupt_id, name=name, reason=metadata.get("reason", message)
+            id=asked.id,
+            name=asked.reason,
+            reason=asked.metadata.get("reason", message),
         )
-    asked = _inline_definitions(schema)
-    chosen = _widgets_for_schema(asked)
-    if chosen is None:
-        # What one press or one text cannot answer is asked as a form.
-        form_schema = _choose_form_schema(asked)
-        if isinstance(form_schema, str):
+    widgets = _choose_widgets(asked.schema)
+    match widgets:
+        case str():
             return FinalStreamError(
                 message=(
                     f"the agent asked for an answer Welt cannot collect, "
-                    f"since {form_schema} ({schema})"
+                    f"since {widgets} ({asked.schema})"
                 )
             )
-        return Interrupt(
-            id=interrupt_id,
-            name=name,
-            reason={"message": message},
-            form_schema=form_schema,
-        )
-    widgets, answer_field = chosen
-    return Interrupt(
-        id=interrupt_id,
-        name=name,
-        reason={"message": message, **widgets},
-        answer_field=answer_field,
-    )
+        case QuestionForm():
+            return Interrupt(
+                id=asked.id,
+                name=asked.reason,
+                reason={"message": message},
+                form=widgets,
+            )
+        case _Widgets():
+            return Interrupt(
+                id=asked.id,
+                name=asked.reason,
+                reason={"message": message, **widgets.reason},
+                answer_field=widgets.answer_field,
+            )
+        case _:
+            assert_never(widgets)
 
 
-def _word_question(interrupt: dict, calls: Mapping[str, dict]) -> str:
+@dataclass(frozen=True)
+class _Widgets:
+    """The widgets that one press or one text answers a question with."""
+
+    # The widget keys of Welt's reason contract.
+    reason: dict
+    # The field a typed answer goes into, for a schema that asks for an object.
+    answer_field: str | None = None
+
+
+def _choose_widgets(schema: object) -> _Widgets | QuestionForm | str:
     """
-    Word a question so that it says what it is about.
+    Choose what a question is answered with, by the schema of its answer.
+
+    Args:
+        schema (object): The interrupt's `responseSchema`.
+
+    Returns:
+        _Widgets | QuestionForm | str: The widgets; the form, for what one
+            press or one text cannot answer; or why neither can be asked, to
+            follow "since".
+    """
+    if not isinstance(schema, dict):
+        return "it is not a schema"
+    inlined = _inline_definitions(schema)
+    return _widgets_for_schema(inlined) or _choose_form(inlined)
+
+
+@dataclass(frozen=True)
+class _CallToApprove:
+    """The tool call an approval is about."""
+
+    name: str
+    # The JSON text of the arguments.
+    arguments: str
+
+
+def _call_to_approve(
+    asked: _AskedInterrupt, calls: Mapping[str, ToolCall]
+) -> _CallToApprove | None:
+    """
+    Find the tool call a question is about.
 
     An approval is about a tool call, and AG-UI sends the two apart: the
     call in the conversation, and the question naming it by `toolCallId`.
-    Integrations that ask for approval by themselves word no more than the
-    tool's name, so the call's arguments are shown under it.
 
     @ag-ui/mastra holds the call back and sends no message for a tool marked
     `requireApproval`, as of 2.1.0, but says in the metadata which call it
     is; that case can go once it sends them. ag-ui-adk asks through a call
     of ADK's own, `adk_request_confirmation`, whose arguments are its
-    bookkeeping, and gives the call it asks about in `metadata.adk`. Any
-    other question without a message shows its metadata as it came.
+    bookkeeping, and gives the call it asks about in `metadata.adk`.
 
     Args:
-        interrupt (dict): One entry of the outcome's `interrupts`.
-        calls (Mapping[str, dict]): The conversation's tool calls by ID.
+        asked (_AskedInterrupt): The question.
+        calls (Mapping[str, ToolCall]): The conversation's tool calls by ID.
+
+    Returns:
+        _CallToApprove | None: The call, or None when the question names none.
+    """
+    original = fields_in(fields_in(asked.metadata, "adk"), "originalFunctionCall")
+    name = text_in(original, "name")
+    if name is not None:
+        return _CallToApprove(name, json.dumps(original.get("args")))
+    call = calls.get(asked.tool_call_id or "")
+    if call is not None:
+        function = call["function"]
+        return _CallToApprove(function["name"], function["arguments"])
+    held_back = fields_in(asked.metadata, "mastra")
+    name = text_in(held_back, "toolName")
+    if held_back.get("type") == "mastra_tool_approval" and name is not None:
+        return _CallToApprove(name, json.dumps(held_back.get("args")))
+    return None
+
+
+def _word_question(asked: _AskedInterrupt, calls: Mapping[str, ToolCall]) -> str:
+    """
+    Word a question so that it says what it is about.
+
+    Integrations that ask for approval by themselves word no more than the
+    tool's name, so the call's arguments are shown under it. A question about
+    no call and without a message shows its metadata as it came.
+
+    Args:
+        asked (_AskedInterrupt): The question.
+        calls (Mapping[str, ToolCall]): The conversation's tool calls by ID.
 
     Returns:
         str: The question, as Markdown.
     """
-    message = interrupt.get("message")
-    metadata = interrupt.get("metadata") or {}
-    asked_about = (metadata.get("adk") or {}).get("originalFunctionCall")
-    if asked_about is not None:
-        return _with_arguments(
-            message or f"Approve call to {asked_about['name']}?",
-            json.dumps(asked_about.get("args")),
-        )
-    call = calls.get(interrupt.get("toolCallId") or "")
+    call = _call_to_approve(asked, calls)
     if call is not None:
-        function = call["function"]
         return _with_arguments(
-            message or f"Approve call to {function['name']}?", function["arguments"]
+            asked.message or f"Approve call to {call.name}?", call.arguments
         )
-    held_back = metadata.get("mastra") or {}
-    if held_back.get("type") == "mastra_tool_approval":
-        return _with_arguments(
-            message or f"Approve call to {held_back['toolName']}?",
-            json.dumps(held_back.get("args")),
-        )
-    if message or not metadata:
-        return message or interrupt["reason"]
-    details = json.dumps(metadata, ensure_ascii=False, indent=2)
-    return f"{interrupt['reason']}\n{_as_code(details)}"
+    if asked.message or not asked.metadata:
+        return asked.message or asked.reason
+    details = json.dumps(asked.metadata, ensure_ascii=False, indent=2)
+    return f"{asked.reason}\n{_as_code(details)}"
 
 
 def _with_arguments(question: str, arguments: str) -> str:
@@ -529,11 +737,8 @@ def _with_arguments(question: str, arguments: str) -> str:
         str: The question and the list, or the arguments as they came when
             they are not a JSON object.
     """
-    try:
-        parsed = json.loads(arguments)
-    except json.JSONDecodeError:
-        parsed = arguments
-    if not parsed:
+    parsed = read_json(arguments)
+    if not arguments or not parsed:
         return question
     if not isinstance(parsed, dict):
         return f"{question}\n\n{_as_code(_shorten(arguments, _ARGUMENT_LIMITS[0]))}"
@@ -592,34 +797,44 @@ def _inline_definitions(schema: dict) -> dict:
 
     Returns:
         dict: The schema without references, save for those within the
-            definition they refer to, which no widget can ask for, and those
-            to anywhere else.
+            definition they refer to and those too deep in it, which no widget
+            can ask for, and those to anywhere else.
     """
     definitions = {
         f"#/$defs/{name}": definition
-        for name, definition in schema.get("$defs", {}).items()
+        for name, definition in fields_in(schema, "$defs").items()
+        if isinstance(definition, dict)
     }
 
-    def inline(node: dict, within: frozenset[str]) -> dict:
+    def inline(node: dict, within: frozenset[str], levels: int) -> dict:
         reference = node.get("$ref")
-        if reference not in definitions or reference in within:
-            return {key: inline_any(each, within) for key, each in node.items()}
+        if (
+            not isinstance(reference, str)
+            or reference not in definitions
+            or reference in within
+        ):
+            return {key: inline_any(each, within, levels) for key, each in node.items()}
         around = {key: each for key, each in node.items() if key != "$ref"}
-        return inline({**definitions[reference], **around}, within | {reference})
+        referred = {**definitions[reference], **around}
+        return inline(referred, within | {reference}, levels - 1) if levels else node
 
-    def inline_any(value: object, within: frozenset[str]) -> object:
+    def inline_any(value: object, within: frozenset[str], levels: int) -> object:
+        if not levels:
+            return value
         if isinstance(value, dict):
-            return inline(value, within)
+            return inline(value, within, levels - 1)
         if isinstance(value, list):
-            return [inline_any(each, within) for each in value]
+            return [inline_any(each, within, levels - 1) for each in value]
         return value
 
     return inline(
-        {key: each for key, each in schema.items() if key != "$defs"}, frozenset()
+        {key: each for key, each in schema.items() if key != "$defs"},
+        frozenset(),
+        _INLINED_LEVELS,
     )
 
 
-def _choose_form_schema(schema: dict) -> dict | str:
+def _choose_form(schema: dict) -> QuestionForm | str:
     """
     Choose what of a response schema to ask as a form.
 
@@ -627,30 +842,32 @@ def _choose_form_schema(schema: dict) -> dict | str:
         schema (dict): The interrupt's `responseSchema`.
 
     Returns:
-        dict | str: The schema, or the one field it takes alone where a form
-            cannot ask for the others, which may be left out; or why neither
-            can be asked.
+        QuestionForm | str: The form of it all, or of the one field it takes
+            alone where a form cannot ask for the others, which may be left
+            out; or why neither can be asked.
     """
-    form = parse_form_schema(schema)
-    if not isinstance(form, str):
-        return schema
+    form = read_question_form(schema)
     name = _find_only_field(schema)
-    if name is None:
+    if isinstance(form, QuestionForm) or name is None:
         return form
-    alone = {**schema, "properties": {name: schema["properties"][name]}}
-    return form if isinstance(parse_form_schema(alone), str) else alone
+    alone = read_question_form(
+        {**schema, "properties": {name: fields_in(schema, "properties")[name]}}
+    )
+    return alone if isinstance(alone, QuestionForm) else form
 
 
 def _find_only_field(schema: dict) -> str | None:
     """Find the field of an object that takes one, and None for any other."""
-    properties = schema.get("properties") or {}
+    properties = fields_in(schema, "properties")
     # The fields that are not required, such as an approval's edited
     # arguments, are left out.
-    names = schema.get("required") or list(properties)
-    return names[0] if len(names) == 1 and names[0] in properties else None
+    names = entries_in(schema, "required") or list(properties)
+    if len(names) != 1 or not isinstance(names[0], str):
+        return None
+    return names[0] if names[0] in properties else None
 
 
-def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
+def _widgets_for_schema(schema: dict) -> _Widgets | None:
     """
     Choose the widgets whose answers fit a response schema.
 
@@ -658,65 +875,82 @@ def _widgets_for_schema(schema: dict) -> tuple[dict, str | None] | None:
         schema (dict): The interrupt's `responseSchema`, a JSON Schema.
 
     Returns:
-        tuple[dict, str | None] | None: The widget keys of Welt's reason
-            contract, and the field a typed answer goes into; None for a
-            schema that asks for more than one press or one text, offers a
-            choice too long for a button to carry, or limits what may be
-            typed.
+        _Widgets | None: The widgets; None for a schema that asks for more
+            than one press or one text, offers a choice too long for a button
+            to carry, or limits what may be typed.
     """
     if schema.get("type") != "object":
         widgets = _widgets_for_value(schema)
         if widgets is None or not _fit_buttons(widgets.get("options", ())):
             return None
-        return widgets, None
+        return _Widgets(widgets)
     name = _find_only_field(schema)
     if name is None:
         return None
-    widgets = _widgets_for_value(schema["properties"][name])
+    widgets = _widgets_for_value(fields_in(schema, "properties")[name])
     if widgets is None:
         return None
     if "input" in widgets:
-        return widgets, name
+        return _Widgets(widgets, answer_field=name)
     options = [
         {**option, "value": {name: option["value"]}} for option in widgets["options"]
     ]
-    return ({"options": options}, None) if _fit_buttons(options) else None
+    return _Widgets({"options": options}) if _fit_buttons(options) else None
 
 
 def _fit_buttons(options: Sequence[dict]) -> bool:
     """Tell whether every option's answer fits the button it is pressed on."""
-    return all(fits_button(option["value"]) for option in options)
+    return all(fits_button(option.get("value")) for option in options)
 
 
-def _widgets_for_value(schema: dict) -> dict | None:
+def _widgets_for_value(schema: object) -> dict | None:
     """Choose the widgets for a value that is not an object."""
-    options: list[dict] | None = None
+    if not isinstance(schema, dict):
+        return None
     if "enum" in schema:
-        options = [{"value": choice} for choice in schema["enum"]]
-    elif "oneOf" in schema:
-        # JSON Schema's way to name the choices, as MCP's elicitation does.
-        if not all("const" in choice for choice in schema["oneOf"]):
-            return None
-        options = [
-            {"value": choice["const"]}
-            | ({"label": choice["title"]} if choice.get("title") else {})
-            for choice in schema["oneOf"]
-        ]
-    elif schema.get("type") == "boolean":
-        options = [
-            {"value": True, "label": "Approve", "style": "primary"},
-            {"value": False, "label": "Reject", "style": "danger"},
-        ]
-    elif schema.get("type") == "string" and not _limits_text(schema):
+        return _button_widgets([{"value": each} for each in entries_in(schema, "enum")])
+    if "oneOf" in schema:
+        return _button_widgets(_named_choices(entries_in(schema, "oneOf")))
+    if schema.get("type") == "boolean":
+        return _button_widgets(
+            [
+                {"value": True, "label": "Approve", "style": "primary"},
+                {"value": False, "label": "Reject", "style": "danger"},
+            ]
+        )
+    if schema.get("type") == "string" and not _limits_text(schema):
         return {"input": {}}
-    if options is None or not 0 < len(options) <= MAX_OPTIONS:
+    return None
+
+
+def _named_choices(choices: Sequence[object]) -> list[dict]:
+    """
+    Read JSON Schema's way to name choices, as MCP's elicitation does.
+
+    Args:
+        choices (Sequence[object]): What a `oneOf` lists.
+
+    Returns:
+        list[dict]: The options, or none at all when one of the choices is
+            more than a value.
+    """
+    options: list[dict] = []
+    for choice in choices:
+        if not isinstance(choice, dict) or "const" not in choice:
+            return []
+        title = text_in(choice, "title")
+        options.append({"value": choice["const"]} | ({"label": title} if title else {}))
+    return options
+
+
+def _button_widgets(options: Sequence[dict]) -> dict | None:
+    """Offer options as buttons, if one message holds as many."""
+    if not 0 < len(options) <= MAX_OPTIONS:
         return None
     # A value in an object has no label of its own to fall back on.
     return {
         "options": [
-            {"label": _as_text(choice)} | option
-            for option in options
-            for choice in [option["value"]]
+            {"label": _as_text(option.get("value"))} | option for option in options
         ]
     }
 

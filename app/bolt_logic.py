@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 
-from cobito import is_retried_request
-from slack_bolt.context.base_context import BaseContext
+from cobito import determine_thread_ts_to_reply, is_retried_request
+from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.request.payload_utils import is_event
+
+from app.agent_logic import build_runtime_session_id
+from app.json_logic import text_in
 
 # The action_id prefix of the buttons Welt attaches to an agent interrupt;
 # the block_actions listener subscribes to every action carrying it. Bolt
@@ -90,49 +94,139 @@ def describe_skipped_delivery(
     return None
 
 
-def extract_user_id_from_context(context: BaseContext) -> str | None:
+def acting_user(*, actor_user_id: str | None, user_id: str | None) -> str | None:
     """
-    Extract the user ID from a Bolt context object.
+    Tell who made the post or pressed the button Bolt hands over.
 
     Args:
-        context (BaseContext): The Bolt context object.
+        actor_user_id (str | None): The actor Bolt's context names.
+        user_id (str | None): The user it names.
 
     Returns:
-        str | None: The user ID if available, None otherwise.
+        str | None: Their user ID; None when Bolt names nobody, as for some
+            bots' posts.
     """
-    return context.actor_user_id or context.user_id
+    return actor_user_id or user_id or None
 
 
-def read_place_and_person(context: BaseContext) -> tuple[str, str]:
+@dataclass(frozen=True)
+class Post:
+    """A post someone made, and the thread its answer goes into."""
+
+    channel_id: str
+    ts: str
+    thread_ts: str
+    user_id: str
+
+
+def read_post(payload: dict, *, user_id: str | None) -> Post | None:
     """
-    Read where a post or a press was made, and by whom.
+    Read a post as one to answer.
 
     Args:
-        context (BaseContext): The Bolt context object.
+        payload (dict): The Slack post payload.
+        user_id (str | None): Who made it, if anybody.
 
     Returns:
-        tuple[str, str]: The channel ID and the user ID.
-
-    Raises:
-        ValueError: If the context names no channel or no user.
+        Post | None: The post; None when it does not say where it was made, or
+            nobody made it, so there is nobody to answer.
     """
-    if context.channel_id is None:
-        raise ValueError("context.channel_id cannot be None")
-    user_id = extract_user_id_from_context(context)
-    if user_id is None:
-        raise ValueError("User ID could not be determined from context")
-    return context.channel_id, user_id
+    channel_id, ts = text_in(payload, "channel"), text_in(payload, "ts")
+    thread_ts = determine_thread_ts_to_reply(payload)
+    if channel_id is None or ts is None or thread_ts is None or user_id is None:
+        return None
+    return Post(channel_id=channel_id, ts=ts, thread_ts=thread_ts, user_id=user_id)
 
 
-def bot_scopes_of(context: BaseContext) -> Sequence[str] | None:
+@dataclass(frozen=True)
+class Thread:
+    """A thread Welt replies in, which is one conversation and agent session."""
+
+    team_id: str | None
+    channel_id: str
+    ts: str
+    session_id: str
+
+
+def thread_at(*, team_id: str | None, channel_id: str, ts: str) -> Thread:
     """
-    Read the scopes of the bot token a request was authorized with.
+    Describe a thread Welt replies in.
 
     Args:
-        context (BaseContext): The Bolt context object.
+        team_id (str | None): The workspace's team ID.
+        channel_id (str): The thread's channel.
+        ts (str): The thread's timestamp.
 
     Returns:
-        Sequence[str] | None: The scopes, or None when they are not known.
+        Thread: The thread, with the runtimeSessionId of its conversation.
     """
-    authorized = context.authorize_result
-    return None if authorized is None else authorized.bot_scopes
+    return Thread(
+        team_id=team_id,
+        channel_id=channel_id,
+        ts=ts,
+        session_id=build_runtime_session_id(
+            team_id=team_id, channel_id=channel_id, thread_ts=ts
+        ),
+    )
+
+
+def log_suffix(thread: Thread) -> str:
+    """
+    Say which conversation a line of the log is about.
+
+    Args:
+        thread (Thread): The conversation's thread.
+
+    Returns:
+        str: What to end the line with.
+    """
+    return f" (session: {thread.session_id})"
+
+
+@dataclass(frozen=True)
+class Bot:
+    """Welt as Slack knows it."""
+
+    user_id: str
+    # It is not to be shown.
+    token: str = field(repr=False)
+    # What the token may do; None when Slack does not say.
+    scopes: Collection[str] | None
+
+
+def read_bot(authorized: AuthorizeResult | None) -> Bot | ValueError:
+    """
+    Read whose the bot token is.
+
+    Args:
+        authorized (AuthorizeResult | None): What Slack said of the token.
+
+    Returns:
+        Bot | ValueError: Welt; or the error, returned rather than raised,
+            when Slack did not name a bot and its token.
+    """
+    if authorized is None or not authorized.bot_user_id or not authorized.bot_token:
+        return ValueError("Slack did not say which bot Welt is")
+    return Bot(
+        user_id=authorized.bot_user_id,
+        token=authorized.bot_token,
+        scopes=authorized.bot_scopes,
+    )
+
+
+def is_to_be_answered(told: bool | Exception) -> bool:
+    """
+    Tell whether to answer a post by what was told of whom it is for.
+
+    Args:
+        told (bool | Exception): Whether it is for the bot, or what telling
+            that failed with.
+
+    Returns:
+        bool: True only when it was told to be for the bot. Only a post that
+            neither mentions the bot nor is in a DM can fail to be told, so it
+            may well be in a thread among people, where a note would be noise.
+            In the bot's own thread, a person can mention the bot to be
+            answered.
+    """
+    return told is True

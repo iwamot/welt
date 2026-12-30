@@ -1,82 +1,134 @@
 from __future__ import annotations
 
-import copy
-import json
-from itertools import product
+from collections.abc import Mapping
 
 import pytest
 
-from app.secret_logic import CachedSecret, parse_slack_secret, reusable_secret
+from app.secret_logic import CachedSecret, read_slack_secret, reusable_secret
 
-SECRETS = [
-    {},
-    {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_SIGNING_SECRET": "s"},
-    {"SLACK_BOT_TOKEN": "", "extra": "日本語", "__proto__": "x"},
-]
-# Halves and whole numbers add exactly, so `fetched_at + age` loses nothing.
-FETCHED_ATS = [0.0, 1000.0, 1e6]
-AGES = [0.0, 0.5, 1.0, 299.5, 300.0, 300.5, 1e6]
-MAX_AGES = [0.5, 1.0, 300.0]
-
-# JSON values of every type, with objects nested and adversarial ones.
-JSON_VALUES = [
-    *SECRETS,
-    {"a": {"b": ["c"]}},
-    [],
-    ["a"],
-    [{"SLACK_BOT_TOKEN": "xoxb-1"}],
-    "xoxb-1",
-    "",
-    "{}",
-    0,
-    1,
-    -1.5,
-    True,
-    False,
-    None,
-]
-NOT_JSON = ["", "xoxb-1", "{", "{'a': 'b'}", "[1,]", "SLACK_BOT_TOKEN=xoxb-1"]
-
-
-@pytest.mark.parametrize(("now", "max_age"), list(product(FETCHED_ATS, MAX_AGES)))
-def test_nothing_cached_must_be_read(now, max_age):
-    assert reusable_secret(None, now=now, max_age=max_age) is None
+SECRET = {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_SIGNING_SECRET": "s"}
 
 
 @pytest.mark.parametrize(
-    ("secret", "fetched_at", "age", "max_age"),
-    list(product(SECRETS, FETCHED_ATS, AGES, MAX_AGES)),
+    ("cached", "now", "max_age", "expected"),
+    [
+        (CachedSecret(1000.0, SECRET), 1000.0, 300.0, SECRET),
+        (CachedSecret(1000.0, SECRET), 1299.5, 300.0, SECRET),
+        # It is as old as it may be, or older.
+        (CachedSecret(1000.0, SECRET), 1300.0, 300.0, None),
+        (CachedSecret(1000.0, SECRET), 1300.5, 300.0, None),
+        # A monotonic clock may start at 0.
+        (CachedSecret(0.0, SECRET), 0.0, 0.5, SECRET),
+        (CachedSecret(0.0, SECRET), 0.5, 0.5, None),
+        # A secret that holds nothing is one too.
+        (CachedSecret(1000.0, {}), 1000.0, 300.0, {}),
+        (None, 1000.0, 300.0, None),
+    ],
 )
-def test_cached_secret_is_reused_only_while_younger_than_max_age(
-    secret, fetched_at, age, max_age
+def test_reusable_secret(
+    cached: CachedSecret | None,
+    now: float,
+    max_age: float,
+    expected: Mapping[str, str] | None,
 ):
-    cached = CachedSecret(fetched_at=fetched_at, secret=secret)
-    before = copy.deepcopy(cached)
-    now = fetched_at + age
-
-    result = reusable_secret(cached, now=now, max_age=max_age)
-
-    if age < max_age:
-        assert result is secret
-    else:
-        assert result is None
-    assert cached == before
+    assert reusable_secret(cached, now=now, max_age=max_age) == expected
 
 
 @pytest.mark.parametrize(
-    ("value", "spacing"), list(product(JSON_VALUES, [None, 2, "\n\t "]))
+    ("response", "expected"),
+    [
+        (
+            {
+                "SecretString": '{"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_SIGNING_SECRET": "s"}',
+                "Name": "s",
+            },
+            {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_SIGNING_SECRET": "s"},
+        ),
+        (
+            {"SecretString": '{"SLACK_APP_TOKEN": "xapp-1"}', "Name": "s"},
+            {"SLACK_APP_TOKEN": "xapp-1"},
+        ),
+        (
+            {"SecretString": '{\n  "SLACK_BOT_TOKEN": "日本"\n}', "Name": "s"},
+            {"SLACK_BOT_TOKEN": "日本"},
+        ),
+        (
+            {"SecretString": '{"SLACK_BOT_TOKEN": ""}', "Name": "s"},
+            {"SLACK_BOT_TOKEN": ""},
+        ),
+        # Nothing else in it is read.
+        (
+            {
+                "SecretString": '{"SLACK_BOT_TOKEN": "xoxb-1", "AGENT_ARN": 7, "slack_app_token": null}',
+                "Name": "s",
+            },
+            {"SLACK_BOT_TOKEN": "xoxb-1"},
+        ),
+        ({"SecretString": "{}", "Name": "s"}, {}),
+    ],
 )
-def test_only_a_json_object_parses(value, spacing):
-    text = json.dumps(value, indent=spacing, ensure_ascii=False)
-
-    if isinstance(value, dict):
-        assert parse_slack_secret(text) == value
-    else:
-        with pytest.raises(TypeError, match="JSON object"):
-            parse_slack_secret(text)
+def test_read_slack_secret(response: dict[str, object], expected: dict[str, str]):
+    assert read_slack_secret(response) == expected
 
 
-@pytest.mark.parametrize("text", NOT_JSON)
-def test_non_json_is_rejected(text):
-    with pytest.raises(json.JSONDecodeError):
-        parse_slack_secret(text)
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"SecretBinary": b"{}"},
+        {"SecretString": None},
+        {"SecretString": 7},
+        {"SecretString": {}},
+        {"SecretString": b"{}"},
+        {"SecretString": ""},
+        # The token itself, or as a line of an env file.
+        {"SecretString": "xoxb-hidden"},
+        {"SecretString": "SLACK_BOT_TOKEN=xoxb-hidden"},
+        {"SecretString": '"xoxb-hidden"'},
+        {"SecretString": "{'SLACK_BOT_TOKEN': 'xoxb-hidden'}"},
+        {"SecretString": '["xoxb-hidden"]'},
+        {"SecretString": '[{"SLACK_BOT_TOKEN": "xoxb-hidden"}]'},
+        {"SecretString": "null"},
+        {"SecretString": "true"},
+        {"SecretString": "7"},
+        {"SecretString": "[" * 200_000},
+    ],
+)
+def test_read_slack_secret_refuses_what_is_no_object(response: Mapping[str, object]):
+    refused = read_slack_secret(response)
+
+    assert isinstance(refused, ValueError)
+    # It shows nothing of the secret.
+    assert str(refused) == "SLACK_SECRET_ARN must name a secret holding a JSON object"
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (
+            {"SecretString": '{"SLACK_BOT_TOKEN": null}'},
+            "SLACK_BOT_TOKEN in SLACK_SECRET_ARN's secret must be text",
+        ),
+        (
+            {"SecretString": '{"SLACK_BOT_TOKEN": ["xoxb-hidden"]}'},
+            "SLACK_BOT_TOKEN in SLACK_SECRET_ARN's secret must be text",
+        ),
+        (
+            {
+                "SecretString": '{"SLACK_BOT_TOKEN": "xoxb-hidden", "SLACK_SIGNING_SECRET": 7}'
+            },
+            "SLACK_SIGNING_SECRET in SLACK_SECRET_ARN's secret must be text",
+        ),
+        (
+            {"SecretString": '{"SLACK_APP_TOKEN": {"v": "xapp-hidden"}}'},
+            "SLACK_APP_TOKEN in SLACK_SECRET_ARN's secret must be text",
+        ),
+    ],
+)
+def test_read_slack_secret_refuses_a_credential_that_is_no_text(
+    response: dict[str, object], message: str
+):
+    refused = read_slack_secret(response)
+
+    assert isinstance(refused, ValueError)
+    assert str(refused) == message

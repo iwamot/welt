@@ -1,123 +1,209 @@
 from __future__ import annotations
 
-import base64
-import json
-from copy import deepcopy
-from itertools import pairwise, product
-
+import pytest
 from cobito import FileOutput
 
 from app.stream_logic import (
+    UnreadableLineError,
+    _is_tool_call,
+    is_message,
     parse_file_output,
-    parse_sse_data_line,
+    read_sse_line,
     split_lines,
 )
 
-
-def test_file_events_restore_the_original_name_and_every_byte():
-    payloads = (
-        b"\x89PNG\r\n\x1a\n",
-        bytes(range(256)),
-        b"\x00",
-        b"\xff",
-        b"abcde" * 101,
-    )
-    for name, data in product(
-        ("image.png", "日本語.txt", "space and [brackets].bin"), payloads
-    ):
-        file = {"name": name, "bytes": base64.b64encode(data).decode("ascii")}
-        before = deepcopy(file)
-        assert parse_file_output(file) == FileOutput(name=name, data=data)
-        assert file == before
+CALL = {"id": "c-1", "function": {"name": "search", "arguments": "{"}}
 
 
-def test_only_a_data_line_with_a_json_object_is_an_event():
-    objects = ({}, {"type": "X"}, {"data": "data: 日本", "n": [1, None]})
-    others = (123, "data", ["a", {"b": 1}], None, True)
-    for value, spacing, ending in product(
-        (*objects, *others), ("", " ", "   "), ("", "\n", "\r\n")
-    ):
-        for text in (json.dumps(value), json.dumps(value, ensure_ascii=False)):
-            expected = value if isinstance(value, dict) else None
-            assert parse_sse_data_line(f"data:{spacing}{text}{ending}") == expected
-            # Neither a comment, another field, nor JSON alone is an event.
-            for start in (":", ": ", "event: ", "id: ", "", "x data: "):
-                assert parse_sse_data_line(f"{start}{text}{ending}") is None
-        for broken in ("", "   ", "{not json", "{", "{'a': 1}", "{} {}"):
-            assert parse_sse_data_line(f"data:{spacing}{broken}{ending}") is None
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"id": "m-1", "role": "user"}, True),
+        ({"id": "", "role": ""}, True),
+        # What Welt does not read is the agent's own.
+        ({"id": "m-1", "role": "user", "content": [1], "name": None}, True),
+        ({"role": "user"}, False),
+        ({"id": None, "role": "user"}, False),
+        ({"id": 7, "role": "user"}, False),
+        ({"id": "m-1"}, False),
+        ({"id": "m-1", "role": None}, False),
+        ({"id": "m-1", "role": 7}, False),
+        # The call a tool message answers.
+        ({"id": "m-1", "role": "tool", "toolCallId": "c-1"}, True),
+        ({"id": "m-1", "role": "tool", "toolCallId": None}, False),
+        ({"id": "m-1", "role": "tool", "toolCallId": 7}, False),
+        # The calls of an assistant message.
+        ({"id": "m-1", "role": "assistant", "toolCalls": None}, True),
+        ({"id": "m-1", "role": "assistant", "toolCalls": []}, True),
+        ({"id": "m-1", "role": "assistant", "toolCalls": [CALL, CALL]}, True),
+        ({"id": "m-1", "role": "assistant", "toolCalls": [CALL, {}]}, False),
+        ({"id": "m-1", "role": "assistant", "toolCalls": [None]}, False),
+        ({"id": "m-1", "role": "assistant", "toolCalls": CALL}, False),
+        ({"id": "m-1", "role": "assistant", "toolCalls": "c-1"}, False),
+        ({}, False),
+        ([], False),
+        ("m-1", False),
+        (None, False),
+    ],
+)
+def test_is_message(value: object, expected: bool):
+    assert is_message(value) is expected
 
 
-def test_a_file_event_without_a_name_or_base64_is_ignored():
-    names = ("image.png", "日本語.txt", "", 1, None)
-    contents = ("ZGF0YQ==", "", "not base64!", "ZGF0YQ", "ZGF0\nYQ==", b"raw", 1, None)
-    decoded = {"ZGF0YQ==": b"data", "": b""}
-    for name, content in product(names, contents):
-        for file in (
-            {"name": name, "bytes": content},
-            # What is missing is as good as what is null.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (CALL, True),
+        (
             {
-                key: value
-                for key, value in (("name", name), ("bytes", content))
-                if value is not None
+                "id": "c-1",
+                "type": "function",
+                "function": {"name": "", "arguments": "", "strict": True},
             },
-        ):
-            result = parse_file_output(file)
-            if isinstance(name, str) and name and content in decoded:
-                # A file of no bytes is left to the renderer, which skips it.
-                assert result == FileOutput(name=name, data=decoded[content])
-            else:
-                assert result is None
+            True,
+        ),
+        ({"function": {"name": "search", "arguments": "{}"}}, False),
+        ({"id": 7, "function": {"name": "search", "arguments": "{}"}}, False),
+        ({"id": "c-1"}, False),
+        ({"id": "c-1", "function": None}, False),
+        ({"id": "c-1", "function": "search"}, False),
+        ({"id": "c-1", "function": {"arguments": "{}"}}, False),
+        ({"id": "c-1", "function": {"name": None, "arguments": "{}"}}, False),
+        ({"id": "c-1", "function": {"name": "search"}}, False),
+        # Arguments that are not the text the model wrote.
+        ({"id": "c-1", "function": {"name": "search", "arguments": {}}}, False),
+        ({}, False),
+        ([], False),
+        ("c-1", False),
+        (None, False),
+    ],
+)
+def test_is_tool_call(value: object, expected: bool):
+    assert _is_tool_call(value) is expected
 
 
-def _cut(data: bytes, points: tuple[int, ...]) -> list[bytes]:
-    bounds = (0, *points, len(data))
-    return [data[a:b] for a, b in pairwise(bounds)]
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        ([], []),
+        ([b""], []),
+        ([b"a\nb\n"], [b"a", b"b"]),
+        # What follows the last newline is a line too.
+        ([b"a\nb"], [b"a", b"b"]),
+        ([b"a"], [b"a"]),
+        ([b"\n"], [b""]),
+        ([b"\nab\n\n"], [b"", b"ab", b""]),
+        # A read ends mid-line, on a newline, or before one.
+        ([b"a", b"b\nc", b"d\n"], [b"ab", b"cd"]),
+        ([b"a\n", b"b\n"], [b"a", b"b"]),
+        ([b"a", b"\n", b"b", b"\n"], [b"a", b"b"]),
+        ([b"a", b"\nb"], [b"a", b"b"]),
+        # A read gives nothing.
+        ([b"", b"a", b"", b"b\n", b""], [b"ab"]),
+        # A read ends in the middle of a character.
+        (
+            [b"data: \xe6", b"\x97\xa5\n\n"],
+            [b"data: \xe6\x97\xa5", b""],
+        ),
+        # A carriage return is left on its line.
+        ([b"data: {}\r", b"\n\r\n"], [b"data: {}\r", b"\r"]),
+    ],
+)
+def test_split_lines(chunks: list[bytes], expected: list[bytes]):
+    assert list(split_lines(chunks)) == expected
 
 
-def _chunkings(data: bytes) -> list[list[bytes]]:
-    """
-    Ways to cut `data` into chunks, each also with empty reads around them.
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (b'data: {"type": "X"}', {"type": "X"}),
+        (b'data:{"type": "X"}', {"type": "X"}),
+        (b'data:   {"type": "X"}\n', {"type": "X"}),
+        (b'data: {"type": "X"}\r\n', {"type": "X"}),
+        (b"data: {}\r", {}),
+        (
+            'data: {"a": "data: 日本", "n": [1, null]}'.encode(),
+            {"a": "data: 日本", "n": [1, None]},
+        ),
+        (b'data: {"a": "\\u65e5\\u672c"}', {"a": "日本"}),
+        # A character that is not in UTF-8.
+        (b'data: {"a": "\xff"}', {"a": "\N{REPLACEMENT CHARACTER}"}),
+        # A blank line says nothing.
+        (b"", None),
+        (b" \t", None),
+        (b"\n", None),
+        (b"\r\n", None),
+        ("\N{IDEOGRAPHIC SPACE}\n".encode(), None),
+    ],
+)
+def test_read_sse_line(line: bytes, expected: dict | None):
+    assert read_sse_line(line) == expected
 
-    Every way for a short stream; for a longer one, every chunk size and
-    every cut at one or two points.
-    """
-    inner = range(1, len(data))
-    if len(data) <= 8:
-        cut_sets: list[tuple[int, ...]] = [
-            tuple(i for i, cut in zip(inner, cuts, strict=True) if cut)
-            for cuts in product((False, True), repeat=len(inner))
-        ]
-    else:
-        cut_sets = [
-            *((point,) for point in inner),
-            *((a, b) for a in inner for b in inner if a < b),
-            *(tuple(range(size, len(data), size)) for size in inner),
-        ]
-    chunkings = []
-    for points in cut_sets:
-        chunks = _cut(data, points)
-        chunkings.append(chunks)
-        chunkings.append([b"", *[part for chunk in chunks for part in (chunk, b"")]])
-    return chunkings
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        # What the Runtime SDK could not keep as JSON comes as a string.
+        (b'data: "Event(1)"\n', 'data: "Event(1)"'),
+        (b'data: ["a"]', 'data: ["a"]'),
+        (b"data: 123", "data: 123"),
+        (b"data: null", "data: null"),
+        (b"data: true", "data: true"),
+        (b"data:", "data:"),
+        (b"data: {not json\r\n", "data: {not json"),
+        (b"data: {'a': 1}", "data: {'a': 1}"),
+        (b"data: {} {}", "data: {} {}"),
+        (b'data: {"a": \xff}', 'data: {"a": \N{REPLACEMENT CHARACTER}}'),
+        (b"\xff\xfe", "\N{REPLACEMENT CHARACTER}\N{REPLACEMENT CHARACTER}"),
+        # Neither a comment, another field, nor JSON alone is an event.
+        (b": ping", ": ping"),
+        (b":{}", ":{}"),
+        (b"event: {}", "event: {}"),
+        (b"id: {}", "id: {}"),
+        (b"{}", "{}"),
+        (b"x data: {}", "x data: {}"),
+        (
+            b"data: " + b'{"a":' * 201 + b"1" + b"}" * 201,
+            "data: " + '{"a":' * 201 + "1" + "}" * 201,
+        ),
+    ],
+)
+def test_read_sse_line_that_holds_no_event(line: bytes, message: str):
+    read = read_sse_line(line)
+
+    assert isinstance(read, UnreadableLineError)
+    assert str(read) == message
 
 
-def test_lines_are_the_same_wherever_the_reads_cut_the_stream():
-    streams = (
-        b"",
-        b"\n",
-        b"\n\n",
-        b"a",
-        b"a\n",
-        b"a\nb",
-        b"\nab\n\n",
-        'data: {"data":"日本"}\n\n'.encode(),
-        b"data: {}\r\n\r\n",
-    )
-    for data in streams:
-        expected = data.split(b"\n")
-        if expected[-1] == b"":
-            expected.pop()
-        for chunks in _chunkings(data):
-            original = list(chunks)
-            assert list(split_lines(chunks)) == expected, (data, chunks)
-            assert chunks == original
+@pytest.mark.parametrize(
+    ("file", "expected"),
+    [
+        (
+            {"name": "image.png", "bytes": "iVBORw0KGgo="},
+            FileOutput(name="image.png", data=b"\x89PNG\r\n\x1a\n"),
+        ),
+        (
+            {"name": "日本語 [1].bin", "bytes": "AP8="},
+            FileOutput(name="日本語 [1].bin", data=b"\x00\xff"),
+        ),
+        # A file of no bytes is left to the renderer, which skips it.
+        ({"name": "a.txt", "bytes": ""}, FileOutput(name="a.txt", data=b"")),
+        ({"bytes": "ZGF0YQ=="}, None),
+        ({"name": None, "bytes": "ZGF0YQ=="}, None),
+        ({"name": "", "bytes": "ZGF0YQ=="}, None),
+        ({"name": 1, "bytes": "ZGF0YQ=="}, None),
+        ({"name": "a.txt"}, None),
+        ({"name": "a.txt", "bytes": None}, None),
+        ({"name": "a.txt", "bytes": 1}, None),
+        ({"name": "a.txt", "bytes": b"ZGF0YQ=="}, None),
+        # What is no base64: no padding, a line break, and other characters.
+        ({"name": "a.txt", "bytes": "ZGF0YQ"}, None),
+        ({"name": "a.txt", "bytes": "ZGF0\nYQ=="}, None),
+        ({"name": "a.txt", "bytes": "not base64!"}, None),
+        ({"name": "a.txt", "bytes": "日本"}, None),
+        ({"name": "a.txt", "bytes": "\ud800"}, None),
+        ({}, None),
+    ],
+)
+def test_parse_file_output(file: dict, expected: FileOutput | None):
+    assert parse_file_output(file) == expected

@@ -8,7 +8,6 @@ exclude-newer-span = "P1D"
 
 [options.exclude-newer-package]
 cobito = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 slack-as-markdown = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
@@ -251,16 +250,16 @@ wheels = [
 
 [[package]]
 name = "cobito"
-version = "0.23.0"
+version = "0.25.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "slack-as-markdown" },
     { name = "slack-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/02/e1/22b31ba3f65c55fe9e265fa3ee587be4044ec91b4aae4d38da9e23a2377a/cobito-0.23.0.tar.gz", hash = "sha256:83cdfd3eb947370c8d72364ecad99b4ee376cb003b448bd461744d22538dd81b", size = 136560, upload-time = "2026-12-29T14:57:53.752Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/ee/bb546a2fd8c1b8290065e52e596969f6bbcb34003c6d004cf4dd8b50d14b/cobito-0.25.0.tar.gz", hash = "sha256:157ca00d5aa72be554c2d8f3c57284216102c61da78b63ca9d0062bdea9ab5b0", size = 130707, upload-time = "2026-12-30T11:37:56.078Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/65/a3/f7d06b7ba8fad7c9ff1e4a6141af50e4f28cc633694445c904a11ab664c3/cobito-0.23.0-py3-none-any.whl", hash = "sha256:0eb2c5d9ba4ba4f009cf3cdf7bd7e43523d2a2e78fa024b11f5c6f48811a8c4c", size = 76821, upload-time = "2026-12-29T14:57:52.595Z" },
+    { url = "https://files.pythonhosted.org/packages/28/f7/ce4b4fee9e727818803f5015ddc214d189301cbd3cbfa794efc460e93902/cobito-0.25.0-py3-none-any.whl", hash = "sha256:77c0067aa169b5b71d8ec6e00904ffaa1acd8b5487c45729e8307e0c92ec5a39", size = 90016, upload-time = "2026-12-30T11:37:54.841Z" },
 ]
 
 [[package]]
@@ -390,15 +389,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bf/89/780e11f9588d9e7128a3f87788354c7946a9cbb1401ad38a48c4db9a4f07/execnet-2.1.2.tar.gz", hash = "sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd", size = 166622, upload-time = "2025-11-12T09:56:37.75Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ab/84/02fc1827e8cdded4aa65baef11296a9bbe595c474f0d6d758af082d849fd/execnet-2.1.2-py3-none-any.whl", hash = "sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec", size = 40708, upload-time = "2025-11-12T09:56:36.333Z" },
-]
-
-[[package]]
-name = "footfault"
-version = "0.19.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/43/e6/37066979a360aec98c34a83f667455f9707676aa8641b922c804ac96098f/footfault-0.19.2.tar.gz", hash = "sha256:f387abf29127681ef697bcc2eeb8f8948f58d19e1f459c1c4b2a3212be88f54e", size = 195488, upload-time = "2026-12-29T13:19:13.5Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/17/c720e97af8f00aa8793ca26dbe29fe99681d2dd6ac6b2bda8bd7220d8134/footfault-0.19.2-py3-none-any.whl", hash = "sha256:0f0b06b4176de1cc66eca62a1f17d3db44113f40d1b1675d6a57e782991eb6c9", size = 76892, upload-time = "2026-12-29T13:19:12.052Z" },
 ]
 
 [[package]]
@@ -1007,7 +997,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "awscrt" },
-    { name = "footfault" },
     { name = "pip-licenses" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1019,7 +1008,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = "==3.14.5" },
     { name = "boto3", specifier = "==1.45.9" },
-    { name = "cobito", specifier = "==0.23.0" },
+    { name = "cobito", specifier = "==0.25.0" },
     { name = "slack-as-markdown", specifier = "==0.3.2" },
     { name = "slack-bolt", specifier = "==1.31.2" },
     { name = "slack-sdk", specifier = "==3.53.0" },
@@ -1028,7 +1017,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "awscrt", specifier = "==0.38.3" },
-    { name = "footfault", specifier = "==0.19.2" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-asyncio", specifier = "==1.5.0" },

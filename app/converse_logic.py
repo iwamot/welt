@@ -7,12 +7,15 @@ blocks carry base64 in the `bytes` slot, as AG-UI's data sources do.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Literal, TypedDict, TypeGuard
 
 from cobito import FileToFetch, build_reply_text, is_bot_reply
+
+from app.json_logic import entries_in, fields_in, text_in
 
 
 class TextBlock(TypedDict):
@@ -277,8 +280,26 @@ def drop_trailing_bot_replies(
     return result
 
 
+def read_span(value: object) -> ThreadSpan | None:
+    """
+    Read a stretch back from a message's metadata.
+
+    Args:
+        value (object): What the metadata holds of it.
+
+    Returns:
+        ThreadSpan | None: The stretch, or None when it is not intact.
+    """
+    newest, oldest = text_in(value, "newest_ts"), text_in(value, "oldest_ts")
+    if not isinstance(value, dict) or _seconds(newest) is None:
+        return None
+    if value.get("oldest_ts") is not None and _seconds(oldest) is None:
+        return None
+    return None if newest is None else ThreadSpan(newest_ts=newest, oldest_ts=oldest)
+
+
 def find_span(
-    replies: list[dict], *, thread_ts: str, shortened_to: str | None
+    replies: list[dict], *, thread_ts: str, metadata: dict | None
 ) -> ThreadSpan | None:
     """
     Find the stretch of the thread that a run is given.
@@ -289,8 +310,9 @@ def find_span(
             before it.
         thread_ts (str): The thread's timestamp, which is that of a post that
             starts a thread: it carries none of its own.
-        shortened_to (str | None): The timestamp of the oldest reply, when
-            older ones were left out for the agent to take the conversation.
+        metadata (dict | None): Where the conversation was shortened to, when
+            older replies were left out for the agent to take it
+            (`cobito.send_with_resend`).
 
     Returns:
         ThreadSpan | None: The stretch, or None for no replies.
@@ -298,24 +320,76 @@ def find_span(
     if not replies:
         return None
     return ThreadSpan(
-        newest_ts=replies[-1].get("ts", thread_ts), oldest_ts=shortened_to
+        newest_ts=text_in(replies[-1], "ts") or thread_ts,
+        oldest_ts=text_in(fields_in(metadata, "event_payload"), "oldest_ts"),
     )
 
 
-def cut_to_span(replies: list[dict], span: ThreadSpan) -> list[dict]:
+def cut_to_run(
+    replies: list[dict], span: ThreadSpan | None, *, asked_ts: str
+) -> list[dict]:
     """
     Keep the part of a thread that a run was given.
 
     Args:
         replies (list[dict]): The thread's replies.
-        span (ThreadSpan): The stretch the run was given.
+        span (ThreadSpan | None): The stretch the run was given. None for
+            questions an earlier version of Welt asked, which get the thread
+            up to them.
+        asked_ts (str): The timestamp of the message that asks the questions.
 
     Returns:
-        list[dict]: The replies within it, both ends included.
+        list[dict]: The replies within the stretch, both ends included. One
+            whose timestamp cannot be read is in no stretch.
     """
-    oldest = float(span.oldest_ts or 0)
-    newest = float(span.newest_ts)
-    return [reply for reply in replies if oldest <= float(reply["ts"]) <= newest]
+    asked = _seconds(asked_ts)
+    if span is None:
+        return [
+            reply
+            for reply in replies
+            if (at := _seconds(reply.get("ts"))) is not None
+            and (asked is None or at < asked)
+        ]
+    oldest, newest = _seconds(span.oldest_ts), _seconds(span.newest_ts)
+    return [
+        reply
+        for reply in replies
+        if (at := _seconds(reply.get("ts"))) is not None
+        and (oldest is None or oldest <= at)
+        and (newest is None or at <= newest)
+    ]
+
+
+def _seconds(ts: object) -> float | None:
+    """Read a Slack timestamp as a time, None for what is none."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        seconds = float(ts)
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def end_before_answer(
+    replies: list[dict], span: ThreadSpan | None, *, bot_user_id: str
+) -> list[dict]:
+    """
+    End the conversation of a run that asked questions where the run's did.
+
+    Args:
+        replies (list[dict]): The conversation, in chronological order.
+        span (ThreadSpan | None): The stretch the run was given, which ends on
+            what it answered. Without one, what Welt posted before it asked is
+            still at the end.
+        bot_user_id (str): Welt's own user ID.
+
+    Returns:
+        list[dict]: The replies to send.
+    """
+    if span is not None:
+        return replies
+    return drop_trailing_bot_replies(replies, bot_user_id)
 
 
 def _reply_to_message(
@@ -343,16 +417,9 @@ def _file_blocks_of(
 ) -> tuple[list[ContentBlock], list[ContentBlock]]:
     document_blocks: list[ContentBlock] = []
     media_blocks: list[ContentBlock] = []
-    files = reply.get("files")
-    if not isinstance(files, list):
-        return document_blocks, media_blocks
-    for file in files:
-        if not isinstance(file, dict):
-            continue
-        file_id = file.get("id")
-        if not isinstance(file_id, str):
-            continue
-        block = file_blocks_by_id.get(file_id)
+    for file in entries_in(reply, "files"):
+        file_id = text_in(file, "id")
+        block = None if file_id is None else file_blocks_by_id.get(file_id)
         if block is None:
             continue
         if "document" in block:

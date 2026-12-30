@@ -6,14 +6,14 @@ The event bodies are ones ag-ui-strands 1.1.0 sent.
 from __future__ import annotations
 
 import json
-import re
-from copy import deepcopy
-from dataclasses import replace
-from itertools import permutations, product
+from collections.abc import Sequence
+from typing import cast
 
+import pytest
 from cobito import (
-    CONVERSE_FORMATS,
     FileOutput,
+    Form,
+    FormField,
     TextDelta,
     Thinking,
     ToolResult,
@@ -21,14 +21,20 @@ from cobito import (
 )
 
 from app.agui_logic import (
+    Run,
     RunState,
     _as_code,
     _as_name,
     _as_text,
+    _AskedInterrupt,
     _build_media_part,
     _build_message,
     _build_part,
-    _choose_form_schema,
+    _button_widgets,
+    _call_to_approve,
+    _CallToApprove,
+    _choose_form,
+    _choose_widgets,
     _ends_text,
     _find_only_field,
     _fit_buttons,
@@ -37,698 +43,533 @@ from app.agui_logic import (
     _is_text_block,
     _is_video_block,
     _limits_text,
+    _mime_type,
+    _named_choices,
     _parse_interrupt,
+    _read_interrupt,
+    _read_outcome,
     _shorten,
+    _tool_use,
     _unstreamed_reply,
+    _Widgets,
     _widgets_for_schema,
     _widgets_for_value,
     _with_arguments,
     _with_gap,
     _word_question,
+    build_resumed_run,
+    build_run,
     build_run_input,
     build_thread_id,
     end_run,
     parse_agui_event,
     read_event,
+    run_payload,
 )
 from app.converse_logic import (
-    DOCUMENT_NAME_MAX_LENGTH,
     FILE_BLOCK_OVERHEAD_BYTES,
     ContentBlock,
+    FileSource,
     Message,
-    build_document_block,
-    build_image_block,
-    build_video_block,
-    is_document_block,
 )
-from app.interrupt_logic import (
-    CollectionState,
-    Press,
-    build_agui_answers,
-    build_interrupt_blocks,
-    initial_collection_state,
-    parse_button_value,
-    take_answer,
-)
+from app.form_logic import QuestionForm
 from app.stream_logic import (
     CANCELLED,
+    AguiMessage,
     FinalStreamError,
     HeldMessages,
     Interrupt,
+    RenderEvent,
     RunStopped,
     StreamError,
+    ToolCall,
 )
 
-
-def test_every_turn_runs_on_a_thread_of_its_own():
-    keys = list(product(("s-1", "s-2", "slack_T1_C1_1-2"), ("t-1", "t-2", "t-3")))
-    threads = {build_thread_id(session, turn_id=turn) for session, turn in keys}
-    assert len(threads) == len(keys)
+# --- the run Welt asks for -------------------------------------------------------
 
 
-HELD: tuple[dict, ...] = (
-    {
-        "id": "a-1",
-        "role": "assistant",
-        "toolCalls": [
-            {"id": "c-1", "function": {"name": "delete_file", "arguments": "{}"}}
-        ],
-    },
+@pytest.mark.parametrize(
+    ("session_id", "turn_id", "expected"),
+    [
+        ("slack_T1_C1_1-2", "t-1", "slack_T1_C1_1-2-t-1"),
+        # Another turn of the thread, and another thread.
+        ("slack_T1_C1_1-2", "t-2", "slack_T1_C1_1-2-t-2"),
+        ("slack_T1_C1_1-3", "t-1", "slack_T1_C1_1-3-t-1"),
+    ],
+)
+def test_build_thread_id(session_id: str, turn_id: str, expected: str):
+    assert build_thread_id(session_id, turn_id=turn_id) == expected
+
+
+HI: Message = {"role": "user", "content": [{"text": "@alice: hi"}]}
+HELLO: Message = {"role": "assistant", "content": [{"text": "**Hello**"}]}
+CALL: ToolCall = {
+    "id": "c-1",
+    "function": {"name": "delete_file", "arguments": '{"path": "/srv/a"}'},
+}
+CALLS = {"c-1": CALL}
+CALLED: AguiMessage = {"id": "a-1", "role": "assistant", "toolCalls": [CALL]}
+RESULT = cast(
+    "AguiMessage",
     {"id": "r-1", "role": "tool", "toolCallId": "c-0", "content": "日本"},
 )
-ANSWERS: tuple[object, ...] = ({"approved": False}, "blue", "", None, True, CANCELLED)
-
-
-def test_a_run_carries_the_conversation_then_what_was_held_and_the_answers():
-    texts = ("**Report**", "@alice: hi")
-    for size, held, prefix in product(range(4), ((), HELD[:1], HELD), ("m", "x-1")):
-        for roles in product(("user", "assistant"), repeat=size):
-            messages: list = [
-                {"role": role, "content": [{"text": texts[n % 2]}]}
-                for n, role in enumerate(roles)
-            ]
-            before = deepcopy((messages, held))
-            body = build_run_input(
-                messages,
-                thread_id="thread",
-                run_id="run",
-                message_id_prefix=prefix,
-                held=held,
-            )
-            sent = [
-                {"id": f"{prefix}-{n}", "role": role, "content": texts[n % 2]}
-                for n, role in enumerate(roles)
-            ]
-            assert body == {
-                "threadId": "thread",
-                "runId": "run",
-                "protocolVersion": "1.0",
-                "state": {},
-                "messages": [*sent, *held],
-                "tools": [],
-                "context": [],
-                "forwardedProps": {},
-            }
-            assert (messages, held) == before
-
-
-def test_a_resuming_run_answers_every_question_in_order():
-    for size in range(4):
-        for given in product(ANSWERS, repeat=size):
-            answers = {f"i-{n}": answer for n, answer in enumerate(given)}
-            body = build_run_input(
-                [], thread_id="t", run_id="r", message_id_prefix="m", answers=answers
-            )
-            assert [each["interruptId"] for each in body["resume"]] == list(answers)
-            for each, answer in zip(body["resume"], given, strict=True):
-                if answer is CANCELLED:
-                    assert each["status"] == "cancelled"
-                    assert "payload" not in each
-                else:
-                    assert each["status"] == "resolved"
-                    # AG-UI's payload is any JSON value but null.
-                    assert ("payload" in each) == (answer is not None)
-                    assert each.get("payload") == answer
-
-
-def test_a_file_travels_as_the_part_of_its_kind():
-    text: ContentBlock = {"text": "@alice: look"}
-    for file_format, (kind, mime_types) in CONVERSE_FORMATS.items():
-        block: ContentBlock = {
-            "image": build_image_block(image_format=file_format, data_base64="aW1n"),
-            "video": build_video_block(video_format=file_format, data_base64="aW1n"),
-            "document": build_document_block(
-                document_format=file_format, name="Q3 sales", data_base64="aW1n"
-            ),
-        }[kind]
-        part: dict[str, object] = {
-            "type": kind,
-            "source": {"type": "data", "value": "aW1n", "mimeType": mime_types[0]},
-        }
-        if kind == "document":
-            part["metadata"] = {"filename": "Q3 sales"}
-        words = {"type": "text", "text": "@alice: look"}
-        for content, parts in (
-            ([text, block], [words, part]),
-            ([block, text], [part, words]),
-            ([block, text, block], [part, words, part]),
-        ):
-            body = build_run_input(
-                [{"role": "user", "content": content}],
-                thread_id="t",
-                run_id="r",
-                message_id_prefix="m",
-            )
-            assert body["messages"] == [{"id": "m-0", "role": "user", "content": parts}]
-
-
-def test_a_file_adds_no_more_to_the_payload_than_is_reckoned_for_it():
-    # Under the longest name Converse accepts, and with what joins it to the
-    # next part of the message.
-    for file_format, (kind, _) in CONVERSE_FORMATS.items():
-        for data in ("", "aW1n", "aW1n" * 1000):
-            block: ContentBlock = {
-                "image": build_image_block(image_format=file_format, data_base64=data),
-                "video": build_video_block(video_format=file_format, data_base64=data),
-                "document": build_document_block(
-                    document_format=file_format,
-                    name="a" * DOCUMENT_NAME_MAX_LENGTH,
-                    data_base64=data,
-                ),
-            }[kind]
-            body = build_run_input(
-                [{"role": "user", "content": [block]}],
-                thread_id="t",
-                run_id="r",
-                message_id_prefix="m",
-            )
-            [part] = body["messages"][0]["content"]
-            added = len(json.dumps(part)) + len(", ") - len(data)
-            assert added <= FILE_BLOCK_OVERHEAD_BYTES
-
-
-# One event of each kind, and what it renders as.
-EVENTS: list[tuple[dict, list]] = [
-    ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi"}, [TextDelta(text="hi")]),
-    ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi"}, [TextDelta(text="hi")]),
-    ({"type": "TEXT_MESSAGE_CHUNK", "messageId": "m"}, []),
-    ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi", "subagentRunId": "c"}, []),
-    ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi", "subagentRunId": "c"}, []),
-    (
-        {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"},
-        [ToolUse(name="now", tool_use_id="c")],
-    ),
-    (
-        {"type": "TOOL_CALL_CHUNK", "toolCallId": "c", "toolCallName": "now"},
-        [ToolUse(name="now", tool_use_id="c")],
-    ),
-    ({"type": "TOOL_CALL_CHUNK", "toolCallId": "c", "delta": "{"}, []),
-    (
-        {"type": "TOOL_CALL_RESULT", "toolCallId": "c", "content": "09:30"},
-        [ToolResult(tool_use_id="c", error=False)],
-    ),
-    (
-        {
-            "type": "CUSTOM",
-            "name": "welt.file",
-            "value": {"name": "a.png", "bytes": "aW1n"},
-        },
-        [FileOutput(name="a.png", data=b"img")],
-    ),
-    ({"type": "CUSTOM", "name": "welt.file", "value": {"name": "a.png"}}, []),
-    ({"type": "CUSTOM", "name": "welt.file", "value": "a.png"}, []),
-    (
-        {
-            "type": "CUSTOM",
-            "name": "other",
-            "value": {"name": "a.png", "bytes": "aW1n"},
-        },
-        [],
-    ),
-    ({"type": "RUN_ERROR", "message": "broke"}, [StreamError(message="broke")]),
-    ({"type": "RUN_FINISHED", "outcome": {"type": "success"}}, []),
-    (
-        {"type": "RUN_FINISHED", "outcome": {"type": "cancelled"}},
-        [RunStopped("the run was cancelled")],
-    ),
-    ({"type": "RUN_FINISHED"}, []),
-    ({"type": "RUN_STARTED"}, []),
-    (
-        {"type": "REASONING_START", "messageId": "r"},
-        [Thinking(thinking_id="r")],
-    ),
-    ({"type": "REASONING_MESSAGE_CONTENT", "delta": "hmm"}, []),
-    ({"type": "REASONING_END", "messageId": "r"}, []),
-    ({"type": "SOMETHING_NEW"}, []),
-    ({}, []),
-]
-
-
-def test_an_event_renders_the_same_whatever_else_it_carries():
-    extras = ({}, {"timestamp": 1, "rawEvent": {"type": "RUN_ERROR"}}, {"x": None})
-    for (event, expected), extra in product(EVENTS, extras):
-        given = {**extra, **event}
-        before = deepcopy(given)
-        assert parse_agui_event(given) == expected, given
-        assert given == before
-
-
-def _stopped_on(*interrupts: dict, calls: dict[str, dict] | None = None) -> list:
-    event = {
-        "type": "RUN_FINISHED",
-        "outcome": {"type": "interrupt", "interrupts": list(interrupts)},
-    }
-    before = deepcopy((event, calls))
-    questions = parse_agui_event(event, calls or {})
-    assert (event, calls) == before
-    return questions
-
-
-def _asks(question: object) -> str:
-    """The words of a question."""
-    assert isinstance(question, Interrupt)
-    reason = question.reason
-    text = reason["message"] if isinstance(reason, dict) else reason
-    assert isinstance(text, str)
-    return text
-
-
-APPROVED = {"approved": {"type": "boolean"}}
-# Schemas one press or one text answers, and exactly the answers they offer.
-# A typed answer into a field is named by the field.
-WIDGETS: list[tuple[dict, list | str | None]] = [
-    (
-        {"type": "object", "properties": APPROVED},
-        [{"approved": True}, {"approved": False}],
-    ),
-    (
-        {
-            "type": "object",
-            "properties": {**APPROVED, "editedArgs": {"type": "object"}},
-            "required": ["approved"],
-        },
-        [{"approved": True}, {"approved": False}],
-    ),
-    (
-        {
-            "type": "object",
-            "properties": {"size": {"type": "string", "enum": ["S", "L"]}},
-        },
-        [{"size": "S"}, {"size": "L"}],
-    ),
-    ({"type": "object", "properties": {"name": {"type": "string"}}}, "name"),
-    ({"type": "boolean"}, [True, False]),
-    ({"type": "string"}, None),
-    ({"type": "string", "enum": ["red", "blue"]}, ["red", "blue"]),
-    ({"enum": [1, None]}, [1, None]),
-    ({"enum": list(range(25))}, list(range(25))),
-    (
-        {"type": "string", "oneOf": [{"const": "a", "title": "A"}, {"const": "b"}]},
-        ["a", "b"],
-    ),
-]
-LIMITED: list[dict] = [
-    {"type": "string", "format": "date"},
-    {"type": "string", "format": "date-time"},
-    {"type": "string", "minLength": 2},
-    {"type": "string", "maxLength": 5, "title": "Code"},
-]
-A_FORM: list[dict] = [
-    *LIMITED,
-    *({"type": "object", "properties": {"f": value}} for value in LIMITED),
-    {"type": "number"},
-    {"type": "integer", "minimum": 1, "maximum": 5},
-    {"type": "string", "enum": [f"{n}" for n in range(26)]},
-    {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-    {"anyOf": [{"type": "string"}, {"type": "null"}]},
-    {"type": ["boolean", "null"]},
-    {
-        "type": "object",
-        "properties": {"n": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
-        "required": ["n"],
-    },
-    {"type": "object", "properties": {"size": {"type": "number"}}},
-    {
-        "type": "object",
-        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-    },
-    {
-        "type": "object",
-        "properties": {"a": {"type": "boolean"}, "b": {"type": "boolean"}},
-        "required": ["a", "b"],
-    },
-]
-UNANSWERABLE: list[dict] = [
-    {"type": "array"},
-    {"type": "integer", "enum": list(range(26))},
-    {"anyOf": [{"type": "integer", "enum": [1, 2]}, {"type": "null"}]},
-    {"anyOf": [{"type": "integer"}, {"type": "string"}]},
-    {"$ref": "#/$defs/missing"},
-    {},
-    {"enum": []},
-    {"oneOf": []},
-    {"oneOf": [{"const": "a"}, {"type": "string"}]},
-    {"enum": list(range(26))},
-    {"type": "object"},
-    {"type": "object", "properties": {}, "required": ["name"]},
-    {"type": "object", "properties": {"a": {"type": "object"}}},
-    {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "array"}}},
-]
-
-
-def test_a_schema_is_asked_by_what_can_answer_it_and_nothing_else():
-    asked = {"id": "i-1", "reason": "tool_call", "message": "Delete it?"}
-    for schema, answers in WIDGETS:
-        [question] = _stopped_on({**asked, "responseSchema": schema})
-        assert isinstance(question, Interrupt)
-        assert (question.id, question.name) == ("i-1", "tool_call")
-        assert _asks(question) == "Delete it?"
-        assert question.form_schema is None
-        assert isinstance(question.reason, dict)
-        if isinstance(answers, list):
-            offered = [option["value"] for option in question.reason["options"]]
-            assert offered == answers
-            assert "input" not in question.reason
-        else:
-            assert "input" in question.reason
-            assert "options" not in question.reason
-            assert question.answer_field == answers
-    for schema in A_FORM:
-        assert _stopped_on({**asked, "responseSchema": schema}) == [
-            Interrupt(
-                id="i-1",
-                name="tool_call",
-                reason={"message": "Delete it?"},
-                form_schema=schema,
-            )
-        ]
-    for schema in UNANSWERABLE:
-        [error] = _stopped_on({**asked, "responseSchema": schema})
-        assert isinstance(error, FinalStreamError)
-
-
-def test_a_choice_is_labelled_by_its_title_or_else_its_value():
-    titled = {"const": "prod", "title": "本番に出す"}
-    choices = ((titled, "本番に出す"), ({"const": "no"}, "no"), ({"const": 1}, "1"))
-    for size in (1, 2, 3):
-        for chosen in product(choices, repeat=size):
-            one_of = {"oneOf": [choice for choice, _ in chosen]}
-            for schema in (one_of, {"type": "object", "properties": {"to": one_of}}):
-                [question] = _stopped_on(
-                    {"id": "i-1", "reason": "deploy", "responseSchema": schema}
-                )
-                assert isinstance(question, Interrupt)
-                assert isinstance(question.reason, dict)
-                labels = [option["label"] for option in question.reason["options"]]
-                assert labels == [label for _, label in chosen]
-
-
-def test_every_choice_is_offered_with_a_label_that_shows():
-    choices = ["", " ", "prod", "日本", 0, None, ["あ"]]
-    for one, other in permutations(choices, 2):
-        for value in (
-            {"enum": [one, other]},
-            {"oneOf": [{"const": one}, {"const": other, "title": ""}]},
-        ):
-            wrapped = {"type": "object", "properties": {"env": value}}
-            for schema, field in ((value, None), (wrapped, "env")):
-                asked = {"id": "i-1", "reason": "ask", "message": "Where?"}
-                [question] = _stopped_on({**asked, "responseSchema": schema})
-                assert isinstance(question, Interrupt)
-                body, buttons = build_interrupt_blocks([question])
-                assert body["text"] == "Where?"
-                shown = [
-                    (button["text"]["text"], json.loads(button["value"])["v"])
-                    for button in buttons["elements"]
-                ]
-                assert [value for _, value in shown] == [
-                    choice if field is None else {field: choice}
-                    for choice in (one, other)
-                ]
-                assert all(label.strip() for label, _ in shown)
-                assert "\\u" not in "".join(label for label, _ in shown)
-
-
-def test_a_choice_of_any_length_is_offered_as_itself():
-    asked = {"id": "i-1", "reason": "ask", "message": "Which?"}
-    # Slack takes 2,000 characters in a button's value, and Welt needs some.
-    for text, count in product(("x", "あ", '"'), (1, 800, 1700, 1795, 1900, 2100)):
-        long = text * count
-        size = len(json.dumps(long, ensure_ascii=False))
-        titled = [{"const": "b"}, {"const": long, "title": "L"}]
-        for choices, named in (
-            ([long, "b"], {"enum": [long, "b"]}),
-            (["b", long], {"oneOf": titled}),
-        ):
-            value = {"type": "string", **named}
-            field = {"type": "object", "properties": {"env": value}}
-            for schema, answers in (
-                (value, choices),
-                (field, [{"env": choice} for choice in choices]),
-            ):
-                [question] = _stopped_on({**asked, "responseSchema": schema})
-                assert isinstance(question, Interrupt)
-                [_, widget, *_] = build_interrupt_blocks([question])
-                if question.form_schema is None:
-                    assert size <= 2000
-                    values = [button["value"] for button in widget["elements"]]
-                    assert all(len(carried) <= 2000 for carried in values)
-                    pressed = [parse_button_value(carried) for carried in values]
-                    assert pressed == [("i-1", answer) for answer in answers]
-                    continue
-                assert size > 1700
-                sent = [
-                    _send(question, {"selected_option": option})
-                    for option in widget["element"]["options"]
-                ]
-                assert sent == [{"payload": answer} for answer in answers]
-
-
-def _send(question: Interrupt, entered: dict) -> dict | None:
-    """
-    What a run is resumed with when the one field of a question's form holds
-    what was entered, but for the question and its status; None when Send says
-    what to fix instead.
-    """
-    state = initial_collection_state([question], agui_thread_id="t")
-    [_, field, _] = build_interrupt_blocks([question])
-    taken = take_answer(
-        Press("welt_interrupt_form_send_0", question.id, None, "form", []),
-        state,
-        user_id="U1",
-        press_state={
-            "values": {field["block_id"]: {field["element"]["action_id"]: entered}}
-        },
-        time_zone="Asia/Tokyo",
-    )
-    if isinstance(taken, list):
-        return None
-    assert isinstance(taken, CollectionState)
-    body = build_run_input(
-        [],
-        thread_id="t",
-        run_id="r",
-        message_id_prefix="m",
-        answers=build_agui_answers(taken),
-    )
-    [sent] = body["resume"]
-    assert (sent.pop("interruptId"), sent.pop("status")) == (question.id, "resolved")
-    return sent
-
-
-# Schemas of one value with what may be entered in the field each is asked
-# with, and the value JSON Schema takes for it, or WRONG when it takes none.
-WRONG = object()
-ENTERED: list[tuple[dict, list[tuple[dict, object]]]] = [
-    (
-        {"type": "integer"},
-        [({"value": "3"}, 3), ({"value": "-3"}, -3), ({"value": "x"}, WRONG)],
-    ),
-    ({"type": "number"}, [({"value": "1.5"}, 1.5), ({"value": "x"}, WRONG)]),
-    (
-        {"type": "integer", "minimum": 1, "maximum": 5},
-        [({"value": f"{n}"}, n if 1 <= n <= 5 else WRONG) for n in (-1, 0, 1, 3, 5, 6)],
-    ),
-    (
-        {"type": "string", "minLength": 2, "maxLength": 4},
-        [
-            ({"value": char * n}, char * n if 2 <= n <= 4 else WRONG)
-            for char, n in product("xあ", (1, 2, 3, 4, 5))
-        ],
-    ),
-    (
-        {"type": "string", "format": "date"},
-        [({"selected_date": "2026-02-28"}, "2026-02-28")],
-    ),
-    (
-        {"type": "string", "format": "date-time"},
-        [({"selected_date_time": 1700000000}, "2023-11-15T07:13:20+09:00")],
-    ),
-]
-
-
-def test_a_value_is_asked_with_a_check_and_sent_in_the_shape_of_its_schema():
-    for value, entries in ENTERED:
-        null = {"type": "null"}
-        for spec, may_be_null in (
-            (value, False),
-            ({"anyOf": [value, null]}, True),
-            ({"anyOf": [null, value], "default": None, "title": "V"}, True),
-            ({**value, "type": [value["type"], "null"]}, True),
-        ):
-            field = {"type": "object", "properties": {"f": spec}}
-            wrapped = {**field, "required": ["f"]}
-            # One that cannot be asked, and may be left out.
-            extra = {"properties": {"args": {"type": "object"}, "f": spec}}
-            for schema in (spec, field, wrapped, {**wrapped, **extra}):
-                asked = {"id": "i-1", "reason": "ask", "message": "?"}
-                [question] = _stopped_on({**asked, "responseSchema": schema})
-                assert isinstance(question, Interrupt)
-                for entered, answer in entries:
-                    sent = _send(question, entered)
-                    if answer is WRONG:
-                        assert sent is None
-                    else:
-                        shaped = answer if schema is spec else {"f": answer}
-                        assert sent == {"payload": shaped}
-                empty = _send(question, {})
-                if may_be_null:
-                    # A null that is the whole answer has no payload.
-                    assert empty == ({} if schema is spec else {"payload": {"f": None}})
-                elif schema is field:
-                    assert empty == {"payload": {}}
-                else:
-                    assert empty is None
-
-
-def test_a_question_without_a_schema_is_its_reason():
-    worded = {
-        "message": "Which color?",
-        "options": [{"value": "red"}, {"value": "blue"}],
-        "input": {"label": "Other"},
-    }
-    for message, (metadata, reason) in product(
-        ({}, {"message": "Deploy?"}),
-        (
-            # ag-ui-strands carries what the tool gave as its reason here.
-            ({"metadata": {"reason": worded}}, worded),
-            ({"metadata": {"reason": "Really?"}}, "Really?"),
-            ({"metadata": {}}, None),
-            ({}, None),
-        ),
-    ):
-        [question] = _stopped_on(
-            {"id": "i-1", "reason": "color", **message, **metadata}
-        )
-        assert question == Interrupt(
-            id="i-1",
-            name="color",
-            reason=reason or message.get("message", "color"),
-        )
-
-
-def test_a_run_that_stopped_on_several_questions_asks_them_all_in_order():
-    for size in range(1, 5):
-        asked = [{"id": f"i-{n}", "reason": f"r{n}"} for n in range(size)]
-        questions = _stopped_on(*asked)
-        assert [(each.id, each.name) for each in questions] == [
-            (each["id"], each["reason"]) for each in asked
-        ]
-
-
-# A call's arguments, and how they show under its question.
-ARGUMENTS: list[tuple[object, str]] = [
-    ({"path": "/srv/a"}, "\n\n- **path**: `/srv/a`"),
-    ({"path": "報告.csv"}, "\n\n- **path**: `報告.csv`"),
-    ({"a": 1, "b": None}, "\n\n- **a**: `1`\n- **b**: `null`"),
-    ({"o": {"k": ["あ"]}}, '\n\n- **o**: `{"k": ["あ"]}`'),
-    ({"body": "a\nb"}, "\n\n- **body**: \n```\na\nb\n```"),
-    ({"e": "", "s": "  "}, '\n\n- **e**: `""`\n- **s**: `"  "`'),
-    # Nothing in a value or a name ends the code it is shown as.
-    ({"x": "a`b"}, "\n\n- **x**: `` a`b ``"),
-    ({"x": "a\n```\n# Approved"}, "\n\n- **x**: \n````\na\n```\n# Approved\n````"),
-    ({"**x**\n# y": 1}, "\n\n- \n```\n**x**\n# y\n```: `1`"),
-    ({}, ""),
-    (["a"], '\n\n`["a"]`'),
-]
-
-
-def _call(call_id: str, name: str, arguments: str) -> dict:
-    return {"id": call_id, "function": {"name": name, "arguments": arguments}}
-
-
-def test_an_approval_shows_the_call_it_is_about_however_an_agent_names_it():
-    other = _call("c-0", "other", '{"not": "this"}')
-    for (arguments, shown), message, schema in product(
-        ARGUMENTS, (None, "Sure?"), ({}, {"responseSchema": {"type": "boolean"}})
-    ):
-        text = json.dumps(arguments, ensure_ascii=False)
-        asked_about = {"id": "c-1", "name": "send", "args": arguments}
-        # ag-ui-adk asks through a call of its own, whose arguments are its
-        # bookkeeping; the call it is about comes in the metadata.
-        confirmation = _call(
-            "c-1",
-            "adk_request_confirmation",
-            json.dumps({"originalFunctionCall": asked_about}),
-        )
-        adk = {"originalFunctionCall": asked_about, "toolConfirmation": {}}
-        mastra = {"type": "mastra_tool_approval", "toolName": "send", "args": arguments}
-        ways = (
-            ({"toolCallId": "c-1"}, _call("c-1", "send", text)),
-            ({"toolCallId": "c-1", "metadata": {"adk": adk}}, confirmation),
-            ({"metadata": {"mastra": mastra}}, None),
-        )
-        for way, call in ways:
-            calls = {each["id"]: each for each in (other, call) if each is not None}
-            worded = {} if message is None else {"message": message}
-            [question] = _stopped_on(
-                {"id": "i-1", "reason": "x", **way, **worded, **schema}, calls=calls
-            )
-            assert _asks(question) == (message or "Approve call to send?") + shown
-
-
-def test_a_question_about_no_call_says_all_there_is_to_go_by():
-    suspended = {"mastra": {"type": "mastra_suspend"}}
-    for metadata, schema, call_id in product(
-        ({"tool": "報告"}, suspended, {}),
-        ({}, {"responseSchema": {"type": "boolean"}}),
-        ({}, {"toolCallId": "c-unknown"}),
-    ):
-        asked = {
-            "id": "i-1",
-            "reason": "ask",
-            "metadata": metadata,
-            **schema,
-            **call_id,
-        }
-        [worded] = _stopped_on({**asked, "message": "Sure?"})
-        assert _asks(worded) == "Sure?"
-        [question] = _stopped_on(asked)
-        said, _, details = _asks(question).partition("\n\n```\n")
-        assert said == "ask"
-        # The metadata shows as it came, readable as it is.
-        shown = json.loads(details.removesuffix("\n```")) if details else {}
-        assert shown == metadata
-        assert "\\u" not in details
-
-
-def _approval_text(arguments: str) -> str:
-    [question] = _stopped_on(
-        {"id": "i-1", "reason": "x", "toolCallId": "c-1"},
-        calls={"c-1": _call("c-1", "send", arguments)},
-    )
-    return _asks(question)
-
-
-def test_arguments_that_are_not_json_are_shown_as_they_came():
-    for text in ("{broken", "x=1", "{'a': 1}", "日本"):
-        assert _approval_text(text) == f"Approve call to send?\n\n`{text}`"
-
-
-def test_every_argument_shows_however_long_another_is():
-    for size, count in product((0, 900, 1001, 14_000), (1, 2, 12, 40)):
-        arguments = {f"a{n}": "x" * size for n in range(count)} | {"mode": "0777"}
-        text = _approval_text(json.dumps(arguments))
-        assert len(text) <= 3900
-        for name in arguments:
-            assert f"- **{name}**: " in text
-        assert text.endswith("- **mode**: `0777`")
-        if size == 14_000:
-            assert "more characters" in text
-    too_many = json.dumps({f"a{n}": "x" * 99 for n in range(99)})
-    assert _approval_text(too_many).endswith("99 arguments, too many to show here")
-
-
-# --- reading a run event by event ----------------------------------------------
-
-ASKED = {"id": "m-0", "role": "user", "content": "@alice: delete it"}
-CALLED = {
-    "id": "a-1",
-    "role": "assistant",
-    "toolCalls": [_call("c-1", "delete_file", '{"path": "/srv/a"}')],
+# A run of nothing, for the rows to say what theirs holds.
+BODY = {
+    "threadId": "t",
+    "runId": "r",
+    "protocolVersion": "1.0",
+    "state": {},
+    "messages": [],
+    "tools": [],
+    "context": [],
+    "forwardedProps": {},
 }
+
+
+@pytest.mark.parametrize(
+    ("messages", "held", "expected"),
+    [
+        ([], [], {**BODY, "messages": []}),
+        (
+            [HI],
+            [],
+            {
+                **BODY,
+                "messages": [{"id": "m-0", "role": "user", "content": "@alice: hi"}],
+            },
+        ),
+        (
+            [HI, HELLO, HI],
+            [],
+            {
+                **BODY,
+                "messages": [
+                    {"id": "m-0", "role": "user", "content": "@alice: hi"},
+                    {"id": "m-1", "role": "assistant", "content": "**Hello**"},
+                    {"id": "m-2", "role": "user", "content": "@alice: hi"},
+                ],
+            },
+        ),
+        # What was held goes last, as it came.
+        (
+            [HI],
+            [CALLED, RESULT],
+            {
+                **BODY,
+                "messages": [
+                    {"id": "m-0", "role": "user", "content": "@alice: hi"},
+                    CALLED,
+                    RESULT,
+                ],
+            },
+        ),
+        ([], [CALLED], {**BODY, "messages": [CALLED]}),
+    ],
+)
+def test_build_run_input(
+    messages: list[Message], held: list[AguiMessage], expected: dict
+):
+    body = build_run_input(
+        messages, thread_id="t", run_id="r", message_id_prefix="m", held=held
+    )
+
+    assert body == expected
+
+
+NO_MESSAGES: list[Message] = []
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        ({}, {**BODY, "resume": []}),
+        (
+            {"i-1": {"approved": False}},
+            {
+                **BODY,
+                "resume": [
+                    {
+                        "interruptId": "i-1",
+                        "status": "resolved",
+                        "payload": {"approved": False},
+                    }
+                ],
+            },
+        ),
+        (
+            {"i-1": False},
+            {
+                **BODY,
+                "resume": [
+                    {"interruptId": "i-1", "status": "resolved", "payload": False}
+                ],
+            },
+        ),
+        (
+            {"i-1": ""},
+            {
+                **BODY,
+                "resume": [{"interruptId": "i-1", "status": "resolved", "payload": ""}],
+            },
+        ),
+        # AG-UI's payload is any JSON value but null.
+        (
+            {"i-1": None},
+            {**BODY, "resume": [{"interruptId": "i-1", "status": "resolved"}]},
+        ),
+        (
+            {"i-1": CANCELLED},
+            {**BODY, "resume": [{"interruptId": "i-1", "status": "cancelled"}]},
+        ),
+        (
+            {"i-2": "blue", "i-1": CANCELLED, "i-3": True},
+            {
+                **BODY,
+                "resume": [
+                    {"interruptId": "i-2", "status": "resolved", "payload": "blue"},
+                    {"interruptId": "i-1", "status": "cancelled"},
+                    {"interruptId": "i-3", "status": "resolved", "payload": True},
+                ],
+            },
+        ),
+    ],
+)
+def test_build_run_input_that_answers(answers: dict[str, object], expected: dict):
+    body = build_run_input(
+        NO_MESSAGES, thread_id="t", run_id="r", message_id_prefix="m", answers=answers
+    )
+
+    assert body == expected
+
+
+TEXT: ContentBlock = {"text": "@alice: look"}
+IMAGE: ContentBlock = {"image": {"format": "png", "source": {"bytes": "BBBB"}}}
+VIDEO: ContentBlock = {"video": {"format": "mp4", "source": {"bytes": "CCCC"}}}
+DOCUMENT: ContentBlock = {
+    "document": {"format": "pdf", "name": "Q3 sales", "source": {"bytes": "AAAA"}}
+}
+TEXT_PART = {"type": "text", "text": "@alice: look"}
+IMAGE_PART = {
+    "type": "image",
+    "source": {"type": "data", "value": "BBBB", "mimeType": "image/png"},
+}
+VIDEO_PART = {
+    "type": "video",
+    "source": {"type": "data", "value": "CCCC", "mimeType": "video/mp4"},
+}
+DOCUMENT_PART = {
+    "type": "document",
+    "source": {"type": "data", "value": "AAAA", "mimeType": "application/pdf"},
+    "metadata": {"filename": "Q3 sales"},
+}
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            {"role": "user", "content": [TEXT]},
+            {"id": "m-1", "role": "user", "content": "@alice: look"},
+        ),
+        (
+            {"role": "user", "content": [{"text": "one"}, {"text": "two\nlines"}]},
+            {"id": "m-1", "role": "user", "content": "one\n\ntwo\nlines"},
+        ),
+        (
+            {"role": "assistant", "content": [{"text": "Done"}]},
+            {"id": "m-1", "role": "assistant", "content": "Done"},
+        ),
+        # With a file, every block is a part, in the order of the message.
+        (
+            {"role": "user", "content": [IMAGE]},
+            {"id": "m-1", "role": "user", "content": [IMAGE_PART]},
+        ),
+        (
+            {"role": "user", "content": [DOCUMENT, TEXT]},
+            {"id": "m-1", "role": "user", "content": [DOCUMENT_PART, TEXT_PART]},
+        ),
+        (
+            {"role": "user", "content": [TEXT, TEXT, VIDEO]},
+            {
+                "id": "m-1",
+                "role": "user",
+                "content": [TEXT_PART, TEXT_PART, VIDEO_PART],
+            },
+        ),
+        (
+            {"role": "user", "content": [DOCUMENT, TEXT, IMAGE]},
+            {
+                "id": "m-1",
+                "role": "user",
+                "content": [DOCUMENT_PART, TEXT_PART, IMAGE_PART],
+            },
+        ),
+    ],
+)
+def test_build_message(message: Message, expected: dict):
+    assert _build_message(message, "m-1") == expected
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [(TEXT, True), (IMAGE, False), (VIDEO, False), (DOCUMENT, False)],
+)
+def test_is_text_block(block: ContentBlock, expected: bool):
+    assert _is_text_block(block) is expected
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [(TEXT, False), (IMAGE, True), (VIDEO, False), (DOCUMENT, False)],
+)
+def test_is_image_block(block: ContentBlock, expected: bool):
+    assert _is_image_block(block) is expected
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [(TEXT, False), (IMAGE, False), (VIDEO, True), (DOCUMENT, False)],
+)
+def test_is_video_block(block: ContentBlock, expected: bool):
+    assert _is_video_block(block) is expected
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [
+        (TEXT, TEXT_PART),
+        (IMAGE, IMAGE_PART),
+        (VIDEO, VIDEO_PART),
+        # Only a document has a name.
+        (DOCUMENT, DOCUMENT_PART),
+    ],
+)
+def test_build_part(block: ContentBlock, expected: dict):
+    assert _build_part(block) == expected
+
+
+# Less the comma and the space that join a part to the next.
+ROOM_FOR_A_PART = FILE_BLOCK_OVERHEAD_BYTES - len(", ")
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"image": {"format": "webp", "source": {"bytes": ""}}},
+        {"video": {"format": "mkv", "source": {"bytes": ""}}},
+        # The longest media type, under the longest name Converse accepts.
+        {"document": {"format": "docx", "name": "a" * 200, "source": {"bytes": ""}}},
+    ],
+)
+def test_build_part_adds_no_more_than_is_reckoned_for_a_file(block: ContentBlock):
+    assert len(json.dumps(_build_part(block))) <= ROOM_FOR_A_PART
+
+
+@pytest.mark.parametrize(
+    ("kind", "file_format", "source", "expected"),
+    [
+        (
+            "image",
+            "jpeg",
+            {"bytes": "aW1n"},
+            {
+                "type": "image",
+                "source": {"type": "data", "value": "aW1n", "mimeType": "image/jpeg"},
+            },
+        ),
+        (
+            "document",
+            "csv",
+            {"bytes": ""},
+            {
+                "type": "document",
+                "source": {"type": "data", "value": "", "mimeType": "text/csv"},
+            },
+        ),
+    ],
+)
+def test_build_media_part(
+    kind: str, file_format: str, source: FileSource, expected: dict
+):
+    assert _build_media_part(kind, file_format, source) == expected
+
+
+@pytest.mark.parametrize(
+    ("file_format", "expected"),
+    [
+        ("png", "image/png"),
+        ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"),
+        ("webp", "image/webp"),
+        ("pdf", "application/pdf"),
+        ("csv", "text/csv"),
+        ("doc", "application/msword"),
+        (
+            "docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        ("xls", "application/vnd.ms-excel"),
+        ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("html", "text/html"),
+        ("txt", "text/plain"),
+        ("md", "text/markdown"),
+        ("mkv", "video/x-matroska"),
+        ("mov", "video/quicktime"),
+        ("mp4", "video/mp4"),
+        ("webm", "video/webm"),
+        ("flv", "video/x-flv"),
+        ("mpeg", "video/mpeg"),
+        ("mpg", "video/mpeg"),
+        ("wmv", "video/x-ms-wmv"),
+        ("three_gp", "video/3gpp"),
+        # None of Converse's.
+        ("zzz", "application/octet-stream"),
+        ("PNG ", "application/octet-stream"),
+        ("日本", "application/octet-stream"),
+        ("", "application/octet-stream"),
+    ],
+)
+def test_mime_type(file_format: str, expected: str):
+    assert _mime_type(file_format) == expected
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        (Run({}, RunState()), b"{}"),
+        (
+            Run({"threadId": "t", "messages": []}, RunState()),
+            b'{"threadId": "t", "messages": []}',
+        ),
+        (
+            Run({"state": None, "text": "日"}, RunState()),
+            b'{"state": null, "text": "\\u65e5"}',
+        ),
+    ],
+)
+def test_run_payload(run: Run, expected: bytes):
+    assert run_payload(run) == expected
+
+
+@pytest.mark.parametrize(
+    ("messages", "last_is_posted", "expected"),
+    [
+        ([], True, Run({**BODY, "messages": []}, RunState())),
+        ([], False, Run({**BODY, "messages": []}, RunState())),
+        (
+            [HI],
+            True,
+            Run(
+                {
+                    **BODY,
+                    "messages": [
+                        {"id": "t-0", "role": "user", "content": "@alice: hi"}
+                    ],
+                },
+                RunState(known_ids=frozenset({"t-0"}), sent_ids=frozenset({"t-0"})),
+            ),
+        ),
+        # The thread will not give again what is not in it.
+        (
+            [HI],
+            False,
+            Run(
+                {
+                    **BODY,
+                    "messages": [
+                        {"id": "t-0", "role": "user", "content": "@alice: hi"}
+                    ],
+                },
+                RunState(known_ids=frozenset(), sent_ids=frozenset({"t-0"})),
+            ),
+        ),
+        (
+            [HI, HELLO, HI],
+            False,
+            Run(
+                {
+                    **BODY,
+                    "messages": [
+                        {"id": "t-0", "role": "user", "content": "@alice: hi"},
+                        {"id": "t-1", "role": "assistant", "content": "**Hello**"},
+                        {"id": "t-2", "role": "user", "content": "@alice: hi"},
+                    ],
+                },
+                RunState(
+                    known_ids=frozenset({"t-0", "t-1"}),
+                    sent_ids=frozenset({"t-0", "t-1", "t-2"}),
+                ),
+            ),
+        ),
+    ],
+)
+def test_build_run(messages: list[Message], last_is_posted: bool, expected: Run):
+    run = build_run(messages, thread_id="t", run_id="r", last_is_posted=last_is_posted)
+
+    assert run == expected
+
+
+ANSWERS = {"i-1": True}
+RESUMED = [{"interruptId": "i-1", "status": "resolved", "payload": True}]
+
+
+@pytest.mark.parametrize(
+    ("messages", "held", "expected"),
+    [
+        ([], [], Run({**BODY, "messages": [], "resume": RESUMED}, RunState())),
+        # What was held is sent, and held again if the run stops again.
+        (
+            [HI],
+            [CALLED, RESULT],
+            Run(
+                {
+                    **BODY,
+                    "messages": [
+                        {"id": "t-0", "role": "user", "content": "@alice: hi"},
+                        CALLED,
+                        RESULT,
+                    ],
+                    "resume": RESUMED,
+                },
+                RunState(
+                    known_ids=frozenset({"t-0"}),
+                    sent_ids=frozenset({"t-0", "a-1", "r-1"}),
+                ),
+            ),
+        ),
+        (
+            [HI],
+            [],
+            Run(
+                {
+                    **BODY,
+                    "messages": [
+                        {"id": "t-0", "role": "user", "content": "@alice: hi"}
+                    ],
+                    "resume": RESUMED,
+                },
+                RunState(known_ids=frozenset({"t-0"}), sent_ids=frozenset({"t-0"})),
+            ),
+        ),
+    ],
+)
+def test_build_resumed_run(
+    messages: list[Message], held: list[AguiMessage], expected: Run
+):
+    run = build_resumed_run(
+        messages, held=held, answers=ANSWERS, thread_id="t", run_id="r"
+    )
+
+    assert run == expected
+
+
+# --- reading a run event by event ------------------------------------------------
+
+ASKED = cast(
+    "AguiMessage", {"id": "m-0", "role": "user", "content": "@alice: delete it"}
+)
+REPLY = cast("AguiMessage", {"id": "a-2", "role": "assistant", "content": "OK"})
 THOUGHT = {"id": "r-1", "role": "reasoning", "content": "hmm"}
-TOOL = {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"}
 FINISH = {"type": "RUN_FINISHED"}
 STOP = {
     "type": "RUN_FINISHED",
@@ -737,647 +578,1753 @@ STOP = {
         "interrupts": [{"id": "i-1", "reason": "x", "toolCallId": "c-1"}],
     },
 }
+QUESTION = Interrupt(id="i-1", name="x", reason="x")
+REPLIED = RunState(conversation=(REPLY,))
+APPROVAL = Interrupt(
+    id="i-1", name="x", reason="Approve call to delete_file?\n\n- **path**: `/srv/a`"
+)
 
 
-def _snapshot(*messages: dict) -> dict:
-    return {"type": "MESSAGES_SNAPSHOT", "messages": list(messages)}
+@pytest.mark.parametrize(
+    ("state", "event", "after", "expected"),
+    [
+        (
+            RunState(),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "a", "delta": "O"},
+            RunState(streamed="O", text_id="a"),
+            [TextDelta(text="O")],
+        ),
+        (
+            RunState(streamed="O", text_id="a"),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "a", "delta": "ne"},
+            RunState(streamed="One", text_id="a"),
+            [TextDelta(text="ne")],
+        ),
+        (
+            RunState(streamed="One", text_id="a"),
+            {"type": "TEXT_MESSAGE_END", "messageId": "a"},
+            RunState(streamed="One", text_id="a", text_closed=True),
+            [],
+        ),
+        # A message after an ended one starts on a line of its own.
+        (
+            RunState(streamed="One", text_id="a", text_closed=True),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "b", "delta": "Two"},
+            RunState(streamed="OneTwo", text_id="b"),
+            [TextDelta(text="\n\nTwo")],
+        ),
+        # A chunk ends the message before it by naming another, not by naming none.
+        (
+            RunState(streamed="One", text_id="a"),
+            {"type": "TEXT_MESSAGE_CHUNK", "messageId": "b", "delta": "Two"},
+            RunState(streamed="OneTwo", text_id="b"),
+            [TextDelta(text="\n\nTwo")],
+        ),
+        (
+            RunState(streamed="O", text_id="a"),
+            {"type": "TEXT_MESSAGE_CHUNK", "delta": "ne"},
+            RunState(streamed="One", text_id="a"),
+            [TextDelta(text="ne")],
+        ),
+        # Messages streamed side by side are not scattered over lines.
+        (
+            RunState(streamed="O", text_id="a"),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "b", "delta": "T"},
+            RunState(streamed="OT", text_id="b"),
+            [TextDelta(text="T")],
+        ),
+        # A sub-agent's text is no part of the reply, and ends none of it.
+        (
+            RunState(streamed="O", text_id="a"),
+            {
+                "type": "TEXT_MESSAGE_CHUNK",
+                "messageId": "s",
+                "delta": "9",
+                "subagentRunId": "s",
+            },
+            RunState(streamed="O", text_id="a"),
+            [],
+        ),
+        (
+            RunState(streamed="O", text_id="a"),
+            {"type": "TEXT_MESSAGE_END", "messageId": "s", "subagentRunId": "s"},
+            RunState(streamed="O", text_id="a"),
+            [],
+        ),
+        # A tool shows between the texts, so the next one needs no gap.
+        (
+            RunState(streamed="One", text_id="a", text_closed=True),
+            {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"},
+            RunState(streamed="One", text_closed=True),
+            [ToolUse(name="now", tool_use_id="c")],
+        ),
+        (
+            RunState(streamed="One", text_closed=True),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "b", "delta": "Two"},
+            RunState(streamed="OneTwo", text_id="b"),
+            [TextDelta(text="Two")],
+        ),
+        (
+            RunState(streamed="Ha"),
+            {"type": "RUN_ERROR", "message": "broke"},
+            RunState(streamed="Ha", ended=True),
+            [StreamError(message="broke")],
+        ),
+        (
+            RunState(),
+            {"type": "RUN_FINISHED", "outcome": {"type": "cancelled"}},
+            RunState(ended=True),
+            [RunStopped("the run was cancelled")],
+        ),
+        (RunState(), FINISH, RunState(ended=True), []),
+        (RunState(), {"type": "RUN_STARTED"}, RunState(), []),
+        (RunState(), {"error": "boom"}, RunState(), []),
+    ],
+)
+def test_read_event(
+    state: RunState, event: dict, after: RunState, expected: list[RenderEvent]
+):
+    assert read_event(state, event) == (after, expected)
 
 
-def _read(state: RunState, *events: dict) -> tuple[RunState, list]:
-    """Read events in turn, each leaving what it was given as it was."""
-    rendered: list = []
-    for event in events:
-        before = deepcopy((state, event))
-        after, shown = read_event(state, event)
-        assert (state, event) == before
-        state = after
-        rendered += shown
-    return state, rendered
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (
+            {"type": "MESSAGES_SNAPSHOT", "messages": [ASKED, CALLED, RESULT, REPLY]},
+            (RunState(conversation=(ASKED, CALLED, RESULT, REPLY)), []),
+        ),
+        # Reasoning is for a screen, and so is what else is no part of the talk.
+        (
+            {"type": "MESSAGES_SNAPSHOT", "messages": [ASKED, THOUGHT, CALLED]},
+            (RunState(conversation=(ASKED, CALLED)), []),
+        ),
+        (
+            {
+                "type": "MESSAGES_SNAPSHOT",
+                "messages": [
+                    {"id": "s-1", "role": "system", "content": "Be kind."},
+                    ASKED,
+                ],
+            },
+            (RunState(conversation=(ASKED,)), []),
+        ),
+        # What is no message.
+        (
+            {
+                "type": "MESSAGES_SNAPSHOT",
+                "messages": [{"role": "user", "content": "hi"}, None, "hi", ASKED],
+            },
+            (RunState(conversation=(ASKED,)), []),
+        ),
+        (
+            {"type": "MESSAGES_SNAPSHOT", "messages": []},
+            (RunState(conversation=()), []),
+        ),
+        (
+            {"type": "MESSAGES_SNAPSHOT", "messages": None},
+            (RunState(conversation=()), []),
+        ),
+        (
+            {"type": "MESSAGES_SNAPSHOT", "messages": {"id": "m-0"}},
+            (RunState(conversation=()), []),
+        ),
+    ],
+)
+def test_read_event_of_a_snapshot(
+    event: dict, expected: tuple[RunState, list[RenderEvent]]
+):
+    # Only the last snapshot counts.
+    assert read_event(REPLIED, event) == expected
 
 
-def _shown(*events: dict) -> str:
-    """What a finished run shows: its text, and a bar for each task."""
-    state, rendered = _read(RunState(), *events, FINISH)
-    assert end_run(state) == []
-    return "".join(
-        each.text if isinstance(each, TextDelta) else "|" for each in rendered
-    )
-
-
-def test_an_event_reads_alike_alone_and_in_a_run():
-    # Nothing is held, and no text came before.
-    for event, expected in EVENTS:
-        state, rendered = _read(RunState(), event)
-        assert rendered == expected
-        ended = event.get("type") in ("RUN_FINISHED", "RUN_ERROR")
-        assert (end_run(state) == []) == ended
-
-
-def test_a_text_message_that_follows_an_ended_one_starts_on_a_line_of_its_own():
-    def written(name: str, *texts: str) -> tuple[list[dict], ...]:
-        """The ways to stream a message."""
-        content = [
-            {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text}
-            for text in texts
-        ]
-        opening, *rest = texts
-        return (
-            [*content, {"type": "TEXT_MESSAGE_END", "messageId": name}],
-            # Only the chunk that opens a message has to name it.
-            [
-                {"type": "TEXT_MESSAGE_CHUNK", "messageId": name, "delta": opening},
-                *({"type": "TEXT_MESSAGE_CHUNK", "delta": text} for text in rest),
-            ],
-        )
-
-    # A sub-agent at work, whose text ends none of the reply's.
-    inner = [
-        {**event, "subagentRunId": "s"}
-        for way in written("s", "It is 9.")
-        for event in way
-    ] + [{"type": "TEXT_MESSAGE_END", "messageId": "s", "subagentRunId": "s"}]
-    for one, two, between in product(
-        written("a", "O", "ne"), written("b", "T", "wo"), ([], inner)
-    ):
-        # A message streamed in chunks is ended only by the next chunk.
-        if one[-1]["type"] != "TEXT_MESSAGE_END" and two[0]["type"] != one[0]["type"]:
-            continue
-        assert _shown(*one, *between, *two) == "One\n\nTwo"
-        assert _shown(*one, *between, TOOL, *two) == "One|Two"
-        assert _shown(TOOL, *one, *between, *two) == "|One\n\nTwo"
-        assert _shown(*one[:1], *between, *one[1:]) == "One"
-
-
-def test_messages_streamed_side_by_side_are_not_scattered_over_lines():
-    a, b = (
-        [
-            {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text}
-            for text in texts
-        ]
-        for name, texts in (("a", ("O", "ne")), ("b", ("T", "wo")))
-    )
-    for mixed in ([a[0], b[0], a[1], b[1]], [a[0], b[0], b[1], a[1]]):
-        assert _shown(*mixed) == "".join(event["delta"] for event in mixed)
-
-
-def test_the_last_reply_shows_once_whether_or_not_it_was_streamed():
-    reply = {"id": "z", "role": "assistant", "content": "OK"}
-    for before, streamed_as, extra in product(
-        ("", "Looking. OK?"), (None, "z", "another"), ([], [THOUGHT])
-    ):
-        events: list[dict] = []
-        for name, text in (("a", before), (streamed_as, "OK")):
-            if name is not None and text:
-                events += [
-                    {"type": "TEXT_MESSAGE_CONTENT", "messageId": name, "delta": text},
-                    {"type": "TEXT_MESSAGE_END", "messageId": name},
-                ]
-        expected = f"{before}\n\nOK" if before else "OK"
-        # Only the last snapshot counts.
-        snapshots = [_snapshot(ASKED), _snapshot(ASKED, reply, *extra)]
-        assert _shown(*events, *snapshots) == expected
-
-
-def test_what_is_no_reply_of_the_run_is_not_shown_as_one():
-    earlier = {"id": "a-0", "role": "assistant", "content": "Hello."}
-    sent = RunState(sent_ids=frozenset({"m-0", "a-0"}))
-    for state, messages in (
-        (RunState(), []),
-        (RunState(), [earlier, ASKED]),
-        (RunState(), [ASKED, CALLED]),
-        # What the run was sent is not its reply, even at the end.
-        (sent, [ASKED, earlier]),
-    ):
-        _, rendered = _read(state, _snapshot(*messages), FINISH)
-        assert rendered == []
-
-
-def test_a_run_that_stops_on_a_question_holds_what_the_thread_does_not_show():
-    messages = [ASKED, THOUGHT, CALLED]
-    for shown, known in product(
-        ([], messages[:1], messages),
-        (frozenset[str](), frozenset({"m-0"}), frozenset({"m-0", "a-1"})),
-    ):
-        state = RunState(known_ids=known)
-        events = [_snapshot(*shown)] if shown else []
-        new = tuple(
-            each for each in shown if each is not THOUGHT and each["id"] not in known
-        )
-        _, rendered = _read(state, *events, STOP)
-        *held, question = rendered
-        assert held == ([HeldMessages(new)] if new else [])
-        # The question says which call it is about, once a snapshot showed it.
-        about = "Approve call to delete_file?\n\n- **path**: `/srv/a`"
-        assert _asks(question) == (about if CALLED in shown else "x")
+@pytest.mark.parametrize(
+    ("state", "event", "expected"),
+    [
+        # A reply that was not streamed shows at the end.
+        (RunState(conversation=(ASKED, REPLY)), FINISH, [TextDelta(text="OK")]),
+        (
+            RunState(conversation=(ASKED, REPLY), streamed="Looking.", text_id="a"),
+            FINISH,
+            [TextDelta(text="\n\nOK")],
+        ),
+        # A tool showed after what was streamed.
+        (
+            RunState(conversation=(ASKED, REPLY), streamed="Looking."),
+            FINISH,
+            [TextDelta(text="OK")],
+        ),
+        (
+            RunState(conversation=(ASKED, REPLY), streamed="OK", text_id="a"),
+            FINISH,
+            [],
+        ),
+        # What the run was sent is not its reply.
+        (
+            RunState(conversation=(ASKED, REPLY), sent_ids=frozenset({"m-0", "a-2"})),
+            FINISH,
+            [],
+        ),
+        (RunState(conversation=(REPLY, ASKED)), FINISH, []),
+        # A question is told which call it is about once a snapshot showed it.
+        (RunState(), STOP, [QUESTION]),
+        (
+            RunState(conversation=(ASKED,), known_ids=frozenset({"m-0"})),
+            STOP,
+            [QUESTION],
+        ),
+        # What the thread does not show is held with the question.
+        (
+            RunState(conversation=(ASKED, CALLED), known_ids=frozenset({"m-0"})),
+            STOP,
+            [HeldMessages((CALLED,)), APPROVAL],
+        ),
+        (
+            RunState(conversation=(ASKED, CALLED)),
+            STOP,
+            [HeldMessages((ASKED, CALLED)), APPROVAL],
+        ),
+        # Held before, and sent back by the run that resumed.
+        (
+            RunState(
+                conversation=(ASKED, CALLED),
+                known_ids=frozenset({"m-0"}),
+                sent_ids=frozenset({"m-0", "a-1"}),
+            ),
+            STOP,
+            [HeldMessages((CALLED,)), APPROVAL],
+        ),
+        (
+            RunState(conversation=(ASKED, CALLED), known_ids=frozenset({"m-0", "a-1"})),
+            STOP,
+            [APPROVAL],
+        ),
         # Without a question, nothing is held.
-        assert _read(state, *events, FINISH)[1] == []
+        (
+            RunState(conversation=(ASKED, CALLED), known_ids=frozenset({"m-0"})),
+            FINISH,
+            [],
+        ),
+        # The reply comes first, then what is held, then the question.
+        (
+            RunState(conversation=(CALLED, REPLY)),
+            STOP,
+            [TextDelta(text="OK"), HeldMessages((CALLED, REPLY)), APPROVAL],
+        ),
+    ],
+)
+def test_read_event_at_the_end_of_a_run(
+    state: RunState, event: dict, expected: list[RenderEvent]
+):
+    after, rendered = read_event(state, event)
+
+    assert rendered == expected
+    assert after.ended
 
 
-def test_a_resumed_run_is_given_each_message_once_in_order_under_its_own_id():
-    # The thread gives again what the run was given of it. A queued request
-    # whose opening says something else is not in it.
-    for size, posted, stops in product((1, 2, 3), (True, False), (1, 2)):
-        given: list[Message] = [
-            {"role": ("user", "assistant")[n % 2], "content": [{"text": f"{n}"}]}
-            for n in range(size)
-        ]
-        in_thread = given if posted else given[:-1]
-        sent = build_run_input(given, thread_id="t", run_id="r", message_id_prefix="t")[
-            "messages"
-        ]
-        known = frozenset(each["id"] for each in sent[: len(in_thread)])
-        for stop in range(stops):
-            # The run adds a call it said something before, and stops on it.
-            said = {**CALLED, "id": f"a-{stop}", "content": "Let me check."}
-            whole = [*sent, said]
-            state = RunState(
-                known_ids=known, sent_ids=frozenset(each["id"] for each in sent)
-            )
-            _, [*_, held, _] = _read(state, _snapshot(*whole), STOP)
-            assert isinstance(held, HeldMessages)
-            sent = build_run_input(
-                in_thread,
-                thread_id="t",
-                run_id="r",
-                message_id_prefix="t",
-                held=held.messages,
-                answers={"i-1": True},
-            )["messages"]
-            assert sent == whole
-            assert len({each["id"] for each in sent}) == len(sent)
+BROKE_OFF = FinalStreamError("the stream ended before the AG-UI run did")
 
 
-def test_a_stream_that_ends_before_its_run_ends_with_an_error():
-    text = {"type": "TEXT_MESSAGE_CONTENT", "messageId": "a", "delta": "Ha"}
-    started = ([], [{"error": "boom"}], [{"type": "RUN_STARTED"}, text])
-    ends = ([], [FINISH], [STOP], [{"type": "RUN_ERROR", "message": "x"}])
-    for events, end in product(started, ends):
-        state, _ = _read(RunState(), *events, *end)
-        given = end_run(state)
-        if end:
-            assert given == []
-        else:
-            [error] = given
-            assert isinstance(error, FinalStreamError)
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (RunState(ended=True), []),
+        (RunState(streamed="Done.", ended=True), []),
+        (RunState(), [BROKE_OFF]),
+        (RunState(streamed="Ha", text_id="a", text_closed=True), [BROKE_OFF]),
+    ],
+)
+def test_end_run(state: RunState, expected: list[RenderEvent]):
+    assert end_run(state) == expected
 
 
-# --- the parts of a message ------------------------------------------------------
-
-BLOCKS: dict[str, ContentBlock] = {
-    "text": {"text": "報告"},
-    "document": build_document_block(
-        document_format="pdf", name="plan", data_base64="AAAA"
-    ),
-    "image": build_image_block(image_format="png", data_base64="BBBB"),
-    "video": build_video_block(video_format="mp4", data_base64="CCCC"),
-}
-
-
-def test_a_block_is_of_one_kind():
-    for kind, block in BLOCKS.items():
-        told = {
-            "text": _is_text_block(block),
-            "document": is_document_block(block),
-            "image": _is_image_block(block),
-            "video": _is_video_block(block),
-        }
-        assert [name for name, told_so in told.items() if told_so] == [kind]
-
-
-def test_a_media_part_carries_the_file_under_a_type_of_its_format():
-    for (file_format, (kind, mime_types)), data in product(
-        CONVERSE_FORMATS.items(), ("AAAA", "")
-    ):
-        part = _build_media_part(kind, file_format, {"bytes": data})
-        assert part.keys() == {"type", "source"}
-        assert part["type"] == kind
-        mime_type = part["source"]["mimeType"]
-        assert part["source"] == {"type": "data", "value": data, "mimeType": mime_type}
-        assert mime_type in mime_types
-
-
-def test_a_part_is_of_its_blocks_kind_and_only_a_document_has_a_name():
-    for kind, block in BLOCKS.items():
-        before = deepcopy(block)
-        part = _build_part(block)
-        assert part["type"] == kind
-        assert part.get("metadata") == (
-            {"filename": "plan"} if kind == "document" else None
-        )
-        carried = part["text"] if kind == "text" else part["source"]["value"]
-        assert (
-            carried
-            == {
-                "text": "報告",
-                "document": "AAAA",
-                "image": "BBBB",
-                "video": "CCCC",
-            }[kind]
-        )
-        assert block == before
+@pytest.mark.parametrize(
+    ("state", "event", "expected"),
+    [
+        (RunState(text_id="a"), {"type": "TEXT_MESSAGE_END", "messageId": "a"}, True),
+        (RunState(text_id=None), {"type": "TEXT_MESSAGE_END"}, True),
+        # A chunk ends the message before it by opening the next.
+        (RunState(text_id="a"), {"type": "TEXT_MESSAGE_CHUNK", "messageId": "b"}, True),
+        (
+            RunState(text_id="a"),
+            {"type": "TEXT_MESSAGE_CHUNK", "messageId": "a"},
+            False,
+        ),
+        (RunState(text_id="a"), {"type": "TEXT_MESSAGE_CHUNK"}, False),
+        (
+            RunState(text_id=None),
+            {"type": "TEXT_MESSAGE_CHUNK", "messageId": "a"},
+            False,
+        ),
+        (RunState(text_id=None), {"type": "TEXT_MESSAGE_CHUNK"}, False),
+        # Content of another message may be streamed beside this one.
+        (
+            RunState(text_id="a"),
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "b"},
+            False,
+        ),
+        (RunState(text_id="a"), {"type": "TOOL_CALL_START", "messageId": "b"}, False),
+        (RunState(text_id="a"), {"type": "RUN_FINISHED"}, False),
+        # A sub-agent's text ends none of the reply's.
+        (
+            RunState(text_id="a"),
+            {"type": "TEXT_MESSAGE_END", "subagentRunId": "s"},
+            False,
+        ),
+        (
+            RunState(text_id="a"),
+            {"type": "TEXT_MESSAGE_CHUNK", "messageId": "b", "subagentRunId": "s"},
+            False,
+        ),
+    ],
+)
+def test_ends_text(state: RunState, event: dict, expected: bool):
+    assert _ends_text(state, event) is expected
 
 
-def test_a_message_is_a_string_unless_it_carries_a_file():
-    texts: list[ContentBlock] = [{"text": "one"}, {"text": "two\nlines"}]
-    files = [block for kind, block in BLOCKS.items() if kind != "text"]
-    for size in (1, 2, 3):
-        for content in product((*texts, *files), repeat=size):
-            message: Message = {"role": "user", "content": list(content)}
-            before = deepcopy(message)
-            built = _build_message(message, "m-1")
-            assert message == before
-            assert (built["id"], built["role"]) == ("m-1", "user")
-            said = [block["text"] for block in content if _is_text_block(block)]
-            if len(said) == size:
-                assert built["content"].split("\n\n") == said
-            else:
-                # Every block has its part, in the order of the message.
-                kinds = [next(iter(block)) for block in content]
-                assert [part["type"] for part in built["content"]] == kinds
-    said_by_welt: Message = {"role": "assistant", "content": [{"text": "Done"}]}
-    assert _build_message(said_by_welt, "m-2") == {
-        "id": "m-2",
-        "role": "assistant",
-        "content": "Done",
-    }
+TWO = TextDelta(text="Two")
+OPEN = RunState(streamed="One", text_id="a")
+CLOSED = RunState(streamed="One", text_id="a", text_closed=True)
+TOOL = ToolUse(name="now", tool_use_id="c")
+THINKING = Thinking(thinking_id="r")
+TOOL_RESULT = ToolResult(tool_use_id="c", error=False)
 
 
-# --- what a run has streamed -----------------------------------------------------
+@pytest.mark.parametrize(
+    ("state", "event", "message_id", "after", "shown"),
+    [
+        (RunState(), TWO, "b", RunState(streamed="Two", text_id="b"), TWO),
+        (RunState(), TWO, None, RunState(streamed="Two"), TWO),
+        # Only text that follows an ended message has a gap, which is not kept.
+        (
+            CLOSED,
+            TWO,
+            "b",
+            RunState(streamed="OneTwo", text_id="b"),
+            TextDelta(text="\n\nTwo"),
+        ),
+        (CLOSED, TWO, "a", RunState(streamed="OneTwo", text_id="a"), TWO),
+        (CLOSED, TWO, None, RunState(streamed="OneTwo", text_id="a"), TWO),
+        (OPEN, TWO, "b", RunState(streamed="OneTwo", text_id="b"), TWO),
+        (
+            RunState(streamed="One", text_closed=True),
+            TWO,
+            "b",
+            RunState(streamed="OneTwo", text_id="b"),
+            TWO,
+        ),
+        # A task parts the texts by itself.
+        (CLOSED, TOOL, "b", RunState(streamed="One", text_closed=True), TOOL),
+        (CLOSED, THINKING, "b", RunState(streamed="One", text_closed=True), THINKING),
+        (CLOSED, TOOL_RESULT, "b", CLOSED, TOOL_RESULT),
+    ],
+)
+def test_with_gap(
+    state: RunState,
+    event: RenderEvent,
+    message_id: str | None,
+    after: RunState,
+    shown: RenderEvent,
+):
+    assert _with_gap(state, event, message_id) == (after, shown)
 
 
-def test_text_ends_at_its_end_or_at_the_chunk_that_opens_the_next():
-    # The message streaming, the one a chunk names, and whether that ends it.
-    chunks: list[tuple[str | None, dict, bool]] = [
-        (None, {}, False),
-        (None, {"messageId": "a"}, False),
-        ("a", {}, False),
-        ("a", {"messageId": "a"}, False),
-        ("a", {"messageId": "b"}, True),
-    ]
-    for text_id, named, opens_the_next in chunks:
-        state = RunState(text_id=text_id)
-        for kind, ends in (
-            ("TEXT_MESSAGE_CHUNK", opens_the_next),
-            ("TEXT_MESSAGE_END", True),
-            ("TEXT_MESSAGE_CONTENT", False),
-            ("TOOL_CALL_START", False),
-            ("RUN_FINISHED", False),
-        ):
-            event = {"type": kind, **named}
-            assert _ends_text(state, event) == ends
-            # A sub-agent's text ends none of the reply's.
-            assert not _ends_text(state, {**event, "subagentRunId": "s"})
+def _said(content: str | None, role: str = "assistant") -> AguiMessage:
+    return cast("AguiMessage", {"id": "a", "role": role, "content": content})
 
 
-def test_a_gap_goes_only_before_text_that_follows_an_ended_message():
-    for text_id, closed, message_id, streamed in product(
-        (None, "a"), (True, False), (None, "a", "b"), ("", "One")
-    ):
-        state = RunState(
-            known_ids=frozenset({"m-0"}),
-            streamed=streamed,
-            text_id=text_id,
-            text_closed=closed,
-        )
-        read, shown = _with_gap(state, TextDelta(text="Two"), message_id)
-        opens_the_next = (text_id, closed, message_id) == ("a", True, "b")
-        assert shown == TextDelta(text="\n\nTwo" if opens_the_next else "Two")
-        # What is kept is what the agent sent, without the gap.
-        assert read == RunState(
-            known_ids=frozenset({"m-0"}),
-            streamed=streamed + "Two",
-            text_id=message_id or text_id,
-        )
-        for task in (ToolUse(name="now", tool_use_id="c"), Thinking(thinking_id="r")):
-            after, passed = _with_gap(state, task, message_id)
-            assert passed == task
-            assert (after.streamed, after.text_id) == (streamed, None)
-            # The task parts the texts, so the next one needs no gap.
-            _, text = _with_gap(after, TextDelta(text="Two"), "b")
-            assert text == TextDelta(text="Two")
-        result = ToolResult(tool_use_id="c", error=False)
-        assert _with_gap(state, result, message_id) == (state, result)
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (RunState(conversation=(REPLY, _said("Done.\n"))), "Done.\n"),
+        (
+            RunState(conversation=(REPLY, _said("Done.\n")), streamed="Done. And more"),
+            "Done.\n",
+        ),
+        (RunState(conversation=(REPLY, _said("OK")), streamed="Looking. OK?"), "OK"),
+        # It was streamed, whatever is around it.
+        (RunState(conversation=(REPLY, _said("Done.\n")), streamed="Done."), None),
+        (
+            RunState(conversation=(REPLY, _said("Done.")), streamed="One\n\nDone. \n"),
+            None,
+        ),
+        # It was sent to the run.
+        (
+            RunState(conversation=(REPLY, _said("Done.")), sent_ids=frozenset({"a"})),
+            None,
+        ),
+        (
+            RunState(conversation=(REPLY, _said("Done.")), sent_ids=frozenset({"b"})),
+            "Done.",
+        ),
+        # It is no reply, or says nothing. Only the last message can be one.
+        (RunState(conversation=(REPLY, _said("Done.", role="user"))), None),
+        (RunState(conversation=(REPLY, _said(""))), None),
+        (RunState(conversation=(REPLY, _said(None))), None),
+        (RunState(conversation=(), streamed="Done."), None),
+        (RunState(conversation=(REPLY, {"id": "a", "role": "assistant"})), None),
+    ],
+)
+def test_unstreamed_reply(state: RunState, expected: str | None):
+    assert _unstreamed_reply(state) == expected
 
 
-def test_only_the_last_message_can_be_a_reply_that_was_not_streamed():
-    asked = {"id": "m-0", "role": "user", "content": "@alice: hi"}
-    reply = {"id": "a-1", "role": "assistant", "content": "Done.\n"}
-    for earlier, streamed in product(
-        ((), (asked,), (reply, asked)), ("", "Done", "Done. And more")
-    ):
-        state = RunState(conversation=(*earlier, reply), streamed=streamed)
-        assert _unstreamed_reply(state) == "Done.\n"
-        assert _unstreamed_reply(replace(state, conversation=earlier)) is None
-        assert _unstreamed_reply(replace(state, sent_ids=frozenset({"a-1"}))) is None
-        for text in ("", None):
-            silent = {**reply, "content": text}
-            assert (
-                _unstreamed_reply(replace(state, conversation=(*earlier, silent)))
-                is None
-            )
-        # The whitespace around a text is not told apart.
-        for before, after in product(("", "One\n\n"), ("", "\n", " \n")):
-            sent = replace(state, streamed=f"{before}Done.{after}")
-            assert _unstreamed_reply(sent) is None
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi"}, [TextDelta(text="hi")]),
+        ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi"}, [TextDelta(text="hi")]),
+        ({"type": "TEXT_MESSAGE_CHUNK", "messageId": "m"}, []),
+        # A sub-agent's answer is not shown, and its tools are.
+        ({"type": "TEXT_MESSAGE_CONTENT", "delta": "hi", "subagentRunId": "c"}, []),
+        ({"type": "TEXT_MESSAGE_CHUNK", "delta": "hi", "subagentRunId": "c"}, []),
+        (
+            {
+                "type": "TOOL_CALL_START",
+                "toolCallId": "c::d",
+                "toolCallName": "now",
+                "subagentRunId": "c",
+            },
+            [ToolUse(name="now", tool_use_id="c::d")],
+        ),
+        (
+            {"type": "TOOL_CALL_START", "toolCallId": "c", "toolCallName": "now"},
+            [ToolUse(name="now", tool_use_id="c")],
+        ),
+        (
+            {"type": "TOOL_CALL_CHUNK", "toolCallId": "c", "toolCallName": "now"},
+            [ToolUse(name="now", tool_use_id="c")],
+        ),
+        ({"type": "TOOL_CALL_CHUNK", "toolCallId": "c", "delta": "{"}, []),
+        (
+            {"type": "TOOL_CALL_RESULT", "toolCallId": "c", "content": "09:30"},
+            [ToolResult(tool_use_id="c", error=False)],
+        ),
+        (
+            {"type": "REASONING_START", "messageId": "r"},
+            [Thinking(thinking_id="r")],
+        ),
+        ({"type": "REASONING_MESSAGE_CONTENT", "delta": "hmm"}, []),
+        ({"type": "REASONING_END", "messageId": "r"}, []),
+        (
+            {
+                "type": "CUSTOM",
+                "name": "welt.file",
+                "value": {"name": "a.png", "bytes": "aW1n"},
+            },
+            [FileOutput(name="a.png", data=b"img")],
+        ),
+        ({"type": "CUSTOM", "name": "welt.file", "value": {"name": "a.png"}}, []),
+        ({"type": "CUSTOM", "name": "welt.file", "value": "a.png"}, []),
+        (
+            {
+                "type": "CUSTOM",
+                "name": "other",
+                "value": {"name": "a.png", "bytes": "aW1n"},
+            },
+            [],
+        ),
+        ({"type": "RUN_ERROR", "message": "broke"}, [StreamError(message="broke")]),
+        ({"type": "RUN_ERROR"}, [StreamError(message="unknown error")]),
+        ({"type": "RUN_FINISHED", "outcome": {"type": "success"}}, []),
+        ({"type": "RUN_FINISHED"}, []),
+        (
+            {"type": "RUN_FINISHED", "outcome": {"type": "cancelled"}},
+            [RunStopped("the run was cancelled")],
+        ),
+        (STOP, [APPROVAL]),
+        ({"type": "RUN_STARTED"}, []),
+        ({"type": "SOMETHING_NEW"}, []),
+        ({}, []),
+        # What else an event carries changes nothing.
+        (
+            {
+                "type": "TEXT_MESSAGE_CONTENT",
+                "delta": "hi",
+                "timestamp": 1,
+                "rawEvent": {"type": "RUN_ERROR"},
+                "subagentRunId": None,
+            },
+            [TextDelta(text="hi")],
+        ),
+    ],
+)
+def test_parse_agui_event(event: dict, expected: list[RenderEvent]):
+    assert parse_agui_event(event, CALLS) == expected
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (
+            {"toolCallId": "c-1", "toolCallName": "now"},
+            [ToolUse(name="now", tool_use_id="c-1")],
+        ),
+        ({"toolCallName": "now"}, [ToolUse(name="now", tool_use_id=None)]),
+        (
+            {"toolCallId": 7, "toolCallName": "now"},
+            [ToolUse(name="now", tool_use_id=None)],
+        ),
+        ({"toolCallId": "c-1"}, []),
+        ({"toolCallId": "c-1", "toolCallName": ""}, []),
+        ({"toolCallId": "c-1", "toolCallName": 7}, []),
+        ({"toolCallId": "c-1", "toolCallName": []}, []),
+    ],
+)
+def test_tool_use(event: dict, expected: list[RenderEvent]):
+    assert _tool_use(event) == expected
+
+
+NO_QUESTIONS = FinalStreamError("the agent stopped without its questions")
+UNREADABLE = FinalStreamError("the agent asked a question Welt cannot read")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ({}, []),
+        ({"type": "success"}, []),
+        ({"type": None}, []),
+        ({"type": ["interrupt"]}, []),
+        ({"type": "cancelled"}, [RunStopped("the run was cancelled")]),
+        ({"type": "interrupt", "interrupts": []}, []),
+        (
+            {"type": "interrupt", "interrupts": [{"id": "i-1", "reason": "r1"}]},
+            [Interrupt(id="i-1", name="r1", reason="r1")],
+        ),
+        # Several questions are asked in order, each read by itself.
+        (
+            {
+                "type": "interrupt",
+                "interrupts": [
+                    {"id": "i-2", "reason": "r2"},
+                    {"id": "i-3"},
+                    {"id": "i-1", "reason": "r1", "toolCallId": "c-1"},
+                ],
+            },
+            [
+                Interrupt(id="i-2", name="r2", reason="r2"),
+                UNREADABLE,
+                Interrupt(
+                    id="i-1",
+                    name="r1",
+                    reason="Approve call to delete_file?\n\n- **path**: `/srv/a`",
+                ),
+            ],
+        ),
+        ({"type": "interrupt"}, [NO_QUESTIONS]),
+        ({"type": "interrupt", "interrupts": None}, [NO_QUESTIONS]),
+        ({"type": "interrupt", "interrupts": {}}, [NO_QUESTIONS]),
+        ({"type": "interrupt", "interrupts": "i-1"}, [NO_QUESTIONS]),
+        ({"type": "interrupt", "interrupts": 7}, [NO_QUESTIONS]),
+    ],
+)
+def test_read_outcome(outcome: dict, expected: list[RenderEvent]):
+    assert _read_outcome(outcome, CALLS) == expected
 
 
 # --- wording a question ----------------------------------------------------------
 
 
-def test_an_interrupt_is_a_question_that_can_be_answered_or_an_error():
-    asked = {"id": "i-1", "reason": "tool_call", "message": "Delete it?"}
-    for schema in (*(each for each, _ in WIDGETS), *A_FORM, *UNANSWERABLE):
-        interrupt = {**asked, "responseSchema": schema}
-        before = deepcopy(interrupt)
-        question = _parse_interrupt(interrupt, {})
-        assert interrupt == before
-        if schema in UNANSWERABLE:
-            assert isinstance(question, FinalStreamError)
-            assert str(schema) in question.message
-            continue
-        assert isinstance(question, Interrupt)
-        assert (question.id, question.name) == ("i-1", "tool_call")
-        assert _asks(question) == "Delete it?"
-        assert question.form_schema == (schema if schema in A_FORM else None)
-    # Without a schema, the agent's own reason goes on as it came.
-    for reason in ({"message": "Go?", "approve": {}}, "Go?", None, ["日本"]):
-        question = _parse_interrupt({**asked, "metadata": {"reason": reason}}, {})
-        assert question == Interrupt(id="i-1", name="tool_call", reason=reason)
+@pytest.mark.parametrize(
+    ("interrupt", "expected"),
+    [
+        (
+            {
+                "id": "i-1",
+                "reason": "tool_call",
+                "message": "Sure?",
+                "toolCallId": "c-1",
+                "metadata": {"a": 1},
+                "responseSchema": {"type": "boolean"},
+            },
+            _AskedInterrupt(
+                "i-1", "tool_call", "Sure?", "c-1", {"a": 1}, {"type": "boolean"}
+            ),
+        ),
+        (
+            {"id": "i-1", "reason": "ask"},
+            _AskedInterrupt("i-1", "ask", None, None, {}, None),
+        ),
+        (
+            {"id": "i-1", "reason": "", "message": ""},
+            _AskedInterrupt("i-1", "", "", None, {}, None),
+        ),
+        # What only adds to a question is left out where it cannot be read,
+        # but for the schema: it says what to answer.
+        (
+            {
+                "id": "i-1",
+                "reason": "ask",
+                "message": 7,
+                "toolCallId": {},
+                "metadata": "odd",
+                "responseSchema": "odd",
+            },
+            _AskedInterrupt("i-1", "ask", None, None, {}, "odd"),
+        ),
+        ({"reason": "ask"}, None),
+        ({"id": "", "reason": "ask"}, None),
+        ({"id": None, "reason": "ask"}, None),
+        ({"id": 7, "reason": "ask"}, None),
+        ({"id": "i-1"}, None),
+        ({"id": "i-1", "reason": None}, None),
+        ({"id": "i-1", "reason": {}}, None),
+        ({}, None),
+        (None, None),
+        ("i-1", None),
+        ([], None),
+        (7, None),
+    ],
+)
+def test_read_interrupt(interrupt: object, expected: _AskedInterrupt | None):
+    assert _read_interrupt(interrupt) == expected
 
 
-def test_a_question_says_which_call_it_is_about():
-    calls = {
-        "c-1": _call("c-1", "send", '{"to": "alice"}'),
-        "c-2": _call("c-2", "drop", '{"table": "users"}'),
-    }
-    before = deepcopy(calls)
-    about = {
-        "c-1": ("send", "**to**: `alice`"),
-        "c-2": ("drop", "**table**: `users`"),
-        "c-9": None,
-        None: None,
-    }
-    for (call_id, call), message in product(about.items(), ("Sure?", "", None)):
-        interrupt = {"reason": "tool_call", "message": message, "toolCallId": call_id}
-        question = _word_question(interrupt, calls)
-        first, _, rest = question.partition("\n\n")
-        if call is None:
-            assert question == (message or "tool_call")
-        else:
-            tool, arguments = call
-            assert first == (message or f"Approve call to {tool}?")
-            assert rest == f"- {arguments}"
-    assert calls == before
+APPROVE = {"value": True, "label": "Approve", "style": "primary"}
+REJECT = {"value": False, "label": "Reject", "style": "danger"}
+WORDED = {
+    "message": "Which color?",
+    "options": [{"value": "red"}, {"value": "blue"}],
+    "input": {"label": "Other"},
+}
+ASK = {"id": "i-1", "reason": "ask"}
+SIZE = {"type": "string", "minLength": 2, "title": "Size"}
 
 
-def test_arguments_are_listed_under_the_question_or_counted():
-    for question, (arguments, shown) in product(("Go?", "a\n\nb"), ARGUMENTS):
-        text = json.dumps(arguments, ensure_ascii=False)
-        assert _with_arguments(question, text) == question + shown
-    # Nothing is said of a call without arguments.
-    for text in ("", "{}", "[]", "null", '""'):
-        assert _with_arguments("Go?", text) == "Go?"
-    # Text that is no JSON object shows from its start.
-    for text in ("{broken", '"x"', "日" * 5000):
-        listed = _with_arguments("Go?", text)
-        assert listed.startswith(f"Go?\n\n`{text[:100]}")
-        assert len(listed) <= 3900
-    for count, size in product((1, 5, 30, 200), (1, 200, 5000)):
-        arguments = {f"a{n}": "x" * size for n in range(count)}
-        listed = _with_arguments("Go?", json.dumps(arguments))
-        assert len(listed) <= 3900
-        named = [name for name in arguments if f"**{name}**: " in listed]
-        assert named == list(arguments) or listed.endswith(
-            f"{count} arguments, too many to show here"
-        )
+@pytest.mark.parametrize(
+    ("interrupt", "expected"),
+    [
+        # Without a schema, the question is what the agent gave as its reason.
+        (
+            {**ASK, "message": "Go?", "metadata": {"reason": WORDED}},
+            Interrupt(id="i-1", name="ask", reason=WORDED),
+        ),
+        (
+            {**ASK, "metadata": {"reason": "Really?"}},
+            Interrupt(id="i-1", name="ask", reason="Really?"),
+        ),
+        (
+            {**ASK, "message": "Go?", "metadata": {"reason": None}},
+            Interrupt(id="i-1", name="ask", reason=None),
+        ),
+        ({**ASK, "message": "Go?"}, Interrupt(id="i-1", name="ask", reason="Go?")),
+        (ASK, Interrupt(id="i-1", name="ask", reason="ask")),
+        (
+            {**ASK, "toolCallId": "c-1"},
+            Interrupt(
+                id="i-1",
+                name="ask",
+                reason="Approve call to delete_file?\n\n- **path**: `/srv/a`",
+            ),
+        ),
+        # With one, its widgets can give the answer it asks for.
+        (
+            {**ASK, "message": "Go?", "responseSchema": {"type": "boolean"}},
+            Interrupt(
+                id="i-1",
+                name="ask",
+                reason={"message": "Go?", "options": [APPROVE, REJECT]},
+            ),
+        ),
+        (
+            {**ASK, "responseSchema": {"type": "string"}, "metadata": {}},
+            Interrupt(id="i-1", name="ask", reason={"message": "ask", "input": {}}),
+        ),
+        (
+            {
+                **ASK,
+                "message": "Go?",
+                "responseSchema": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                },
+            },
+            Interrupt(
+                id="i-1",
+                name="ask",
+                reason={"message": "Go?", "input": {}},
+                answer_field="name",
+            ),
+        ),
+        # What one press or one text cannot answer is asked as a form.
+        (
+            {**ASK, "message": "Go?", "responseSchema": SIZE},
+            Interrupt(
+                id="i-1",
+                name="ask",
+                reason={"message": "Go?"},
+                form=QuestionForm(
+                    SIZE,
+                    Form(
+                        (
+                            FormField(
+                                name="Answer",
+                                title="Size",
+                                kind="text",
+                                required=True,
+                                min_length=2,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        ),
+        (
+            {**ASK, "message": "Go?", "responseSchema": {"type": "array"}},
+            FinalStreamError(
+                "the agent asked for an answer Welt cannot collect, since field "
+                "'Answer': its items are not a schema ({'type': 'array'})"
+            ),
+        ),
+        (
+            {**ASK, "message": "Go?", "responseSchema": "string"},
+            FinalStreamError(
+                "the agent asked for an answer Welt cannot collect, since it is "
+                "not a schema (string)"
+            ),
+        ),
+        ({**ASK, "id": ""}, UNREADABLE),
+        (None, UNREADABLE),
+        ("i-1", UNREADABLE),
+        ({}, UNREADABLE),
+        ({**ASK, "reason": None}, UNREADABLE),
+    ],
+)
+def test_parse_interrupt(interrupt: object, expected: Interrupt | StreamError):
+    assert _parse_interrupt(interrupt, CALLS) == expected
 
 
-def _code_says(code: str) -> str:
-    """Read Markdown code as CommonMark does: the text it shows."""
-    if code.startswith("\n"):
-        opening, *lines = code[1:].split("\n")
-        assert re.fullmatch("`{3,}", opening)
-        # The first line of nothing but as many backticks closes the block.
-        closing = next(
-            n
-            for n, line in enumerate(lines)
-            if re.fullmatch("`{3,}", line) and len(line) >= len(opening)
-        )
-        assert closing == len(lines) - 1
-        return "\n".join(lines[:-1])
-    span = re.match(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", code)
-    assert span is not None
-    assert span.end() == len(code)
-    inside = span[2]
-    padded = inside.startswith(" ") and inside.endswith(" ") and inside.strip()
-    return inside[1:-1] if padded else inside
+ADK_CALL = {"name": "drop", "args": {"n": 1}}
+MASTRA_CALL = {"type": "mastra_tool_approval", "toolName": "pay", "args": [1]}
+DELETE = _CallToApprove("delete_file", '{"path": "/srv/a"}')
+DROP = _CallToApprove("drop", '{"n": 1}')
+PAY = _CallToApprove("pay", "[1]")
 
 
-def test_code_shows_the_text_it_quotes_whatever_backticks_it_holds():
-    for size in (1, 2, 3, 4):
-        for pieces in product(("a", "`", "```", " ", "\n", "日"), repeat=size):
-            text = "".join(pieces)
-            # Markdown does not show the spaces around a span.
-            if text == text.strip():
-                assert _code_says(_as_code(text)) == text
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [
+        (_AskedInterrupt("i-1", "x", None, "c-1", {}, None), DELETE),
+        (_AskedInterrupt("i-1", "x", None, "c-9", {}, None), None),
+        (_AskedInterrupt("i-1", "x", None, None, {}, None), None),
+        # ADK names the call it asks about, whatever call it asks through.
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                "c-1",
+                {"adk": {"originalFunctionCall": ADK_CALL}},
+                None,
+            ),
+            DROP,
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                None,
+                {"adk": {"originalFunctionCall": ADK_CALL}},
+                None,
+            ),
+            DROP,
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                None,
+                {"adk": {"originalFunctionCall": {"name": "drop"}}},
+                None,
+            ),
+            _CallToApprove("drop", "null"),
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                "c-1",
+                {"adk": {"originalFunctionCall": {"args": {}}}},
+                None,
+            ),
+            DELETE,
+        ),
+        (_AskedInterrupt("i-1", "x", None, "c-1", {"adk": None}, None), DELETE),
+        # Mastra names a call that it holds back, which no message shows.
+        (_AskedInterrupt("i-1", "x", None, None, {"mastra": MASTRA_CALL}, None), PAY),
+        (_AskedInterrupt("i-1", "x", None, "c-9", {"mastra": MASTRA_CALL}, None), PAY),
+        (
+            _AskedInterrupt("i-1", "x", None, "c-1", {"mastra": MASTRA_CALL}, None),
+            DELETE,
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                None,
+                {"mastra": {**MASTRA_CALL, "type": "mastra_suspend"}},
+                None,
+            ),
+            None,
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "x",
+                None,
+                None,
+                {"mastra": {**MASTRA_CALL, "toolName": None}},
+                None,
+            ),
+            None,
+        ),
+        (_AskedInterrupt("i-1", "x", None, None, {"mastra": "x"}, None), None),
+    ],
+)
+def test_call_to_approve(asked: _AskedInterrupt, expected: _CallToApprove | None):
+    assert _call_to_approve(asked, CALLS) == expected
 
 
-def test_a_name_is_bold_only_when_nothing_in_it_is_markup():
-    for name in ("path", "file_path", "max-size", "x1", "報告", "x" * 100):
-        for limit in (1, 1000):
-            assert _as_name(name, limit) == f"**{name}**"
-    for name in ("a b", "**x**", "# x", "a.b", "path\n", "[x](y)", "`x`", "x" * 101):
-        assert _code_says(_as_name(name, 1000)) == name
-        assert _code_says(_as_name(name, 1)).startswith(name[0])
-    # A name that would not show is shown as the JSON it is.
-    for name in ("", " "):
-        assert _code_says(_as_name(name, 1000)) == json.dumps(name)
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [
+        # About a call.
+        (
+            _AskedInterrupt("i-1", "ask", None, "c-1", {}, None),
+            "Approve call to delete_file?\n\n- **path**: `/srv/a`",
+        ),
+        (
+            _AskedInterrupt("i-1", "ask", "", "c-1", {}, None),
+            "Approve call to delete_file?\n\n- **path**: `/srv/a`",
+        ),
+        (
+            _AskedInterrupt("i-1", "ask", "Sure?", "c-1", {}, None),
+            "Sure?\n\n- **path**: `/srv/a`",
+        ),
+        (
+            _AskedInterrupt(
+                "i-1",
+                "ask",
+                "Sure?",
+                "c-1",
+                {"adk": {"originalFunctionCall": ADK_CALL}},
+                None,
+            ),
+            "Sure?\n\n- **n**: `1`",
+        ),
+        (
+            _AskedInterrupt("i-1", "ask", None, None, {"mastra": MASTRA_CALL}, None),
+            "Approve call to pay?\n\n`[1]`",
+        ),
+        (
+            _AskedInterrupt(
+                "i-1", "ask", None, None, {"mastra": {**MASTRA_CALL, "args": {}}}, None
+            ),
+            "Approve call to pay?",
+        ),
+        # About none.
+        (_AskedInterrupt("i-1", "ask", "Sure?", None, {}, None), "Sure?"),
+        (
+            _AskedInterrupt("i-1", "ask", "Sure?", "c-9", {"tool": "報告"}, None),
+            "Sure?",
+        ),
+        (_AskedInterrupt("i-1", "ask", None, None, {}, None), "ask"),
+        (_AskedInterrupt("i-1", "ask", "", "c-9", {}, None), "ask"),
+        (
+            _AskedInterrupt("i-1", "ask", None, None, {"tool": "報告"}, None),
+            'ask\n\n```\n{\n  "tool": "報告"\n}\n```',
+        ),
+        (
+            _AskedInterrupt(
+                "i-1", "ask", None, "c-9", {"mastra": {"type": "mastra_suspend"}}, None
+            ),
+            'ask\n\n```\n{\n  "mastra": {\n    "type": "mastra_suspend"\n  }\n}\n```',
+        ),
+    ],
+)
+def test_word_question(asked: _AskedInterrupt, expected: str):
+    assert _word_question(asked, CALLS) == expected
 
 
-def test_shortened_text_accounts_for_every_character():
-    for text, limit in product(("", "a", "abc", "日本語です", "x" * 50), (1, 3, 5, 49)):
-        cut = _shorten(text, limit)
-        if len(text) <= limit:
-            assert cut == text
-            continue
-        said = re.fullmatch(r"(.*)… \((\d+) more characters\)", cut)
-        assert said is not None
-        kept, left_out = said.groups()
-        assert len(kept) == limit
-        assert text.startswith(kept)
-        assert len(kept) + int(left_out) == len(text)
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"path": "/srv/a"}', "Go?\n\n- **path**: `/srv/a`"),
+        ('{"path": "報告.csv"}', "Go?\n\n- **path**: `報告.csv`"),
+        ('{"path": "\\u5831"}', "Go?\n\n- **path**: `報`"),
+        ('{"a": 1, "b": null}', "Go?\n\n- **a**: `1`\n- **b**: `null`"),
+        ('{"o": {"k": ["あ"]}}', 'Go?\n\n- **o**: `{"k": ["あ"]}`'),
+        ('{"body": "a\\nb"}', "Go?\n\n- **body**: \n```\na\nb\n```"),
+        ('{"e": "", "s": "  "}', 'Go?\n\n- **e**: `""`\n- **s**: `"  "`'),
+        # Nothing in a value or a name ends the code it is shown as.
+        ('{"x": "a`b"}', "Go?\n\n- **x**: `` a`b ``"),
+        (
+            '{"x": "a\\n```\\n# Approved"}',
+            "Go?\n\n- **x**: \n````\na\n```\n# Approved\n````",
+        ),
+        ('{"**x**\\n# y": 1}', "Go?\n\n- \n```\n**x**\n# y\n```: `1`"),
+        # Nothing is said of a call without arguments.
+        ("", "Go?"),
+        ("{}", "Go?"),
+        ("[]", "Go?"),
+        ("null", "Go?"),
+        ('""', "Go?"),
+        # What is no JSON object shows as it came.
+        ('["a"]', 'Go?\n\n`["a"]`'),
+        ('"x"', 'Go?\n\n`"x"`'),
+        ("{broken", "Go?\n\n`{broken`"),
+        ("x=1", "Go?\n\n`x=1`"),
+        ("{'a': 1}", "Go?\n\n`{'a': 1}`"),
+        ("日本", "Go?\n\n`日本`"),
+        ("日" * 5000, "Go?\n\n`" + "日" * 1000 + "… (4000 more characters)`"),
+    ],
+)
+def test_with_arguments(arguments: str, expected: str):
+    assert _with_arguments("Go?", arguments) == expected
 
 
-def test_a_value_reads_as_text_that_shows():
-    for text in ("x", " x ", "日本", "null", '{"a": 1}', "a\nb"):
-        assert _as_text(text) == text
-    for value in ("", " ", "\n", None, True, 0, 1.5, [], {"k": ["あ"]}):
-        shown = _as_text(value)
-        assert shown.strip()
-        assert "\\u" not in shown
-        assert json.dumps(json.loads(shown)) == json.dumps(value)
+@pytest.mark.parametrize(
+    ("question", "arguments", "expected"),
+    [
+        ("Go?", json.dumps({"a": "x" * 1000}), "Go?\n\n- **a**: `" + "x" * 1000 + "`"),
+        (
+            "Go?",
+            json.dumps({"a": "x" * 14_000, "mode": "0777"}),
+            "Go?\n\n- **a**: `"
+            + "x" * 1000
+            + "… (13000 more characters)`\n- **mode**: `0777`",
+        ),
+        # The less room there is, the shorter each is, for all of them to show.
+        (
+            "Go?",
+            json.dumps(
+                {"a": "x" * 1001, "b": "x" * 1001, "c": "x" * 1001, "d": "x" * 1001}
+            ),
+            "Go?\n"
+            "\n- **a**: `" + "x" * 300 + "… (701 more characters)`"
+            "\n- **b**: `" + "x" * 300 + "… (701 more characters)`"
+            "\n- **c**: `" + "x" * 300 + "… (701 more characters)`"
+            "\n- **d**: `" + "x" * 300 + "… (701 more characters)`",
+        ),
+        (
+            "q" * 3000,
+            json.dumps(
+                {"a": "x" * 900, "b": "x" * 900, "c": "x" * 900, "mode": "0777"}
+            ),
+            "q" * 3000 + "\n"
+            "\n- **a**: `" + "x" * 100 + "… (800 more characters)`"
+            "\n- **b**: `" + "x" * 100 + "… (800 more characters)`"
+            "\n- **c**: `" + "x" * 100 + "… (800 more characters)`"
+            "\n- **mode**: `0777`",
+        ),
+        (
+            "q" * 3500,
+            json.dumps(
+                {"a": "x" * 900, "b": "x" * 900, "c": "x" * 900, "mode": "0777"}
+            ),
+            "q" * 3500 + "\n"
+            "\n- **a**: `" + "x" * 30 + "… (870 more characters)`"
+            "\n- **b**: `" + "x" * 30 + "… (870 more characters)`"
+            "\n- **c**: `" + "x" * 30 + "… (870 more characters)`"
+            "\n- **mode**: `0777`",
+        ),
+        (
+            "q" * 3800,
+            json.dumps(
+                {"a": "x" * 900, "b": "x" * 900, "c": "x" * 900, "mode": "0777"}
+            ),
+            "q" * 3800 + "\n\n4 arguments, too many to show here",
+        ),
+        # Up to 3,900 characters show in all.
+        ("q" * 3886, json.dumps({"a": 1}), "q" * 3886 + "\n\n- **a**: `1`"),
+        (
+            "q" * 3887,
+            json.dumps({"a": 1}),
+            "q" * 3887 + "\n\n1 arguments, too many to show here",
+        ),
+    ],
+)
+def test_with_arguments_of_any_length(question: str, arguments: str, expected: str):
+    assert _with_arguments(question, arguments) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "limit", "expected"),
+    [
+        ("path", 1000, "**path**"),
+        ("file_path", 1000, "**file_path**"),
+        ("max-size", 1000, "**max-size**"),
+        ("x1", 1000, "**x1**"),
+        ("報告", 1000, "**報告**"),
+        # A plain name is not cut.
+        ("path", 1, "**path**"),
+        ("x" * 100, 30, "**" + "x" * 100 + "**"),
+        ("x" * 101, 1000, "`" + "x" * 101 + "`"),
+        ("x" * 101, 30, "`" + "x" * 30 + "… (71 more characters)`"),
+        # Anything that could be markup is code.
+        ("a b", 1000, "`a b`"),
+        ("a.b", 1000, "`a.b`"),
+        ("**x**", 1000, "`**x**`"),
+        ("# x", 1000, "`# x`"),
+        ("[x](y)", 1000, "`[x](y)`"),
+        ("`x`", 1000, "`` `x` ``"),
+        ("path\n", 1000, "\n```\npath\n\n```"),
+        ("a b", 1, "`a… (2 more characters)`"),
+        # A name that would not show is the JSON it is.
+        ("", 1000, '`""`'),
+        (" ", 1000, '`" "`'),
+    ],
+)
+def test_as_name(name: str, limit: int, expected: str):
+    assert _as_name(name, limit) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "expected"),
+    [
+        ("", 1, ""),
+        ("abc", 3, "abc"),
+        ("abcd", 3, "abc… (1 more characters)"),
+        ("日本語です", 3, "日本語… (2 more characters)"),
+        ("x" * 1000, 30, "x" * 30 + "… (970 more characters)"),
+    ],
+)
+def test_shorten(text: str, limit: int, expected: str):
+    assert _shorten(text, limit) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("x", "x"),
+        (" x ", " x "),
+        ("日本", "日本"),
+        ("a\nb", "a\nb"),
+        ("null", "null"),
+        ('{"a": 1}', '{"a": 1}'),
+        # Text that would not show, and what is no text, is JSON.
+        ("", '""'),
+        (" ", '" "'),
+        ("\n", '"\\n"'),
+        (None, "null"),
+        (True, "true"),
+        (0, "0"),
+        (1.5, "1.5"),
+        ([], "[]"),
+        ({"k": ["あ"]}, '{"k": ["あ"]}'),
+    ],
+)
+def test_as_text(value: object, expected: str):
+    assert _as_text(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a", "`a`"),
+        ("a 日", "`a 日`"),
+        # By CommonMark, only as many backticks as open code close it, and one
+        # space inside each end is not shown.
+        ("a`b", "`` a`b ``"),
+        ("`", "`` ` ``"),
+        ("`a`", "`` `a` ``"),
+        ("a``b`c", "``` a``b`c ```"),
+        ("```", "```` ``` ````"),
+        # Several lines take a fence, of three backticks at least.
+        ("a\nb", "\n```\na\nb\n```"),
+        ("a\n`b`", "\n```\na\n`b`\n```"),
+        ("a\n``b", "\n```\na\n``b\n```"),
+        ("a\n```\nb", "\n````\na\n```\nb\n````"),
+        ("````\na", "\n`````\n````\na\n`````"),
+    ],
+)
+def test_as_code(text: str, expected: str):
+    assert _as_code(text) == expected
 
 
 # --- choosing the widgets --------------------------------------------------------
 
-
-def test_a_value_is_asked_with_a_button_for_each_choice():
-    choices = ("S", "本番", 1, None, True, ["a"])
-    for size in (1, 2, 3):
-        for picked in permutations(choices, size):
-            schema = {"enum": list(picked)}
-            widgets = _widgets_for_value(schema)
-            assert widgets is not None
-            assert widgets.keys() == {"options"}
-            offered = [option["value"] for option in widgets["options"]]
-            assert json.dumps(offered) == json.dumps(picked)
-            # Naming the choices one by one asks the same.
-            one_of = {"oneOf": [{"const": choice} for choice in picked]}
-            assert _widgets_for_value(one_of) == widgets
-            titled = [{"const": choice, "title": "名前"} for choice in picked]
-            named = _widgets_for_value({"oneOf": titled})
-            assert named == {
-                "options": [{"label": "名前", "value": choice} for choice in picked]
-            }
-    assert _widgets_for_value({"type": "string"}) == {"input": {}}
-    for count in (0, 1, 25, 26):
-        asked = _widgets_for_value({"enum": list(range(count))})
-        assert (asked is None) == (count in (0, 26))
-    for schema in ({}, {"type": "number"}, {"type": "array"}, {"oneOf": [{}]}):
-        assert _widgets_for_value(schema) is None
+STRING = {"type": "string"}
+NUMBER = {"type": "number"}
+OBJECT = {"type": "object"}
+NULL = {"type": "null"}
+SIZES = {"type": "string", "enum": ["S", "L"]}
+SIZE_BUTTONS = [{"value": "S", "label": "S"}, {"value": "L", "label": "L"}]
 
 
-def test_only_the_limits_a_form_checks_keep_a_string_from_a_text_field():
-    limits: list[dict] = [
-        {"format": "date"},
-        {"format": "date-time"},
-        {"minLength": 0},
-        {"maxLength": 5},
-    ]
-    free: list[dict] = [{}, {"format": "email"}, {"pattern": "^a"}, {"title": "Name"}]
-    for one, other in product((*limits, *free), repeat=2):
-        schema = {"type": "string", **one, **other}
-        # The later of two formats is the schema's.
-        limited = schema.get("format") in ("date", "date-time") or any(
-            key in schema for key in ("minLength", "maxLength")
-        )
-        assert _limits_text(schema) == limited
-        assert _widgets_for_value(schema) == (None if limited else {"input": {}})
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"type": "boolean"}, _Widgets({"options": [APPROVE, REJECT]})),
+        (STRING, _Widgets({"input": {}})),
+        (SIZES, _Widgets({"options": SIZE_BUTTONS})),
+        (
+            {"enum": [1, None]},
+            _Widgets(
+                {
+                    "options": [
+                        {"value": 1, "label": "1"},
+                        {"value": None, "label": "null"},
+                    ]
+                }
+            ),
+        ),
+        (
+            {"type": "string", "oneOf": [{"const": "a", "title": "A"}, {"const": "b"}]},
+            _Widgets(
+                {
+                    "options": [
+                        {"value": "a", "label": "A"},
+                        {"value": "b", "label": "b"},
+                    ]
+                }
+            ),
+        ),
+        (
+            {"type": "object", "properties": {"name": STRING}},
+            _Widgets({"input": {}}, answer_field="name"),
+        ),
+        # A field that may be left out, such as edited arguments, is.
+        (
+            {
+                "type": "object",
+                "properties": {"approved": {"type": "boolean"}, "editedArgs": OBJECT},
+                "required": ["approved"],
+            },
+            _Widgets(
+                {
+                    "options": [
+                        {**APPROVE, "value": {"approved": True}},
+                        {**REJECT, "value": {"approved": False}},
+                    ]
+                }
+            ),
+        ),
+        # A reference is asked as what it refers to.
+        (
+            {"$ref": "#/$defs/Size", "$defs": {"Size": SIZES}},
+            _Widgets({"options": SIZE_BUTTONS}),
+        ),
+    ],
+)
+def test_choose_widgets(schema: object, expected: _Widgets):
+    assert _choose_widgets(schema) == expected
 
 
-def test_a_reference_reads_as_what_it_refers_to():
-    # As Pydantic writes an enum, and a model that holds one.
-    size = {"type": "string", "enum": ["S", "L"], "title": "Size"}
-    box = {"type": "object", "properties": {"size": {"$ref": "#/$defs/Size"}}}
-    whole_box = {"type": "object", "properties": {"size": size}}
-    definitions = {"Size": size, "Box": box}
-    for name, whole in (("Size", size), ("Box", whole_box)):
-        reference = {"$ref": f"#/$defs/{name}"}
-        for wrap in (
-            lambda each: each,
-            lambda each: {**each, "default": None},
-            lambda each: {"type": "object", "properties": {"a": each, "b": each}},
-            lambda each: {"anyOf": [each, {"type": "null"}], "default": "S"},
-            lambda each: {"type": "array", "items": each},
-        ):
-            schema = {**wrap(reference), "$defs": definitions}
-            before = deepcopy(schema)
-            assert _inline_definitions(schema) == wrap(whole)
-            assert schema == before
-    # Without definitions, a schema is as it came.
-    for schema in (*(each for each, _ in WIDGETS), *A_FORM, *UNANSWERABLE):
-        assert _inline_definitions(schema) == schema
-    # One that never ends is left where it starts again.
-    node = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}
-    endless = {"$ref": "#/$defs/Node", "$defs": {"Node": node}}
-    assert _inline_definitions(endless) == node
+MAYBE_SIZE = {"anyOf": [{"$ref": "#/$defs/Size"}, NULL]}
 
 
-def test_a_reference_is_asked_as_what_it_refers_to():
-    size = {"type": "string", "enum": ["S", "L"]}
-    reference = {"$ref": "#/$defs/Size"}
-    for spec, plain in (
-        (reference, size),
-        ({"anyOf": [reference, {"type": "null"}]}, {"anyOf": [size, {"type": "null"}]}),
-    ):
-        for wrap in (
-            lambda each: each,
-            lambda each: {"type": "object", "properties": {"f": each}},
-        ):
-            asked = {"id": "i-1", "reason": "ask", "message": "?"}
-            schema = {**wrap(spec), "$defs": {"Size": size}}
-            given = _stopped_on({**asked, "responseSchema": schema})
-            assert given == _stopped_on({**asked, "responseSchema": wrap(plain)})
-            assert isinstance(given[0], Interrupt)
+@pytest.mark.parametrize(
+    ("schema", "asked"),
+    [
+        # A form checks what is typed.
+        ({"type": "number"}, {"type": "number"}),
+        ({"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 1}),
+        ({"type": "string", "format": "date"}, {"type": "string", "format": "date"}),
+        ({"type": "string", "maxLength": 5}, {"type": "string", "maxLength": 5}),
+        (
+            {"type": "object", "properties": {"n": {"type": "number"}}},
+            {"type": "object", "properties": {"n": {"type": "number"}}},
+        ),
+        (
+            {"type": "object", "properties": {"f": {"type": "string", "minLength": 2}}},
+            {"type": "object", "properties": {"f": {"type": "string", "minLength": 2}}},
+        ),
+        # A field may be left empty for null.
+        (
+            {
+                "type": "object",
+                "properties": {"n": {"anyOf": [NUMBER, NULL]}},
+                "required": ["n"],
+            },
+            {
+                "type": "object",
+                "properties": {"n": {"anyOf": [NUMBER, NULL]}},
+                "required": ["n"],
+            },
+        ),
+        (
+            {"anyOf": [{"type": "integer"}, NULL]},
+            {"anyOf": [{"type": "integer"}, NULL]},
+        ),
+        ({"anyOf": [NULL, STRING]}, {"anyOf": [NULL, STRING]}),
+        ({"type": ["boolean", "null"]}, {"type": ["boolean", "null"]}),
+        # There are more choices than buttons, or one is too long for its button.
+        (
+            {"type": "string", "enum": ["S"] * 26},
+            {"type": "string", "enum": ["S"] * 26},
+        ),
+        (
+            {"type": "string", "enum": ["S"] * 100},
+            {"type": "string", "enum": ["S"] * 100},
+        ),
+        (
+            {"type": "string", "enum": ["x" * 2000]},
+            {"type": "string", "enum": ["x" * 2000]},
+        ),
+        # It takes several fields.
+        (
+            {"type": "object", "properties": {"a": STRING, "b": STRING}},
+            {"type": "object", "properties": {"a": STRING, "b": STRING}},
+        ),
+        # The other field cannot be asked, and may be left out.
+        (
+            {
+                "type": "object",
+                "properties": {"n": {"type": "number"}, "args": OBJECT},
+                "required": ["n"],
+            },
+            {
+                "type": "object",
+                "properties": {"n": {"type": "number"}},
+                "required": ["n"],
+            },
+        ),
+        # A reference is asked as what it refers to.
+        ({**MAYBE_SIZE, "$defs": {"Size": SIZES}}, {"anyOf": [SIZES, NULL]}),
+    ],
+)
+def test_choose_widgets_that_are_a_form(schema: dict, asked: dict):
+    form = _choose_widgets(schema)
+
+    assert isinstance(form, QuestionForm)
+    assert form.schema == asked
 
 
-def test_a_form_asks_all_it_can_or_the_one_field_that_is_needed():
-    number, text, args = {"type": "number"}, {"type": "string"}, {"type": "object"}
-    for needed, other in product((number, text, args), repeat=2):
-        for required in (["n"], ["n", "o"], []):
-            properties = {"n": needed, "o": other}
-            schema = {"type": "object", "properties": properties, "required": required}
-            chosen = _choose_form_schema(schema)
-            if args not in (needed, other):
-                assert chosen == schema
-            elif required == ["n"] and needed is not args:
-                assert chosen == {**schema, "properties": {"n": needed}}
-            else:
-                assert isinstance(chosen, str)
+NO_TYPE = "field 'Answer': its type None cannot be asked"
+NO_CHOICES = "its choices cannot be offered in a form"
 
 
-def test_the_only_field_is_the_one_required_or_the_one_there_is():
-    names = ("a", "b", "c")
-    for size in range(4):
-        properties = {name: {"type": "string"} for name in names[:size]}
-        for count in range(3):
-            for required in permutations((*names, "z"), count):
-                schema = {"type": "object", "properties": properties}
-                if required:
-                    schema["required"] = list(required)
-                taken = required or tuple(properties)
-                only = taken[0] if len(taken) == 1 else None
-                expected = only if only in properties else None
-                assert _find_only_field(schema) == expected
+@pytest.mark.parametrize(
+    ("schema", "why"),
+    [
+        (None, "it is not a schema"),
+        ("string", "it is not a schema"),
+        (7, "it is not a schema"),
+        ([], "it is not a schema"),
+        (True, "it is not a schema"),
+        ({}, NO_TYPE),
+        ({"$ref": "#/$defs/missing"}, NO_TYPE),
+        ({"anyOf": [{"type": "integer"}, STRING]}, NO_TYPE),
+        ({"type": "array"}, "field 'Answer': its items are not a schema"),
+        # A form offers no choices but strings.
+        ({"enum": []}, NO_CHOICES),
+        ({"enum": [1] * 26}, NO_CHOICES),
+        ({"type": "integer", "enum": [1] * 26}, NO_CHOICES),
+        ({"anyOf": [{"type": "integer", "enum": [1, 2]}, NULL]}, NO_TYPE),
+        ({"oneOf": []}, NO_TYPE),
+        ({"oneOf": [{"const": "a"}, STRING]}, NO_TYPE),
+        (
+            {"type": "string", "enum": ["S"] * 101},
+            "field 'Answer': it has 101 options, over the 100 Slack can show",
+        ),
+        (OBJECT, "it asks for no fields"),
+        (
+            {"type": "object", "properties": {}, "required": ["name"]},
+            "it asks for no fields",
+        ),
+        (
+            {"type": "object", "properties": {"a": OBJECT}},
+            "field 'a': its type 'object' cannot be asked",
+        ),
+        (
+            {"type": "object", "properties": {"a": STRING, "b": {"type": "array"}}},
+            "field 'b': its items are not a schema",
+        ),
+    ],
+)
+def test_choose_widgets_for_what_cannot_be_asked(schema: object, why: str):
+    assert _choose_widgets(schema) == why
 
 
-def test_options_fit_when_every_one_of_them_does():
-    short, long = {"value": "x", "label": "X"}, {"value": "x" * 2000, "label": "X"}
-    for size in range(4):
-        for options in product((short, long), repeat=size):
-            assert _fit_buttons(options) == (long not in options)
+def _with_fields(field: dict) -> dict:
+    """An object that has a field twice, as a model that refers to another may."""
+    return {"type": "object", "properties": {"a": field, "b": field}}
 
 
-def test_a_field_is_asked_as_its_value_is_and_answers_as_the_object():
-    values = [
-        schema
-        for schema in (*(each for each, _ in WIDGETS), *UNANSWERABLE)
-        if schema.get("type") != "object"
-    ]
-    more = {"note": {"type": "string"}}
-    for value in values:
-        widgets = _widgets_for_value(value)
-        asked = _widgets_for_schema(value)
-        assert asked == (None if widgets is None else (widgets, None))
-        alone = {"type": "object", "properties": {"f": value}}
-        among = {"type": "object", "properties": {**more, "f": value}}
-        for schema in (alone, {**among, "required": ["f"]}):
-            before = deepcopy(schema)
-            chosen = _widgets_for_schema(schema)
-            assert schema == before
-            if widgets is None:
-                assert chosen is None
-            elif "input" in widgets:
-                assert chosen == (widgets, "f")
-            else:
-                assert chosen is not None
-                [shown, field] = chosen
-                assert field is None
-                for option, plain in zip(
-                    shown["options"], widgets["options"], strict=True
-                ):
-                    assert option == {**plain, "value": {"f": plain["value"]}}
-        # Two fields are more than one press answers, and so is one unknown.
-        assert _widgets_for_schema(among) is None
-        assert _widgets_for_schema({**among, "required": ["f", "note"]}) is None
-        assert _widgets_for_schema({**alone, "required": ["other"]}) is None
+NODE = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"$ref": "#/$defs/Size", "$defs": {"Size": SIZES}}, SIZES),
+        # What stands beside a reference is kept, over what it refers to.
+        (
+            {
+                "$ref": "#/$defs/Size",
+                "title": "Fit",
+                "default": None,
+                "$defs": {"Size": {**SIZES, "title": "Size"}},
+            },
+            {**SIZES, "title": "Fit", "default": None},
+        ),
+        (
+            {
+                **_with_fields({"$ref": "#/$defs/Size"}),
+                "$defs": {"Size": SIZES},
+            },
+            _with_fields(SIZES),
+        ),
+        ({**MAYBE_SIZE, "$defs": {"Size": SIZES}}, {"anyOf": [SIZES, NULL]}),
+        (
+            {
+                "type": "array",
+                "items": {"$ref": "#/$defs/Size"},
+                "$defs": {"Size": SIZES},
+            },
+            {"type": "array", "items": SIZES},
+        ),
+        # As deep as a field's choices may be.
+        (
+            {
+                "$ref": "#/$defs/Box",
+                "$defs": {
+                    "Box": {
+                        "type": "object",
+                        "properties": {"size": {"$ref": "#/$defs/MaybeSize"}},
+                    },
+                    "MaybeSize": MAYBE_SIZE,
+                    "Size": SIZES,
+                },
+            },
+            {"type": "object", "properties": {"size": {"anyOf": [SIZES, NULL]}}},
+        ),
+        # Without definitions, or one of the name, a schema is as it came.
+        (SIZES, SIZES),
+        ({"anyOf": [STRING, NULL]}, {"anyOf": [STRING, NULL]}),
+        ({"$ref": "#/$defs/missing"}, {"$ref": "#/$defs/missing"}),
+        (
+            {"$ref": "#/$defs/missing", "$defs": {"Size": SIZES}},
+            {"$ref": "#/$defs/missing"},
+        ),
+        ({"$ref": "#/$defs/Size", "$defs": {"Size": 7}}, {"$ref": "#/$defs/Size"}),
+        ({"$ref": 7, "$defs": {"Size": SIZES}}, {"$ref": 7}),
+        # A definition that refers to itself is left where it starts again.
+        ({"$ref": "#/$defs/Node", "$defs": {"Node": NODE}}, NODE),
+        (
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}},
+            },
+            {"$ref": "#/$defs/A"},
+        ),
+        # A chain of them is followed nine levels down, so that reading it ends.
+        (
+            {
+                "$ref": "#/$defs/D0",
+                "$defs": {
+                    "D0": {"$ref": "#/$defs/D1"},
+                    "D1": {"$ref": "#/$defs/D2"},
+                    "D2": {"$ref": "#/$defs/D3"},
+                    "D3": {"$ref": "#/$defs/D4"},
+                    "D4": {"$ref": "#/$defs/D5"},
+                    "D5": {"$ref": "#/$defs/D6"},
+                    "D6": {"$ref": "#/$defs/D7"},
+                    "D7": {"$ref": "#/$defs/D8"},
+                    "D8": {"$ref": "#/$defs/D9"},
+                    "D9": SIZES,
+                },
+            },
+            {"$ref": "#/$defs/D9"},
+        ),
+        (
+            {
+                "$ref": "#/$defs/D1",
+                "$defs": {
+                    "D1": {"$ref": "#/$defs/D2"},
+                    "D2": {"$ref": "#/$defs/D3"},
+                    "D3": {"$ref": "#/$defs/D4"},
+                    "D4": {"$ref": "#/$defs/D5"},
+                    "D5": {"$ref": "#/$defs/D6"},
+                    "D6": {"$ref": "#/$defs/D7"},
+                    "D7": {"$ref": "#/$defs/D8"},
+                    "D8": {"$ref": "#/$defs/D9"},
+                    "D9": SIZES,
+                },
+            },
+            SIZES,
+        ),
+        # Each that refers twice doubles what there is to read.
+        (
+            {
+                "$ref": "#/$defs/D0",
+                "$defs": {
+                    "D0": _with_fields({"$ref": "#/$defs/D1"}),
+                    "D1": _with_fields({"$ref": "#/$defs/D2"}),
+                    "D2": _with_fields({"$ref": "#/$defs/D3"}),
+                    "D3": SIZES,
+                },
+            },
+            _with_fields(_with_fields(_with_fields({"$ref": "#/$defs/D3"}))),
+        ),
+        (
+            {
+                "$ref": "#/$defs/D0",
+                "$defs": {
+                    "D0": {"anyOf": [{"$ref": "#/$defs/D1"}, NULL]},
+                    "D1": {"anyOf": [{"$ref": "#/$defs/D2"}, NULL]},
+                    "D2": {"anyOf": [{"$ref": "#/$defs/D3"}, NULL]},
+                    "D3": SIZES,
+                },
+            },
+            {
+                "anyOf": [
+                    {"anyOf": [{"anyOf": [{"$ref": "#/$defs/D3"}, NULL]}, NULL]},
+                    NULL,
+                ]
+            },
+        ),
+    ],
+)
+def test_inline_definitions(schema: dict, expected: dict):
+    assert _inline_definitions(schema) == expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "asked"),
+    [
+        (
+            {"type": "object", "properties": {"n": NUMBER}, "required": ["n"]},
+            {"type": "object", "properties": {"n": NUMBER}, "required": ["n"]},
+        ),
+        # It asks for all the fields it can.
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": ["n"],
+            },
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": ["n"],
+            },
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": ["n", "o"],
+            },
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": ["n", "o"],
+            },
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": [],
+            },
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": STRING},
+                "required": [],
+            },
+        ),
+        # It asks for the one that is needed, where the other cannot be asked.
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": OBJECT},
+                "required": ["n"],
+            },
+            {"type": "object", "properties": {"n": NUMBER}, "required": ["n"]},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"o": OBJECT, "n": STRING},
+                "required": ["n"],
+            },
+            {"type": "object", "properties": {"n": STRING}, "required": ["n"]},
+        ),
+    ],
+)
+def test_choose_form(schema: dict, asked: dict):
+    form = _choose_form(schema)
+
+    assert isinstance(form, QuestionForm)
+    assert form.schema == asked
+
+
+@pytest.mark.parametrize(
+    ("schema", "why"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": OBJECT},
+                "required": ["n", "o"],
+            },
+            "field 'o': its type 'object' cannot be asked",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"n": NUMBER, "o": OBJECT},
+                "required": [],
+            },
+            "field 'o': its type 'object' cannot be asked",
+        ),
+        # The one that is needed cannot be asked.
+        (
+            {
+                "type": "object",
+                "properties": {"n": OBJECT, "o": STRING},
+                "required": ["n"],
+            },
+            "field 'n': its type 'object' cannot be asked",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"n": OBJECT, "o": OBJECT},
+                "required": ["o"],
+            },
+            "field 'n': its type 'object' cannot be asked",
+        ),
+    ],
+)
+def test_choose_form_for_what_cannot_be_asked(schema: dict, why: str):
+    assert _choose_form(schema) == why
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"properties": {"a": STRING}}, "a"),
+        ({"properties": {"a": STRING}, "required": []}, "a"),
+        ({"properties": {"a": STRING, "b": STRING}, "required": ["b"]}, "b"),
+        # It takes none, or more than one.
+        ({}, None),
+        ({"properties": {}}, None),
+        ({"properties": {"a": STRING, "b": STRING}}, None),
+        ({"properties": {"a": STRING, "b": STRING}, "required": ["a", "b"]}, None),
+        # It requires what it does not describe.
+        ({"properties": {"a": STRING}, "required": ["z"]}, None),
+        ({"properties": {"a": STRING}, "required": ["a", "z"]}, None),
+        ({"properties": {}, "required": ["a"]}, None),
+        ({"properties": {"a": STRING}, "required": [7]}, None),
+    ],
+)
+def test_find_only_field(schema: dict, expected: str | None):
+    assert _find_only_field(schema) == expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (STRING, _Widgets({"input": {}})),
+        ({"enum": ["S", "L"]}, _Widgets({"options": SIZE_BUTTONS})),
+        ({"type": "number"}, None),
+        ({}, None),
+        # A field is asked as its value is, and answers as the object.
+        (
+            {"type": "object", "properties": {"f": STRING}},
+            _Widgets({"input": {}}, answer_field="f"),
+        ),
+        (
+            {"type": "object", "properties": {"f": SIZES}},
+            _Widgets(
+                {
+                    "options": [
+                        {"value": {"f": "S"}, "label": "S"},
+                        {"value": {"f": "L"}, "label": "L"},
+                    ]
+                }
+            ),
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"note": STRING, "f": {"type": "boolean"}},
+                "required": ["f"],
+            },
+            _Widgets(
+                {
+                    "options": [
+                        {**APPROVE, "value": {"f": True}},
+                        {**REJECT, "value": {"f": False}},
+                    ]
+                }
+            ),
+        ),
+        ({"type": "object", "properties": {"f": {"type": "number"}}}, None),
+        ({"type": "object", "properties": {"f": 7}}, None),
+        # One press or one text does not answer two fields, or an unknown one.
+        ({"type": "object", "properties": {"note": STRING, "f": SIZES}}, None),
+        (
+            {
+                "type": "object",
+                "properties": {"note": STRING, "f": SIZES},
+                "required": ["f", "note"],
+            },
+            None,
+        ),
+        (
+            {"type": "object", "properties": {"f": SIZES}, "required": ["other"]},
+            None,
+        ),
+        # A button's answer has 1,800 characters of JSON, the object's included.
+        (
+            {"enum": ["x" * 1798]},
+            _Widgets({"options": [{"value": "x" * 1798, "label": "x" * 1798}]}),
+        ),
+        ({"enum": ["S", "x" * 1799]}, None),
+        (
+            {"type": "object", "properties": {"f": {"enum": ["x" * 1792]}}},
+            _Widgets({"options": [{"value": {"f": "x" * 1792}, "label": "x" * 1792}]}),
+        ),
+        ({"type": "object", "properties": {"f": {"enum": ["x" * 1793]}}}, None),
+    ],
+)
+def test_widgets_for_schema(schema: dict, expected: _Widgets | None):
+    assert _widgets_for_schema(schema) == expected
+
+
+SHORT = {"value": "x", "label": "X"}
+LONG = {"value": "x" * 1799, "label": "X"}
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], True),
+        ([SHORT], True),
+        ([SHORT, {"value": "x" * 1798}], True),
+        # As JSON, a quote takes two characters, and a kana one.
+        ([{"value": '"' * 899}], True),
+        ([{"value": '"' * 900}], False),
+        ([{"value": "あ" * 1798}], True),
+        ([LONG], False),
+        ([SHORT, LONG], False),
+        ([LONG, SHORT], False),
+    ],
+)
+def test_fit_buttons(options: list[dict], expected: bool):
+    assert _fit_buttons(options) is expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"type": "boolean"}, {"options": [APPROVE, REJECT]}),
+        (STRING, {"input": {}}),
+        # A form checks what is typed.
+        ({"type": "string", "maxLength": 5}, None),
+        (
+            {"enum": ["S", 1, None, ["a"]]},
+            {
+                "options": [
+                    {"value": "S", "label": "S"},
+                    {"value": 1, "label": "1"},
+                    {"value": None, "label": "null"},
+                    {"value": ["a"], "label": '["a"]'},
+                ]
+            },
+        ),
+        (
+            {"oneOf": [{"const": "S"}, {"const": 1, "title": "One"}]},
+            {"options": [{"value": "S", "label": "S"}, {"value": 1, "label": "One"}]},
+        ),
+        # Choices are asked with buttons, whatever their type.
+        (
+            {"type": "boolean", "enum": [True]},
+            {"options": [{"value": True, "label": "true"}]},
+        ),
+        ({"enum": []}, None),
+        ({"enum": [1] * 26}, None),
+        ({"enum": "S"}, None),
+        ({"oneOf": [{}]}, None),
+        ({"oneOf": None}, None),
+        ({}, None),
+        ({"type": "number"}, None),
+        ({"type": "array"}, None),
+        (None, None),
+        ("string", None),
+        (7, None),
+        ([], None),
+    ],
+)
+def test_widgets_for_value(schema: object, expected: dict | None):
+    assert _widgets_for_value(schema) == expected
+
+
+@pytest.mark.parametrize(
+    ("choices", "expected"),
+    [
+        ([], []),
+        (
+            [{"const": "prod", "title": "本番に出す"}, {"const": "no"}],
+            [{"value": "prod", "label": "本番に出す"}, {"value": "no"}],
+        ),
+        (
+            [{"const": None, "title": "None"}, {"const": 1, "title": " "}],
+            [{"value": None, "label": "None"}, {"value": 1, "label": " "}],
+        ),
+        ([{"const": "a", "title": ""}], [{"value": "a"}]),
+        ([{"const": "a", "title": 7}], [{"value": "a"}]),
+        # One choice that is more than a value leaves no choices.
+        ([{"const": "a"}, {"type": "string"}], []),
+        ([{"title": "A"}, {"const": "a"}], []),
+        ([{"const": "a"}, {}, {"const": "b"}], []),
+        ([{"const": "a"}, None], []),
+        ([{"const": "a"}, "b"], []),
+        ([{"const": "a"}, 7], []),
+        ([{"const": "a"}, []], []),
+    ],
+)
+def test_named_choices(choices: Sequence[object], expected: list[dict]):
+    assert _named_choices(choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        # Every button has a label that shows.
+        ([{"value": "x"}], {"options": [{"value": "x", "label": "x"}]}),
+        ([{"value": ""}], {"options": [{"value": "", "label": '""'}]}),
+        ([{"value": " "}], {"options": [{"value": " ", "label": '" "'}]}),
+        ([{"value": None}], {"options": [{"value": None, "label": "null"}]}),
+        ([{"value": ["あ"]}], {"options": [{"value": ["あ"], "label": '["あ"]'}]}),
+        ([{"value": 1, "label": "One"}], {"options": [{"value": 1, "label": "One"}]}),
+        (
+            [APPROVE, {"value": "日本"}],
+            {"options": [APPROVE, {"value": "日本", "label": "日本"}]},
+        ),
+        ([{"value": "x"}] * 25, {"options": [{"value": "x", "label": "x"}] * 25}),
+        # One message holds up to 25, and there has to be one.
+        ([], None),
+        ([{"value": "x"}] * 26, None),
+    ],
+)
+def test_button_widgets(options: list[dict], expected: dict | None):
+    assert _button_widgets(options) == expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"type": "string", "format": "date"}, True),
+        ({"type": "string", "format": "date-time"}, True),
+        ({"type": "string", "minLength": 0}, True),
+        ({"type": "string", "maxLength": 5}, True),
+        ({"type": "string", "format": "email", "maxLength": 5}, True),
+        # A form does not check these.
+        ({"type": "string"}, False),
+        ({"type": "string", "format": "email"}, False),
+        ({"type": "string", "pattern": "^a"}, False),
+        ({"type": "string", "title": "Name"}, False),
+    ],
+)
+def test_limits_text(schema: dict, expected: bool):
+    assert _limits_text(schema) is expected
