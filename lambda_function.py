@@ -16,9 +16,8 @@ import asyncio
 import functools
 import logging
 import os
-from collections.abc import Mapping
 
-from cobito import QueuedRequest, answer_queued_message, scopes_from_header
+from cobito import QueuedRequest, answer_queued_message
 from slack_bolt import Ack, App, BoltContext
 from slack_bolt.adapter.aws_lambda import SlackRequestHandler
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -26,17 +25,22 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app import bolt_listeners
-from app.agent_service import init_client, init_url_client, log_local_mode
-from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PATTERN
+from app.agent_service import connect_agent
+from app.bolt_listeners import Welt
+from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PATTERN, read_bot
 from app.bolt_middlewares import before_authorize_http
-from app.env import (
-    SLACK_SECRET_KEYS,
+from app.env_logic import (
     Env,
     apply_slack_secret,
+    credentials_in,
+    find_slack_secret,
     load_env,
     require_env,
+    with_credentials,
 )
-from app.queue_logic import is_sqs_event
+from app.identity_service import identify
+from app.log_service import use_log_level
+from app.queue_logic import QueuedRecord, read_queued_records, report_undelivered
 from app.secret_service import fetch_slack_secret
 
 logger = logging.getLogger(__name__)
@@ -57,17 +61,19 @@ def lambda_handler(event: dict, context: object) -> dict:
         dict: The HTTP response for the Lambda runtime, or for an SQS batch,
             the messages to deliver again (`batchItemFailures`).
     """
-    environ, secret_warnings = _slack_environ(os.environ)
-    credentials = tuple(
-        (name, environ[name]) for name in SLACK_SECRET_KEYS if name in environ
+    environ, secret_warnings = _slack_environ()
+    credentials = credentials_in(environ)
+    records = read_queued_records(event)
+    if records is None:
+        return _get_handler(credentials, secret_warnings).handle(event, context)
+    if isinstance(records, ValueError):
+        raise records
+    return asyncio.run(
+        _answer_queued_records(_get_welt(credentials, secret_warnings), records)
     )
-    if is_sqs_event(event):
-        env = _get_env(credentials, secret_warnings)
-        return asyncio.run(_answer_queued_records(env, event["Records"]))
-    return _get_handler(credentials, secret_warnings).handle(event, context)
 
 
-async def _answer_queued_records(env: Env, records: list[dict]) -> dict:
+async def _answer_queued_records(welt: Welt, records: list[QueuedRecord]) -> dict:
     """
     Answer the requests in an SQS trigger's batch, in order.
 
@@ -76,37 +82,40 @@ async def _answer_queued_records(env: Env, records: list[dict]) -> dict:
     behind it.
 
     Args:
-        env (Env): The validated configuration.
-        records (list[dict]): The batch's records.
+        welt (Welt): What the replies are made with.
+        records (list[QueuedRecord]): The batch's messages.
 
     Returns:
         dict: The messages to deliver again, as the trigger's
             `batchItemFailures` response.
     """
-    client = AsyncWebClient(token=env.slack_bot_token)
-    client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
-    identity = await client.auth_test()
-    bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
+    client = _new_client(welt)
+    authorized = await identify(client, welt.env.slack_bot_token)
+    bot = read_bot(authorized)
+    if isinstance(bot, ValueError):
+        raise bot
 
     async def answer(request: QueuedRequest, thread_ts: str) -> None:
         await bolt_listeners.answer_queued_request(
-            env=env,
+            welt=welt,
             client=client,
             request=request,
             thread_ts=thread_ts,
-            team_id=identity["team_id"],
-            bot_user_id=identity["user_id"],
-            bot_scopes=bot_scopes,
+            team_id=authorized.team_id,
+            bot=bot,
         )
 
-    for index, record in enumerate(records):
-        if not await answer_queued_message(client, record["body"], answer):
-            return {
-                "batchItemFailures": [
-                    {"itemIdentifier": later["messageId"]} for later in records[index:]
-                ]
-            }
-    return {"batchItemFailures": []}
+    for opened, record in enumerate(records):
+        if not await answer_queued_message(client, record.body, answer):
+            return report_undelivered(records, opened=opened)
+    return report_undelivered(records, opened=len(records))
+
+
+def _new_client(welt: Welt) -> AsyncWebClient:
+    """Create a Slack client, which lives no longer than its event loop."""
+    client = AsyncWebClient(token=welt.env.slack_bot_token)
+    client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
+    return client
 
 
 @functools.lru_cache(maxsize=1)
@@ -133,16 +142,17 @@ def _get_handler(
     Returns:
         SlackRequestHandler: The handler wrapping the configured Bolt app.
     """
-    environ = {**os.environ, **dict(credentials)}
-    env = _get_env(credentials, secret_warnings)
-    signing_secret = require_env(environ, "SLACK_SIGNING_SECRET")
-    return SlackRequestHandler(app=create_bolt_app(env, signing_secret))
+    welt = _get_welt(credentials, secret_warnings)
+    signing_secret = require_env(dict(credentials), "SLACK_SIGNING_SECRET")
+    if isinstance(signing_secret, ValueError):
+        raise signing_secret
+    return SlackRequestHandler(app=create_bolt_app(welt, signing_secret))
 
 
 @functools.lru_cache(maxsize=1)
-def _get_env(
+def _get_welt(
     credentials: tuple[tuple[str, str], ...], secret_warnings: tuple[str, ...]
-) -> Env:
+) -> Welt:
     """
     Configure Welt for one set of Slack credentials.
 
@@ -156,51 +166,50 @@ def _get_env(
             secret.
 
     Returns:
-        Env: The validated configuration.
+        Welt: What the replies are made with.
     """
-    env = load_env({**os.environ, **dict(credentials)})
-    SlackRequestHandler.clear_all_log_handlers()
-    logging.basicConfig(level=env.deps_log_level)
-    # LOG_LEVEL applies to Welt's own loggers only, cobito's among them (it
-    # holds Welt's Slack side); the root level above (DEPS_LOG_LEVEL) covers
-    # the dependencies. See Env.deps_log_level.
-    logging.getLogger("app").setLevel(env.log_level)
-    logging.getLogger("cobito").setLevel(env.log_level)
-    logger.setLevel(env.log_level)
-    for warning in (*secret_warnings, *env.boot_warnings):
-        logger.warning(warning)
-    # An agent addressed by AGENT_URL needs no ARN; with neither, there is no
-    # region, and the resulting local target is named in the log, including
-    # on Lambda.
-    if env.agent_url is not None:
-        init_url_client(url=env.agent_url, signing=env.agent_sigv4)
-    elif env.agent_region is None:
-        log_local_mode()
-    else:
-        init_client(region_name=env.agent_region)
-    return env
+    env = load_env(
+        with_credentials(os.environ, credentials),
+        log_levels=logging.getLevelNamesMapping(),
+    )
+    if isinstance(env, ValueError):
+        raise env
+    _set_up_logging(env, secret_warnings)
+    return Welt(env, connect_agent(env.agent))
 
 
-def _slack_environ(
-    environ: Mapping[str, str],
-) -> tuple[dict[str, str], tuple[str, ...]]:
+def _set_up_logging(env: Env, secret_warnings: tuple[str, ...]) -> None:
     """
-    Apply the Slack credentials from SLACK_SECRET_ARN's secret, if it is set.
+    Have the logs written at the levels configured, and the boot warnings.
 
     Args:
-        environ (Mapping[str, str]): The process environment (`os.environ`).
+        env (Env): The validated configuration.
+        secret_warnings (tuple[str, ...]): Boot warnings from applying the
+            secret.
+    """
+    SlackRequestHandler.clear_all_log_handlers()
+    logging.basicConfig(level=env.deps_log_level)
+    use_log_level(env, __name__)
+    for warning in secret_warnings:
+        logger.warning(warning)
+    for warning in env.boot_warnings:
+        logger.warning(warning)
+
+
+def _slack_environ() -> tuple[dict[str, str], tuple[str, ...]]:
+    """
+    Apply the Slack credentials from SLACK_SECRET_ARN's secret, if it is set.
 
     Returns:
         tuple[dict[str, str], tuple[str, ...]]: The environment to configure
             Welt from, and the boot warnings from applying the secret.
     """
-    secret_arn = environ.get("SLACK_SECRET_ARN")
-    if not secret_arn:
-        return dict(environ), ()
-    return apply_slack_secret(environ, fetch_slack_secret(secret_arn))
+    secret_arn = find_slack_secret(os.environ)
+    secret = None if secret_arn is None else fetch_slack_secret(secret_arn)
+    return apply_slack_secret(os.environ, secret)
 
 
-def create_bolt_app(env: Env, signing_secret: str) -> App:
+def create_bolt_app(welt: Welt, signing_secret: str) -> App:
     """
     Create and configure the sync Slack Bolt app instance for HTTP serving.
 
@@ -209,7 +218,7 @@ def create_bolt_app(env: Env, signing_secret: str) -> App:
     `AsyncWebClient` of its own.
 
     Args:
-        env (Env): The validated configuration.
+        welt (Welt): What the replies are made with.
         signing_secret (str): The Slack signing secret for request
             verification.
 
@@ -217,7 +226,7 @@ def create_bolt_app(env: Env, signing_secret: str) -> App:
         App: The configured Slack Bolt app instance.
     """
     app = App(
-        token=env.slack_bot_token,
+        token=welt.env.slack_bot_token,
         signing_secret=signing_secret,
         before_authorize=before_authorize_http,
         process_before_response=True,
@@ -225,22 +234,25 @@ def create_bolt_app(env: Env, signing_secret: str) -> App:
     app.client.retry_handlers.append(RateLimitErrorRetryHandler(max_retry_count=2))
 
     def respond_to_new_post(context: BoltContext, payload: dict) -> None:
-        client = AsyncWebClient(token=env.slack_bot_token)
-        client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
         asyncio.run(
             bolt_listeners.respond_to_new_post(
-                env=env, context=context, payload=payload, client=client
+                welt=welt,
+                context=context,
+                payload=payload,
+                client=_new_client(welt),
             )
         )
 
     def respond_to_interrupt_action(
         context: BoltContext, body: dict, payload: dict
     ) -> None:
-        client = AsyncWebClient(token=env.slack_bot_token)
-        client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
         asyncio.run(
             bolt_listeners.respond_to_interrupt_action(
-                env=env, context=context, body=body, payload=payload, client=client
+                welt=welt,
+                context=context,
+                body=body,
+                payload=payload,
+                client=_new_client(welt),
             )
         )
 

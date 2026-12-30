@@ -1,19 +1,18 @@
 """I/O for invoking the agent and streaming its reply.
 
-The invoke paths share one render-event surface. A Runtime ARN uses
-`invoke_agent_runtime`; AGENT_URL uses HTTP, signed or not, to its
+There is one way to invoke an agent for each kind of address: a Runtime ARN
+uses `invoke_agent_runtime`; AGENT_URL uses HTTP, signed or not, to its
 `/invocations` path. With neither configured, plain HTTP reaches the
-AgentCore SDK's local `/invocations` endpoint. Every path sends an AG-UI
-`RunAgentInput`, for a conversation turn and for a resumed run alike.
+AgentCore SDK's local `/invocations` endpoint. Every one sends an AG-UI
+`RunAgentInput`, for a conversation turn and for a resumed run alike, and gives
+the lines of the reply, which are read into render events here.
 boto3 and http.client are synchronous, so the blocking invoke call and each
 blocking read of the response are pushed to a worker thread to keep the
 event loop free. A reply is not always read to its end — an error event, or
 a failed Slack call while the reply is being rendered, ends the run there —
-so every path closes its response on the way out instead of leaving the
-connection to be reclaimed whenever the stream is finalized. A failure in
-the caller leaves the stream where it was, so a caller that stops reading
-closes the stream it was given, and the stream closes the read beneath it.
-A stream that
+so the response is closed however the reading ends. A failure in the caller
+leaves the stream where it was, so a caller that stops reading closes the
+stream it was given, and the stream closes the read beneath it. A stream that
 falls silent past the read timeout ends as `AgentSilenceTimeout`, which
 tells a slow agent apart from a broken one.
 """
@@ -22,31 +21,44 @@ from __future__ import annotations
 
 import asyncio
 import http.client
-import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
-from contextlib import aclosing
-from uuid import uuid4
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Generator,
+    Iterator,
+)
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    closing,
+    contextmanager,
+)
+from typing import Protocol, assert_never
 
 import boto3
 from botocore.config import Config
+from botocore.response import StreamingBody
 
 from app.agent_logic import (
-    LocalAgentError,
+    build_local_headers,
     build_qualifier_kwargs,
     build_user_kwargs,
+    local_refusal,
     name_failure,
 )
-from app.agui_logic import RunState, build_run_input, end_run, read_event
-from app.converse_logic import Message
+from app.agui_logic import Run, end_run, read_event, run_payload
+from app.env_logic import AgentAddress, LocalAgent, RuntimeAgent, UrlAgent
 from app.http_agent_service import HttpAgentClient
-from app.stream_logic import RenderEvent, parse_sse_data_line, split_lines
+from app.stream_logic import (
+    RenderEvent,
+    UnreadableLineError,
+    read_sse_line,
+    split_lines,
+)
 
 logger = logging.getLogger(__name__)
 
-
-_client = None
-_http_client: HttpAgentClient | None = None
 
 # Welt puts no ceiling on how long a reply may take — that is between the
 # agent and AgentCore Runtime's own limits. Hang detection is the connection
@@ -75,219 +87,209 @@ LOCAL_AGENT_TIMEOUT = 60
 _LOCAL_READ_SIZE = 65536
 
 
-def init_client(*, region_name: str) -> None:
-    """
-    Create the shared bedrock-agentcore client.
+class Agent(Protocol):
+    """An agent Welt can invoke."""
 
-    Called once at startup, before any listener runs: a misconfigured
-    credential chain then fails at boot instead of on the first message,
-    and client creation (not thread-safe through boto3's default session)
-    never races between worker threads.
+    def invoked(
+        self, payload: bytes, *, session_id: str, user_id: str | None
+    ) -> AbstractAsyncContextManager[Iterator[bytes]]:
+        """
+        Have a run open while the body reads its reply.
+
+        Args:
+            payload (bytes): The `RunAgentInput`, as JSON.
+            session_id (str): The runtimeSessionId.
+            user_id (str | None): The runtimeUserId, or None for a turn on
+                nobody's behalf.
+
+        Returns:
+            AbstractAsyncContextManager[Iterator[bytes]]: Gives the lines of
+                the reply, each waited for as it is read.
+        """
+        ...
+
+
+def connect_agent(address: AgentAddress) -> Agent:
+    """
+    Prepare to invoke the agent, once at startup.
+
+    A misconfigured credential chain then fails at boot instead of on the
+    first message, and client creation (not thread-safe through boto3's
+    default session) never races between worker threads.
 
     Args:
-        region_name (str): The Runtime's region (`Env.agent_region`), taken
-            from the ARN instead of ambient configuration.
+        address (AgentAddress): Where the agent is (`Env.agent`).
 
     Returns:
-        None
+        Agent: The agent.
     """
-    global _client, _http_client
-    _http_client = None
-    _client = boto3.client(
-        "bedrock-agentcore", region_name=region_name, config=_CLIENT_CONFIG
+    match address:
+        case RuntimeAgent():
+            return RuntimeAgentClient(address)
+        case UrlAgent():
+            return UrlAgentClient(address)
+        case LocalAgent():
+            # The agent may start, stop, or be swapped while Welt runs, and an
+            # unreachable one surfaces as a failed reply.
+            logger.info(
+                "AGENT_ARN and AGENT_URL are not set — invoking the local agent at %s",
+                LOCAL_AGENT_URL,
+            )
+            return LocalAgentClient()
+        case _:
+            assert_never(address)
+
+
+class RuntimeAgentClient:
+    """Invokes an agent on AgentCore Runtime."""
+
+    def __init__(self, address: RuntimeAgent) -> None:
+        """
+        Create the client.
+
+        Args:
+            address (RuntimeAgent): Where the agent is. Its region comes from
+                the ARN instead of ambient configuration.
+        """
+        self._address = address
+        self._client = boto3.client(
+            "bedrock-agentcore", region_name=address.region, config=_CLIENT_CONFIG
+        )
+
+    @asynccontextmanager
+    async def invoked(
+        self, payload: bytes, *, session_id: str, user_id: str | None
+    ) -> AsyncGenerator[Iterator[bytes]]:
+        """Have a run open while the body reads its reply (see `Agent`)."""
+        response = await asyncio.to_thread(
+            self._client.invoke_agent_runtime,
+            agentRuntimeArn=self._address.arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="text/event-stream",
+            payload=payload,
+            **build_user_kwargs(user_id),
+            **build_qualifier_kwargs(self._address.qualifier),
+        )
+        body = response.get("response")
+        if not isinstance(body, StreamingBody):
+            raise TypeError("InvokeAgentRuntime answered without a reply")
+        with closing(body):
+            yield body.iter_lines()
+
+
+class UrlAgentClient:
+    """Invokes an agent served over HTTP anywhere."""
+
+    def __init__(self, address: UrlAgent) -> None:
+        """
+        Create the client.
+
+        Args:
+            address (UrlAgent): Where the agent is.
+        """
+        self._http = HttpAgentClient(url=address.url, signing=address.signing)
+
+    @asynccontextmanager
+    async def invoked(
+        self, payload: bytes, *, session_id: str, user_id: str | None
+    ) -> AsyncGenerator[Iterator[bytes]]:
+        """Have a run open while the body reads its reply (see `Agent`)."""
+        body = await asyncio.to_thread(
+            self._http.invoke, payload, session_id=session_id, user_id=user_id
+        )
+        with closing(body):
+            yield body.iter_lines()
+
+
+class LocalAgentClient:
+    """Invokes the agent that the AgentCore SDK serves on this machine."""
+
+    @asynccontextmanager
+    async def invoked(
+        self, payload: bytes, *, session_id: str, user_id: str | None
+    ) -> AsyncGenerator[Iterator[bytes]]:
+        """
+        Have a run open while the body reads its reply (see `Agent`).
+
+        The runtimeUserId has no local counterpart — the SDK exposes no header
+        for it — so local agents see no caller identity.
+        """
+        with closing(
+            http.client.HTTPConnection(
+                LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
+            )
+        ) as connection:
+            response = await asyncio.to_thread(
+                _ask_local_agent, connection, payload, session_id
+            )
+            refusal = local_refusal(response.status)
+            if refusal is not None:
+                raise refusal
+            # read1 rather than iterating the response for its lines: iterating
+            # ends quietly when the stream is cut off mid-reply — the agent gone
+            # before its last chunk — as if the reply were complete, and a reply
+            # that renders nothing opens no message, so the failure would reach
+            # no one. read1 raises IncompleteRead there instead.
+            yield split_lines(iter(lambda: response.read1(_LOCAL_READ_SIZE), b""))
+
+
+def _ask_local_agent(
+    connection: http.client.HTTPConnection, payload: bytes, session_id: str
+) -> http.client.HTTPResponse:
+    """Send a run to the local agent, and wait for its answer to begin."""
+    connection.request(
+        "POST", "/invocations", body=payload, headers=build_local_headers(session_id)
     )
+    return connection.getresponse()
 
 
-def init_url_client(*, url: str, signing: tuple[str, str] | None) -> None:
+async def stream_run(
+    agent: Agent, run: Run, *, session_id: str, user_id: str | None
+) -> AsyncGenerator[RenderEvent]:
     """
-    Address the agent at AGENT_URL, once at startup.
+    Ask the agent for a run, and stream what it replies.
 
     Args:
-        url (str): The agent's base URL (`Env.agent_url`).
-        signing (tuple[str, str] | None): The SigV4 service name and region
-            (`Env.agent_sigv4_service`, `Env.agent_sigv4_region`), or None
-            to send the requests unsigned.
-
-    Returns:
-        None
-    """
-    global _client, _http_client
-    _client = None
-    _http_client = HttpAgentClient(url=url, signing=signing)
-
-
-def _get_client():
-    if _client is None:
-        raise RuntimeError("agent_service.init_client() must be called at startup")
-    return _client
-
-
-def log_local_mode() -> None:
-    """
-    Announce local mode, once at startup.
-
-    Local mode's counterpart to `init_client`: with neither AGENT_ARN nor
-    AGENT_URL configured, this log line names the local target. The agent
-    may start, stop, or be swapped while Welt runs, and an unreachable one
-    surfaces as a failed reply.
-
-    Returns:
-        None
-    """
-    logger.info(
-        "AGENT_ARN and AGENT_URL are not set — invoking the local agent at %s",
-        LOCAL_AGENT_URL,
-    )
-
-
-def stream_agent_events(
-    *,
-    agent_arn: str | None,
-    agent_qualifier: str | None,
-    messages: list[Message],
-    session_id: str,
-    user_id: str | None,
-    thread_id: str,
-    last_is_posted: bool = True,
-) -> AsyncGenerator[RenderEvent, None]:
-    """
-    Invoke the agent and stream render events parsed from its reply.
-
-    Args:
-        agent_arn (str | None): The ARN of the AgentCore Runtime agent to
-            invoke, or None for an agent at AGENT_URL or for local mode.
-        agent_qualifier (str | None): The endpoint to invoke on that Runtime
-            (`Env.agent_qualifier`), or None for the DEFAULT endpoint.
-        messages (list[Message]): The conversation, Converse-shaped.
+        agent (Agent): The agent.
+        run (Run): The run.
         session_id (str): The runtimeSessionId (Slack thread/DM key).
         user_id (str | None): The runtimeUserId (verified Slack identity),
             or None for a turn on nobody's behalf.
-        thread_id (str): The AG-UI thread to run on (`build_thread_id`).
-        last_is_posted (bool): Whether the last message is in the thread, as
-            a queued request is not when its opening says something else.
 
-    Returns:
-        AsyncGenerator[RenderEvent, None]: Text deltas, tool-use
-            indicators, and stream errors. A caller that stops reading
-            before the end closes it.
+    Yields:
+        RenderEvent: Text deltas, tool-use indicators, and stream errors. A
+            caller that stops reading before the end closes it.
     """
-    payload = build_run_input(
-        messages,
-        thread_id=thread_id,
-        run_id=str(uuid4()),
-        message_id_prefix=thread_id,
-    )
-    ids = [message["id"] for message in payload["messages"]]
-    return _stream_payload(
-        agent_arn=agent_arn,
-        agent_qualifier=agent_qualifier,
-        payload=payload,
-        session_id=session_id,
-        user_id=user_id,
-        state=RunState(
-            known_ids=frozenset(ids if last_is_posted else ids[:-1]),
-            sent_ids=frozenset(ids),
-        ),
-    )
+    state = run.state
+    with failures_named():
+        async with agent.invoked(
+            run_payload(run), session_id=session_id, user_id=user_id
+        ) as lines:
+            async for line in _iterate_in_thread(lines):
+                event = read_sse_line(line)
+                if event is None:
+                    continue
+                if isinstance(event, UnreadableLineError):
+                    logger.debug("Ignoring unparseable SSE line: %.200s", event)
+                    continue
+                state, rendered = read_event(state, event)
+                for render_event in rendered:
+                    yield render_event
+    for render_event in end_run(state):
+        yield render_event
 
 
-def stream_agent_resume_events(
-    *,
-    agent_arn: str | None,
-    agent_qualifier: str | None,
-    messages: list[Message],
-    held: Sequence[dict],
-    answers: Mapping[str, object],
-    thread_id: str,
-    session_id: str,
-    user_id: str,
-) -> AsyncGenerator[RenderEvent, None]:
+@contextmanager
+def failures_named() -> Generator[None]:
     """
-    Resume an interrupted run with the collected answers.
+    Have a failure of the body named, where a caller can act on it.
 
-    AG-UI resumes with a new run on the same thread, which carries the
-    conversation as any run does.
-
-    Args:
-        agent_arn (str | None): As for `stream_agent_events`.
-        agent_qualifier (str | None): The endpoint the interrupted run was
-            invoked on, so the resume reaches the same agent version.
-        messages (list[Message]): The conversation the interrupted run was
-            given.
-        held (Sequence[dict]): The messages held from that run.
-        answers (Mapping[str, object]): The answer per interrupt id.
-        thread_id (str): The AG-UI thread the questions were asked on.
-        session_id (str): The runtimeSessionId the interrupted run used.
-        user_id (str): The runtimeUserId (the presser's verified identity).
-
-    Returns:
-        AsyncGenerator[RenderEvent, None]: The resumed reply's render
-            events. A caller that stops reading before the end closes it.
+    Only the agent's stream runs inside, so a bare TimeoutError here (which
+    asyncio raises too) can only be a read.
     """
-    payload = build_run_input(
-        messages,
-        thread_id=thread_id,
-        run_id=str(uuid4()),
-        message_id_prefix=thread_id,
-        held=held,
-        answers=answers,
-    )
-    from_thread = payload["messages"][: len(messages)]
-    return _stream_payload(
-        agent_arn=agent_arn,
-        agent_qualifier=agent_qualifier,
-        payload=payload,
-        session_id=session_id,
-        user_id=user_id,
-        # A run that stops again shows what was held before as well, and it
-        # is held again with the rest.
-        state=RunState(
-            known_ids=frozenset(message["id"] for message in from_thread),
-            sent_ids=frozenset(message["id"] for message in payload["messages"]),
-        ),
-    )
-
-
-def _stream_payload(
-    *,
-    agent_arn: str | None,
-    agent_qualifier: str | None,
-    payload: dict,
-    session_id: str,
-    user_id: str | None,
-    state: RunState,
-) -> AsyncGenerator[RenderEvent, None]:
-    """Send a payload to wherever the agent is, and stream what it replies."""
-    if agent_arn is None and _http_client is not None:
-        events = _stream_http_events(
-            payload=payload, session_id=session_id, user_id=user_id, state=state
-        )
-    elif agent_arn is None:
-        events = _stream_local_events(
-            payload=payload, session_id=session_id, state=state
-        )
-    else:
-        events = _stream_runtime_events(
-            agent_arn=agent_arn,
-            qualifier=agent_qualifier,
-            payload=payload,
-            session_id=session_id,
-            user_id=user_id,
-            state=state,
-        )
-    return _name_failures(events)
-
-
-async def _name_failures(
-    events: AsyncGenerator[RenderEvent, None],
-) -> AsyncGenerator[RenderEvent, None]:
-    # Wrapping all invoke paths here names their failures in one place, and
-    # only the agent's stream runs inside this scope, so a bare TimeoutError
-    # here (which asyncio raises too) can only be a read.
     try:
-        async with aclosing(events):
-            async for render_event in events:
-                yield render_event
+        yield
     except Exception as error:
         named = name_failure(error)
         if named is None:
@@ -295,129 +297,13 @@ async def _name_failures(
         raise named from error
 
 
-async def _stream_runtime_events(
-    *,
-    agent_arn: str,
-    qualifier: str | None,
-    payload: dict,
-    session_id: str,
-    user_id: str | None,
-    state: RunState,
-) -> AsyncGenerator[RenderEvent, None]:
-    payload_bytes = json.dumps(payload).encode("utf-8")
-
-    def invoke() -> dict:
-        return _get_client().invoke_agent_runtime(
-            agentRuntimeArn=agent_arn,
-            runtimeSessionId=session_id,
-            contentType="application/json",
-            accept="text/event-stream",
-            payload=payload_bytes,
-            **build_user_kwargs(user_id),
-            **build_qualifier_kwargs(qualifier),
-        )
-
-    response = await asyncio.to_thread(invoke)
-    stream = response["response"]
-    try:
-        lines: Iterator[bytes] = stream.iter_lines()
-        async for render_event in _render_events_from_sse_lines(lines, state):
-            yield render_event
-    finally:
-        stream.close()
-
-
-async def _stream_http_events(
-    *, payload: dict, session_id: str, user_id: str | None, state: RunState
-) -> AsyncGenerator[RenderEvent, None]:
-    if _http_client is None:
-        raise RuntimeError("agent_service.init_client() must be called at startup")
-    stream = await asyncio.to_thread(
-        _http_client.invoke, payload=payload, session_id=session_id, user_id=user_id
-    )
-    try:
-        async for event in _render_events_from_sse_lines(stream.iter_lines(), state):
-            yield event
-    finally:
-        stream.close()
-
-
-async def _stream_local_events(
-    *, payload: dict, session_id: str, state: RunState
-) -> AsyncGenerator[RenderEvent, None]:
-    connection = http.client.HTTPConnection(
-        LOCAL_AGENT_HOST, LOCAL_AGENT_PORT, timeout=LOCAL_AGENT_TIMEOUT
-    )
-
-    def invoke() -> http.client.HTTPResponse:
-        # The runtimeSessionId travels in the header the SDK's local server
-        # reads; the runtimeUserId has no local counterpart — the SDK exposes
-        # no header for it — so local agents see no caller identity.
-        connection.request(
-            "POST",
-            "/invocations",
-            body=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
-            },
-        )
-        response = connection.getresponse()
-        # A Runtime invoke fails as an exception boto3 raises; a local one
-        # answers with a status and raises nothing. Left at that, the error
-        # body parses as an event stream carrying nothing, and a reply that
-        # renders nothing opens no message — the failure would reach no one.
-        # What went wrong is the local agent's own to report, on the console
-        # it runs in, so the status is all this carries.
-        if not 200 <= response.status < 300:
-            raise LocalAgentError(response.status)
-        return response
-
-    try:
-        response = await asyncio.to_thread(invoke)
-        # read1 rather than iterating the response for its lines: iterating
-        # ends quietly when the stream is cut off mid-reply — the agent gone
-        # before its last chunk — as if the reply were complete, and a reply
-        # that renders nothing opens no message, so the failure would reach
-        # no one. read1 raises IncompleteRead there instead.
-        chunks = iter(lambda: response.read1(_LOCAL_READ_SIZE), b"")
-        async for render_event in _render_events_from_sse_lines(
-            split_lines(chunks), state
-        ):
-            yield render_event
-    finally:
-        connection.close()
-
-
-async def _render_events_from_sse_lines(
-    lines: Iterator[bytes], state: RunState
-) -> AsyncIterator[RenderEvent]:
-    async for line in _iterate_in_thread(lines):
-        decoded_line = line.decode("utf-8")
-        event = parse_sse_data_line(decoded_line)
-        if event is None:
-            # A non-blank line that parses to nothing usually means the agent
-            # yielded something the Runtime SDK could not keep as JSON (it
-            # degrades such events to a quoted string), so leave a trace.
-            if decoded_line.strip():
-                logger.debug("Ignoring unparseable SSE line: %.200s", decoded_line)
-            continue
-        state, rendered = read_event(state, event)
-        for render_event in rendered:
-            yield render_event
-    for render_event in end_run(state):
-        yield render_event
-
-
-async def _iterate_in_thread[T](items: Iterator[T]) -> AsyncIterator[T]:
-    # Each blocking read waits in a worker thread; a None sentinel marks the
-    # end because StopIteration cannot cross the thread boundary.
-    def next_item() -> T | None:
-        return next(items, None)
-
-    while True:
-        item = await asyncio.to_thread(next_item)
-        if item is None:
-            break
+async def _iterate_in_thread(items: Iterator[bytes]) -> AsyncIterator[bytes]:
+    """Read an iterator whose every step blocks, each on a worker thread."""
+    # None marks the end because StopIteration cannot cross the thread boundary.
+    while (item := await asyncio.to_thread(_next_or_none, items)) is not None:
         yield item
+
+
+def _next_or_none(items: Iterator[bytes]) -> bytes | None:
+    """Take the next item, or None at the end."""
+    return next(items, None)

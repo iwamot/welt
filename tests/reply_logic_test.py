@@ -1,22 +1,26 @@
 from __future__ import annotations
 
-from cobito import TIMEOUT_TEXT, FileOutput, TextDelta
+import logging
+
+import pytest
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, FileOutput, TextDelta
 
 from app.agent_logic import AgentBusy, AgentSilenceTimeout, AgentUnreachable
 from app.reply_logic import (
-    AGENT_BUSY_TEXT,
-    AGENT_UNREACHABLE_TEXT,
-    RESUME_FAILURE_TEXT,
-    RUN_STOPPED_TEXT,
     AgentReplyError,
     FinalReplyError,
+    ReplyFailure,
     RunStoppedError,
+    ShownReply,
     build_reply_error,
+    counts_as_reply,
     may_resend,
+    read_reply_failure,
     read_resume_start,
-    refusal_text,
+    with_left,
 )
 from app.stream_logic import (
+    AguiMessage,
     FinalStreamError,
     HeldMessages,
     Interrupt,
@@ -25,65 +29,231 @@ from app.stream_logic import (
     StreamError,
 )
 
+SILENCE = AgentSilenceTimeout()
+BUSY = AgentBusy("throttled")
+UNREACHABLE = AgentUnreachable("denied")
+BROKEN = RuntimeError("broke")
+TIMEOUT = TimeoutError()
+REPLY_ERROR = AgentReplyError("x")
 
-def test_an_error_of_the_stream_is_raised_as_its_kind_with_what_it_says():
-    kinds = {
-        StreamError: AgentReplyError,
-        FinalStreamError: FinalReplyError,
-        RunStopped: RunStoppedError,
-    }
-    for (reported, raised), message in (
-        (kind, message) for kind in kinds.items() for message in ("", "broke", "日本")
-    ):
-        error = build_reply_error(reported(message))
-        assert type(error) is raised
-        assert str(error).endswith(message)
-
-
-def test_only_a_failure_a_shorter_conversation_may_avoid_is_sent_again():
-    avoidable: list[Exception] = [AgentReplyError("x"), ValueError(), TimeoutError()]
-    lasting: list[Exception] = [
-        AgentSilenceTimeout(),
-        AgentBusy(),
-        AgentUnreachable(),
-        FinalReplyError("x"),
-        RunStoppedError("x"),
-    ]
-    assert all(may_resend(error) for error in avoidable)
-    assert not any(may_resend(error) for error in lasting)
+BUSY_TEXT = ":warning: The agent is busy right now. Please try again in a moment."
+UNREACHABLE_TEXT = (
+    ":warning: Could not reach the agent. Please tell whoever runs this bot."
+)
+RESUME_TEXT = (
+    ":warning: Could not resume the agent. The approval may have "
+    "expired or already been answered — ask again if needed."
+)
+STOPPED_TEXT = ":warning: The agent stopped before it finished."
 
 
-def test_each_refusal_has_its_own_words():
-    told = {AgentBusy: AGENT_BUSY_TEXT, AgentUnreachable: AGENT_UNREACHABLE_TEXT}
-    for refusal, text in told.items():
-        for error in (refusal(), refusal("throttled")):
-            assert refusal_text(error) == text
+@pytest.mark.parametrize(
+    ("event", "kind", "message"),
+    [
+        (StreamError("broke"), AgentReplyError, "The agent reported an error: broke"),
+        (StreamError(""), AgentReplyError, "The agent reported an error: "),
+        (
+            FinalStreamError("日本"),
+            FinalReplyError,
+            "The agent reported an error: 日本",
+        ),
+        (RunStopped("stopped"), RunStoppedError, "stopped"),
+    ],
+)
+def test_build_reply_error(
+    event: StreamError, kind: type[AgentReplyError], message: str
+):
+    error = build_reply_error(event)
+
+    assert (type(error), str(error)) == (kind, message)
 
 
-def test_a_resume_goes_on_from_its_first_event_or_says_why_there_is_no_reply():
-    replies: list[RenderEvent] = [
-        TextDelta("Done."),
-        TextDelta(""),
-        FileOutput(name="a.txt", data=b""),
-        Interrupt(id="i-1", name="q", reason=None),
-        HeldMessages(()),
-    ]
-    for first in replies:
-        assert read_resume_start(first, None) is first
-    reported: list[tuple[RenderEvent | None, str]] = [
-        (None, RESUME_FAILURE_TEXT),
-        (StreamError("broke"), RESUME_FAILURE_TEXT),
-        (FinalStreamError("broke"), RESUME_FAILURE_TEXT),
-        (RunStopped("stopped"), RUN_STOPPED_TEXT),
-    ]
-    for first, notice in reported:
-        assert read_resume_start(first, None) == notice
-    failures: list[tuple[Exception, str]] = [
-        (AgentSilenceTimeout(), TIMEOUT_TEXT),
-        (AgentBusy("throttled"), AGENT_BUSY_TEXT),
-        (AgentUnreachable("denied"), AGENT_UNREACHABLE_TEXT),
-        (RuntimeError("broke"), RESUME_FAILURE_TEXT),
-        (TimeoutError(), RESUME_FAILURE_TEXT),
-    ]
-    for failure, notice in failures:
-        assert read_resume_start(None, failure) == notice
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # A shorter conversation may avoid these.
+        (REPLY_ERROR, True),
+        (ValueError(), True),
+        (TIMEOUT, True),
+        # It cannot avoid these.
+        (SILENCE, False),
+        (BUSY, False),
+        (UNREACHABLE, False),
+        (FinalReplyError("x"), False),
+        (RunStoppedError("x"), False),
+    ],
+)
+def test_may_resend(error: Exception, expected: bool):
+    assert may_resend(error) is expected
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (TextDelta("Done."), True),
+        (TextDelta(""), True),
+        (FileOutput(name="a.txt", data=b""), True),
+        (Interrupt(id="i-1", name="q", reason=None), True),
+        (HeldMessages(()), True),
+        # How the agent tells of the failure itself.
+        (StreamError("x"), False),
+        (FinalStreamError("x"), False),
+        (RunStopped("x"), False),
+    ],
+)
+def test_counts_as_reply(event: object, expected: bool):
+    assert counts_as_reply(event) is expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            SILENCE,
+            ReplyFailure(TIMEOUT_TEXT, "The agent went quiet", logging.WARNING),
+        ),
+        (
+            BUSY,
+            ReplyFailure(BUSY_TEXT, "Failed to invoke the agent", logging.ERROR, BUSY),
+        ),
+        (
+            UNREACHABLE,
+            ReplyFailure(
+                UNREACHABLE_TEXT,
+                "Failed to invoke the agent",
+                logging.ERROR,
+                UNREACHABLE,
+            ),
+        ),
+        (
+            RunStoppedError("x"),
+            ReplyFailure(STOPPED_TEXT, "The agent stopped the run", logging.WARNING),
+        ),
+        # Any other failure is logged with its traceback.
+        (
+            BROKEN,
+            ReplyFailure(REPLY_FAILURE_TEXT, "Failed to reply", logging.ERROR, BROKEN),
+        ),
+        (
+            TIMEOUT,
+            ReplyFailure(REPLY_FAILURE_TEXT, "Failed to reply", logging.ERROR, TIMEOUT),
+        ),
+        (
+            REPLY_ERROR,
+            ReplyFailure(
+                REPLY_FAILURE_TEXT, "Failed to reply", logging.ERROR, REPLY_ERROR
+            ),
+        ),
+    ],
+)
+def test_read_reply_failure(error: Exception, expected: ReplyFailure):
+    assert read_reply_failure(error) == expected
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        # The reply starts with it.
+        (TextDelta("Done."), TextDelta("Done.")),
+        (TextDelta(""), TextDelta("")),
+        (
+            Interrupt(id="i-1", name="q", reason=None),
+            Interrupt(id="i-1", name="q", reason=None),
+        ),
+        (HeldMessages(()), HeldMessages(())),
+        # There is no reply.
+        (
+            SILENCE,
+            ReplyFailure(TIMEOUT_TEXT, "The agent went quiet", logging.WARNING),
+        ),
+        (
+            BUSY,
+            ReplyFailure(BUSY_TEXT, "Failed to invoke the agent", logging.ERROR, BUSY),
+        ),
+        (
+            UNREACHABLE,
+            ReplyFailure(
+                UNREACHABLE_TEXT,
+                "Failed to invoke the agent",
+                logging.ERROR,
+                UNREACHABLE,
+            ),
+        ),
+        (
+            BROKEN,
+            ReplyFailure(
+                RESUME_TEXT, "Failed to resume the agent", logging.ERROR, BROKEN
+            ),
+        ),
+        (
+            TIMEOUT,
+            ReplyFailure(
+                RESUME_TEXT, "Failed to resume the agent", logging.ERROR, TIMEOUT
+            ),
+        ),
+        (
+            RunStopped("stopped"),
+            ReplyFailure(STOPPED_TEXT, "The agent stopped the run", logging.WARNING),
+        ),
+        (
+            StreamError("broke"),
+            ReplyFailure(
+                RESUME_TEXT,
+                "The agent reported an error on resume: broke",
+                logging.ERROR,
+            ),
+        ),
+        (
+            FinalStreamError("broke"),
+            ReplyFailure(
+                RESUME_TEXT,
+                "The agent reported an error on resume: broke",
+                logging.ERROR,
+            ),
+        ),
+        (
+            None,
+            ReplyFailure(
+                RESUME_TEXT, "The agent resumed with no reply", logging.WARNING
+            ),
+        ),
+    ],
+)
+def test_read_resume_start(
+    first: RenderEvent | Exception | None, expected: RenderEvent | ReplyFailure
+):
+    assert read_resume_start(first) == expected
+
+
+FIRST = Interrupt("i-1", "ask", None)
+SECOND = Interrupt("i-2", "ask", None)
+ASKED: AguiMessage = {"id": "m-1", "role": "assistant"}
+LATER: AguiMessage = {"id": "m-2", "role": "assistant"}
+
+
+@pytest.mark.parametrize(
+    ("shown", "event", "expected"),
+    [
+        (ShownReply(), FIRST, ShownReply((FIRST,), ())),
+        # The questions stay in the order they came.
+        (ShownReply((FIRST,)), SECOND, ShownReply((FIRST, SECOND), ())),
+        (ShownReply((SECOND,)), FIRST, ShownReply((SECOND, FIRST), ())),
+        (ShownReply((FIRST,)), FIRST, ShownReply((FIRST, FIRST), ())),
+        (ShownReply(), HeldMessages((ASKED,)), ShownReply((), (ASKED,))),
+        (ShownReply(), HeldMessages(()), ShownReply((), ())),
+        # One keeps what the other left.
+        (
+            ShownReply((FIRST,)),
+            HeldMessages((ASKED, LATER)),
+            ShownReply((FIRST,), (ASKED, LATER)),
+        ),
+        (ShownReply((), (ASKED,)), FIRST, ShownReply((FIRST,), (ASKED,))),
+        # The last messages count.
+        (ShownReply((), (ASKED,)), HeldMessages((LATER,)), ShownReply((), (LATER,))),
+        (ShownReply((), (ASKED,)), HeldMessages(()), ShownReply((), ())),
+    ],
+)
+def test_with_left(
+    shown: ShownReply, event: Interrupt | HeldMessages, expected: ShownReply
+):
+    assert with_left(shown, event) == expected

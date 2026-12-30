@@ -52,15 +52,15 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from datetime import tzinfo
+from typing import Literal, TypeGuard
 
 from cobito import (
     METADATA_MAX_BYTES,
-    Form,
     FormButton,
     build_form_blocks,
     describe_answer,
     metadata_bytes,
-    parse_form,
     read_form,
     replace_form_blocks,
     show_form_problems,
@@ -68,8 +68,10 @@ from cobito import (
 from slack_as_markdown import blocks_as_markdown
 
 from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PREFIX
-from app.converse_logic import ThreadSpan
-from app.stream_logic import CANCELLED, Interrupt
+from app.converse_logic import ThreadSpan, read_span
+from app.form_logic import QuestionForm, build_form_payload, read_question_form
+from app.json_logic import entries_in, fields_in, read_json, text_in
+from app.stream_logic import CANCELLED, AguiMessage, Interrupt, is_message
 
 # The metadata event type marking a message as Welt's interrupt collector.
 METADATA_EVENT_TYPE = "welt_interrupt"
@@ -102,6 +104,28 @@ MAX_OPTIONS = 25
 # Slack carries is the serialized form.
 _OPTION_VALUE_MAX = 1800
 
+# Fixed texts of Welt's own messages — deliberately not configurable, so
+# the frame around the conversation reads the same on every deployment.
+
+# Only some agents need what did not fit, and Welt cannot tell which.
+PAUSED_RUN_TOO_LARGE_TEXT = (
+    ":warning: This is too large for Welt to keep with the question, so some "
+    "agents may not be able to carry on after the answer."
+)
+FORM_TOO_LARGE_TEXT = (
+    ":warning: The agent asked with a form too large for Slack to keep with "
+    "the question, so it cannot be answered here."
+)
+# For whoever answered, with the question left open and what they typed in it.
+ANSWER_TOO_LONG_TEXT = (
+    ":warning: There is no room to keep this answer while other questions are "
+    "open. Answer the others first, or shorten it."
+)
+# What stands in for a button message whose blocks read as nothing at all.
+# Every message Welt builds says more than this; it is here so that `text`
+# is never empty.
+INTERRUPT_PROMPT_TEXT = "The agent needs your decision to continue."
+
 _ALLOWED_REASON_KEYS = frozenset({"message", "approve", "reject", "options", "input"})
 _ALLOWED_OPTION_KEYS = frozenset({"value", "label", "style"})
 _ALLOWED_DECISION_KEYS = frozenset({"label", "style"})
@@ -120,10 +144,6 @@ _INPUT_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "input_"
 # Their value carries the interrupt id; the answer is in the press's state.
 _FORM_SEND_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_send_"
 _FORM_CANCEL_ACTION_ID_PREFIX = INTERRUPT_ACTION_PREFIX + "form_cancel_"
-
-# The field of a form that asks for one value rather than an object of them,
-# which is also its label where the schema has no title.
-_VALUE_FIELD = "Answer"
 
 
 @dataclass(frozen=True)
@@ -420,7 +440,7 @@ def _clip(text: str, limit: int) -> str:
     """
     if len(text) <= limit:
         return text
-    return text[: limit - 1] + "…"
+    return (text[: max(limit - 1, 0)] + "…")[: max(limit, 0)]
 
 
 def _fenced_json(reason: object, text_limit: int) -> str:
@@ -441,7 +461,7 @@ def _fenced_json(reason: object, text_limit: int) -> str:
     return f"```\n{_clip(dumped, budget)}\n```"
 
 
-def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
+def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict] | ValueError:
     """
     Build the blocks of the button message for a stop's interrupts.
 
@@ -462,18 +482,16 @@ def build_interrupt_blocks(interrupts: Sequence[Interrupt]) -> list[dict]:
         interrupts (Sequence[Interrupt]): The interrupts of one stop.
 
     Returns:
-        list[dict]: The Block Kit blocks for chat.postMessage.
-
-    Raises:
-        ValueError: If the stop's questions need more blocks than one
-            message holds.
+        list[dict] | ValueError: The Block Kit blocks for chat.postMessage; or,
+            returned rather than raised, that the stop's questions need more
+            blocks than one message holds.
     """
     blocks = _build_question_blocks(interrupts, lists_alike=True)
     if len(blocks) > _MAX_BLOCKS or len(json.dumps(blocks)) > _LISTED_BLOCKS_MAX:
         # Choices that read alike are better than no question.
         blocks = _build_question_blocks(interrupts, lists_alike=False)
     if len(blocks) > _MAX_BLOCKS:
-        raise ValueError(
+        return ValueError(
             f"{len(interrupts)} interrupts need {len(blocks)} blocks, "
             f"more than the {_MAX_BLOCKS} one Slack message holds"
         )
@@ -493,8 +511,8 @@ def _build_question_blocks(
         if lists_alike and _are_labels_alike(prompt.options):
             prompt = replace(prompt, options=_number_options(prompt.options))
             blocks.extend(_list_options(prompt.options))
-        if interrupt.form_schema is not None:
-            blocks.extend(_form_blocks(interrupt, index))
+        if interrupt.form is not None:
+            blocks.extend(_form_blocks(interrupt.id, interrupt.form, index))
             continue
         # One question can render several widget blocks (buttons plus a
         # free-text alternative). Slack rejects duplicate block_ids within
@@ -588,14 +606,11 @@ def _list_options(options: Sequence[InterruptOption]) -> list[dict]:
     ]
 
 
-def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
+def _form_blocks(interrupt_id: str, asked: QuestionForm, index: int) -> list[dict]:
     """Build the fields of a question asked as a form, under Send and Cancel."""
-    form = _form(interrupt.form_schema)
-    if form is None:
-        raise ValueError(f"interrupt {interrupt.id} has no form Slack can show")
-    value = json.dumps({"iid": interrupt.id}, ensure_ascii=False)
+    value = json.dumps({"iid": interrupt_id}, ensure_ascii=False)
     return build_form_blocks(
-        form,
+        asked.form,
         form_id=_form_id(index),
         field_action_id=FORM_FIELD_ACTION_ID,
         buttons=[
@@ -614,249 +629,71 @@ def _form_blocks(interrupt: Interrupt, index: int) -> list[dict]:
     )
 
 
-def parse_form_schema(schema: dict) -> Form | str:
-    """
-    Read a question's schema as the form it is asked with.
-
-    A form is an object of fields and knows no null, so a value that is not an
-    object is asked as the only field of one, and a value that may be null as
-    a field that may be left empty. `build_form_payload` turns the fields back
-    into what the schema asks for.
-
-    Args:
-        schema (dict): The question's `responseSchema`.
-
-    Returns:
-        Form | str: The form, or why it cannot be asked in a message.
-    """
-    if schema.get("type") != "object":
-        if not _checks_choices(schema):
-            return "its choices cannot be offered in a form"
-        schema = {
-            "type": "object",
-            "properties": {_VALUE_FIELD: schema},
-            "required": [_VALUE_FIELD],
-        }
-    properties = schema.get("properties") or {}
-    fillable = {name: _without_null(spec) for name, spec in properties.items()}
-    return parse_form(
-        {
-            **schema,
-            "properties": {
-                name: properties[name] if spec is None else spec
-                for name, spec in fillable.items()
-            },
-            "required": [
-                name
-                for name in schema.get("required") or []
-                if fillable.get(name) is None
-            ],
-        }
-    )
-
-
-def _without_null(schema: dict) -> dict | None:
-    """
-    Read the schema of a value that may be null as the value's own.
-
-    Args:
-        schema (dict): The schema: `anyOf` it and null, as Pydantic writes
-            `X | None`, or with `"null"` as a second type.
-
-    Returns:
-        dict | None: The value's schema; None when it may not be null, or a
-            field could not hold the answer to it.
-    """
-    match schema:
-        case {"anyOf": [{"type": "null"}, dict(value)]}:
-            pass
-        case {"anyOf": [dict(value), {"type": "null"}]}:
-            pass
-        case {"type": ["null", kind] | [kind, "null"]}:
-            value = {"type": kind}
-        case _:
-            return None
-    around = {key: each for key, each in schema.items() if key not in ("anyOf", "type")}
-    value = {**value, **around}
-    return value if _checks_choices(value) else None
-
-
-def _checks_choices(schema: dict) -> bool:
-    """
-    Tell whether a form's field takes only the choices a schema names, if any.
-
-    A form offers only strings to choose from. A number is typed, whatever its
-    schema names.
-    """
-    return schema.get("type") == "string" or not {"enum", "const"} & schema.keys()
-
-
-def build_form_payload(schema: dict, fields: dict) -> object:
-    """
-    Build what a schema asks for from the fields its form was sent with.
-
-    Args:
-        schema (dict): The question's `responseSchema`.
-        fields (dict): The fields that were filled.
-
-    Returns:
-        object: The fields, with null for each that was left empty and may be
-            null, or the one value of a schema that is not an object.
-    """
-    if schema.get("type") != "object":
-        return fields.get(_VALUE_FIELD)
-    empty = {
-        name: None
-        for name, spec in schema["properties"].items()
-        if name not in fields and _without_null(spec) is not None
-    }
-    return {**fields, **empty}
-
-
-def _form(schema: dict | None) -> Form | None:
-    form = None if schema is None else parse_form_schema(schema)
-    return None if isinstance(form, str) else form
-
-
 def _form_id(index: int) -> str:
     """Name the form of the question at this index in its stop."""
     return f"{INTERRUPT_ACTION_PREFIX}f_{index}"
 
 
-def parse_action_answer(action: object) -> tuple[str, object, str] | None:
+# The widgets an answer can come from, named after the reason keys that
+# declare them, then a form's two buttons. The default buttons are the
+# options Welt supplies for a reason that declared none, so their answers
+# are `option` answers too.
+AnswerSource = Literal["option", "input", "form", "cancel"]
+_ANSWER_SOURCES: frozenset[AnswerSource] = frozenset(
+    ("option", "input", "form", "cancel")
+)
+
+
+@dataclass(frozen=True)
+class PressedWidget:
+    """What one of Welt's widgets says when it is pressed."""
+
+    interrupt_id: str
+    # The option's declared value, or the typed text; None for a form's
+    # buttons, whose answer is in the press's state (`take_answer`).
+    choice: object
+    source: AnswerSource
+
+
+def read_pressed_widget(action: object) -> PressedWidget | None:
     """
     Decode one pressed action into its interrupt id and answer.
 
-    Both answering widgets arrive as block_actions: a button press carries
+    Every answering widget arrives as block_actions: a button press carries
     Welt's envelope in the action's `value`, a submitted text field carries
     the interrupt id in its action_id and the typed text as its `value`. A
-    form's Send and Cancel carry the interrupt id alone, since the answer
-    of a form is read from the press's state (`read_form_answer`).
+    form's Send and Cancel carry the interrupt id alone.
 
     Args:
         action (object): The pressed action from the block_actions payload.
 
     Returns:
-        tuple[str, object, str] | None: The interrupt id, the answer — the
-            option's declared value for a button, the typed text for a
-            field, None for a form's buttons — and the widget it came from,
-            or None when the action is not one of Welt's answering widgets
-            (or the submitted text is empty — nothing to answer with).
+        PressedWidget | None: What it says, or None when the action is not
+            one of Welt's answering widgets (or the submitted text is empty —
+            nothing to answer with).
     """
-    if not isinstance(action, dict):
+    action_id, value = text_in(action, "action_id"), text_in(action, "value")
+    if action_id is None or not value:
         return None
-    action_id = action.get("action_id")
-    for prefix, source in (
-        (_FORM_SEND_ACTION_ID_PREFIX, "form"),
-        (_FORM_CANCEL_ACTION_ID_PREFIX, "cancel"),
-    ):
-        if isinstance(action_id, str) and action_id.startswith(prefix):
-            interrupt_id = _form_button_interrupt(action.get("value"))
-            return None if interrupt_id is None else (interrupt_id, None, source)
-    if action.get("type") == "plain_text_input":
-        if not isinstance(action_id, str):
+    if action_id.startswith(_FORM_SEND_ACTION_ID_PREFIX):
+        return _read_form_button(value, "form")
+    if action_id.startswith(_FORM_CANCEL_ACTION_ID_PREFIX):
+        return _read_form_button(value, "cancel")
+    if text_in(action, "type") == "plain_text_input":
+        interrupt_id = action_id.removeprefix(_INPUT_ACTION_ID_PREFIX)
+        if interrupt_id in ("", action_id):
             return None
-        if not action_id.startswith(_INPUT_ACTION_ID_PREFIX):
-            return None
-        interrupt_id = action_id[len(_INPUT_ACTION_ID_PREFIX) :]
-        value = action.get("value")
-        if not interrupt_id or not isinstance(value, str) or not value:
-            return None
-        return interrupt_id, value, "input"
-    pressed = parse_button_value(action.get("value"))
-    if pressed is None:
-        return None
-    interrupt_id, choice = pressed
-    return interrupt_id, choice, "option"
+        return PressedWidget(interrupt_id, value, "input")
+    return _read_option_button(value)
 
 
-@dataclass(frozen=True)
-class AskedMessage:
-    """The message a press came from, which holds the questions."""
-
-    message: dict
-    ts: str
-    thread_ts: str
+def _read_form_button(value: str, source: AnswerSource) -> PressedWidget | None:
+    """Read the interrupt id a form's button carries."""
+    interrupt_id = text_in(read_json(value), "iid")
+    return PressedWidget(interrupt_id, None, source) if interrupt_id else None
 
 
-def read_asked_message(body: Mapping[str, object]) -> AskedMessage | str:
-    """
-    Read which message a press came from.
-
-    Args:
-        body (Mapping[str, object]): The full block_actions payload.
-
-    Returns:
-        AskedMessage | str: The message, or what the press lacks, to follow
-            "a button press" in the log.
-    """
-    message = body.get("message")
-    if not isinstance(message, dict):
-        return "that carried no message"
-    ts = message.get("ts")
-    thread_ts = message.get("thread_ts")
-    if not isinstance(ts, str) or not isinstance(thread_ts, str):
-        return "without message timestamps"
-    return AskedMessage(message=message, ts=ts, thread_ts=thread_ts)
-
-
-@dataclass(frozen=True)
-class Press:
-    """A press of one of Welt's widgets, and the blocks it was pressed in."""
-
-    action_id: str
-    interrupt_id: str
-    # The answer; None for a form's buttons, whose answer is in the state.
-    choice: object
-    # The widget it came from, one of `ANSWER_SOURCES`.
-    source: str
-    blocks: list[dict]
-
-
-def read_press(message: Mapping[str, object], action: dict) -> Press | str:
-    """
-    Read which question a press answers, and with what.
-
-    Args:
-        message (Mapping[str, object]): The message the press came from.
-        action (dict): The pressed action from the block_actions payload.
-
-    Returns:
-        Press | str: The press, or what is wrong with it, to follow "a button
-            press" in the log.
-    """
-    action_id = action.get("action_id")
-    if not isinstance(action_id, str):
-        return "without an action id"
-    pressed = parse_action_answer(action)
-    if pressed is None:
-        return "with an unreadable answer"
-    interrupt_id, choice, source = pressed
-    blocks = message.get("blocks")
-    if not isinstance(blocks, list):
-        return "whose message has no blocks"
-    return Press(
-        action_id=action_id,
-        interrupt_id=interrupt_id,
-        choice=choice,
-        source=source,
-        blocks=blocks,
-    )
-
-
-def _form_button_interrupt(value: object) -> str | None:
-    """Read the interrupt id a form's button carries, or None."""
-    if not isinstance(value, str):
-        return None
-    try:
-        decoded = json.loads(value)
-    except json.JSONDecodeError:
-        return None
-    interrupt_id = decoded.get("iid") if isinstance(decoded, dict) else None
-    return interrupt_id if isinstance(interrupt_id, str) and interrupt_id else None
-
-
-def parse_button_value(value: object) -> tuple[str, object] | None:
+def _read_option_button(value: str) -> PressedWidget | None:
     """
     Decode a pressed button's value into its interrupt id and option value.
 
@@ -866,37 +703,114 @@ def parse_button_value(value: object) -> tuple[str, object] | None:
     that tests the answer rather than compares it.
 
     Args:
-        value (object): The `value` of the pressed action, as built by
+        value (str): The `value` of the pressed action, as built by
             `build_interrupt_blocks`.
 
     Returns:
-        tuple[str, object] | None: The interrupt id and the selected option
-            value, or None when the value is not Welt's envelope (a button
-            from some other message, or a mangled payload).
+        PressedWidget | None: What it says, or None when the value is not
+            Welt's envelope (a button from some other message, or a mangled
+            payload).
     """
-    if not isinstance(value, str):
-        return None
-    try:
-        decoded = json.loads(value)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(decoded, dict):
-        return None
-    interrupt_id = decoded.get("iid")
-    if not isinstance(interrupt_id, str) or not interrupt_id:
-        return None
+    decoded = read_json(value)
+    interrupt_id = text_in(decoded, "iid")
     # Read by presence: the envelope always carries `v`, and the value it
     # carries may legitimately be null.
-    if "v" not in decoded:
+    if not isinstance(decoded, dict) or not interrupt_id or "v" not in decoded:
         return None
-    return interrupt_id, decoded["v"]
+    return PressedWidget(interrupt_id, decoded["v"], "option")
 
 
-# The widgets an answer can come from, named after the reason keys that
-# declare them, then a form's two buttons. The default buttons are the
-# options Welt supplies for a reason that declared none, so their answers
-# are `option` answers too.
-ANSWER_SOURCES = ("option", "input", "form", "cancel")
+@dataclass(frozen=True)
+class Press:
+    """A press of one of Welt's widgets, and the message it was pressed in."""
+
+    channel_id: str
+    user_id: str
+    message_ts: str
+    thread_ts: str
+    # The message it was pressed in, and its blocks.
+    message: dict
+    blocks: list[dict]
+    action_id: str
+    widget: PressedWidget
+    # What every field of the message holds, which a form's answer is read from.
+    fields: object
+
+
+def read_press(
+    body: Mapping[str, object],
+    action: object,
+    *,
+    channel_id: str | None,
+    user_id: str | None,
+) -> Press | str:
+    """
+    Read which question a press answers, and with what.
+
+    Args:
+        body (Mapping[str, object]): The full block_actions payload.
+        action (object): The pressed action from it.
+        channel_id (str | None): The channel it was made in, if known.
+        user_id (str | None): Who pressed, if known.
+
+    Returns:
+        Press | str: The press, or what is wrong with it, to follow "a button
+            press" in the log.
+    """
+    if channel_id is None or user_id is None:
+        return "without a channel or a user"
+    message = body.get("message")
+    if not isinstance(message, dict):
+        return "that carried no message"
+    ts, thread_ts = text_in(message, "ts"), text_in(message, "thread_ts")
+    if ts is None or thread_ts is None:
+        return "without message timestamps"
+    action_id = text_in(action, "action_id")
+    if action_id is None:
+        return "without an action id"
+    widget = read_pressed_widget(action)
+    if widget is None:
+        return "with an unreadable answer"
+    blocks = message.get("blocks")
+    if not _are_blocks(blocks):
+        return "whose message has no blocks"
+    return Press(
+        channel_id=channel_id,
+        user_id=user_id,
+        message_ts=ts,
+        thread_ts=thread_ts,
+        message=message,
+        blocks=blocks,
+        action_id=action_id,
+        widget=widget,
+        fields=body.get("state"),
+    )
+
+
+def with_message_now(press: Press, messages: object) -> Press | None:
+    """
+    Give a press the message as it is now, not as it was when pressed.
+
+    Args:
+        press (Press): The press.
+        messages (object): The `messages` that conversations.replies gave.
+
+    Returns:
+        Press | None: The press, or None when the message is not among them,
+            or has no blocks.
+    """
+    message = find_message(messages, press.message_ts)
+    if message is None:
+        return None
+    blocks = message.get("blocks")
+    return (
+        replace(press, message=message, blocks=blocks) if _are_blocks(blocks) else None
+    )
+
+
+def _are_blocks(value: object) -> TypeGuard[list[dict]]:
+    """Tell whether a value lists blocks of a message."""
+    return isinstance(value, list) and all(isinstance(each, dict) for each in value)
 
 
 @dataclass(frozen=True)
@@ -904,7 +818,7 @@ class Answer:
     """One recorded answer: what it chose, where from, and who gave it."""
 
     value: object
-    source: str
+    source: AnswerSource
     user: str
 
 
@@ -924,14 +838,14 @@ class CollectionState:
     # answers go.
     agui_thread_id: str
     # The messages held from that run, to send back with the answers.
-    agui_messages: tuple[dict, ...] = ()
+    agui_messages: tuple[AguiMessage, ...] = ()
     # Where they are kept instead, when they do not fit the metadata.
     agui_messages_key: str | None = None
     # The field a typed answer goes into, by the ID of the interrupt.
     agui_answer_fields: Mapping[str, str] = field(default_factory=dict)
-    # The schema of each question asked as a form, by the ID of the
-    # interrupt, to read its answer with.
-    agui_forms: Mapping[str, dict] = field(default_factory=dict)
+    # The form of each question asked with one, by the ID of the interrupt, to
+    # read its answer with. The metadata carries its schema.
+    agui_forms: Mapping[str, QuestionForm] = field(default_factory=dict)
     # The stretch of the Slack thread that run was given. None for questions
     # an earlier version of Welt asked, which do not carry it.
     agui_span: ThreadSpan | None = None
@@ -941,7 +855,7 @@ def initial_collection_state(
     interrupts: Sequence[Interrupt],
     *,
     agui_thread_id: str,
-    agui_messages: tuple[dict, ...] = (),
+    agui_messages: tuple[AguiMessage, ...] = (),
     agui_span: ThreadSpan | None = None,
 ) -> CollectionState:
     """
@@ -950,7 +864,7 @@ def initial_collection_state(
     Args:
         interrupts (Sequence[Interrupt]): The interrupts of one stop.
         agui_thread_id (str): The AG-UI thread they were asked on.
-        agui_messages (tuple[dict, ...]): The messages held from that run.
+        agui_messages (tuple[AguiMessage, ...]): The messages held from that run.
         agui_span (ThreadSpan | None): The stretch of the Slack thread that
             run was given.
 
@@ -968,9 +882,9 @@ def initial_collection_state(
             if interrupt.answer_field is not None
         },
         agui_forms={
-            interrupt.id: interrupt.form_schema
+            interrupt.id: interrupt.form
             for interrupt in interrupts
-            if interrupt.form_schema is not None
+            if interrupt.form is not None
         },
         agui_span=agui_span,
     )
@@ -984,28 +898,36 @@ def build_agui_answers(state: CollectionState) -> dict[str, object]:
         state (CollectionState): The collection state, fully answered.
 
     Returns:
-        dict[str, object]: The payload per interrupt id, in pending order. A
+        dict[str, object]: The payload per interrupt id, in pending order; one
+            without an answer has none. A
             button's value is the payload itself, a typed answer goes into
             the field its question takes, and a form's fields make up what
             its schema asks for; a cancelled question has `CANCELLED` instead.
     """
-    payloads: dict[str, object] = {}
-    for interrupt_id in state.pending:
-        answer = state.answers[interrupt_id]
-        if answer.source == "cancel":
-            payloads[interrupt_id] = CANCELLED
-            continue
-        if answer.source == "form" and isinstance(answer.value, dict):
-            payloads[interrupt_id] = build_form_payload(
-                state.agui_forms[interrupt_id], answer.value
-            )
-            continue
-        answer_field = state.agui_answer_fields.get(interrupt_id)
-        typed_into_field = answer.source == "input" and answer_field is not None
-        payloads[interrupt_id] = (
-            {answer_field: answer.value} if typed_into_field else answer.value
+    return {
+        interrupt_id: _build_agui_answer(
+            state.answers[interrupt_id],
+            answer_field=state.agui_answer_fields.get(interrupt_id),
+            form=state.agui_forms.get(interrupt_id),
         )
-    return payloads
+        for interrupt_id in state.pending
+        if interrupt_id in state.answers
+    }
+
+
+def _build_agui_answer(
+    answer: Answer, *, answer_field: str | None, form: QuestionForm | None
+) -> object:
+    """Build what one question is resumed with."""
+    match answer.source:
+        case "cancel":
+            return CANCELLED
+        case "form" if form is not None and isinstance(answer.value, dict):
+            return build_form_payload(form.schema, answer.value)
+        case "input" if answer_field is not None:
+            return {answer_field: answer.value}
+        case _:
+            return answer.value
 
 
 def build_collection_metadata(state: CollectionState) -> dict:
@@ -1093,6 +1015,105 @@ def has_room_for_answers(state: CollectionState) -> bool:
     return fits_metadata(replace(state, agui_messages=()))
 
 
+def names_to_log(interrupts: Sequence[Interrupt]) -> list[tuple[str, str]]:
+    """
+    Name the interrupts of a stop for the log.
+
+    Args:
+        interrupts (Sequence[Interrupt]): The interrupts.
+
+    Returns:
+        list[tuple[str, str]]: The ID and name of each. What they ask stays
+            out, as it may quote what was said.
+    """
+    return [(interrupt.id, interrupt.name) for interrupt in interrupts]
+
+
+def bucket_to_store_in(state: CollectionState, bucket: str | None) -> str | None:
+    """
+    Say where the held messages are to be kept, if not in the metadata.
+
+    Args:
+        state (CollectionState): The collection state.
+        bucket (str | None): PAUSED_RUN_BUCKET, when it is set.
+
+    Returns:
+        str | None: The bucket; None when the metadata holds them, or there is
+            nowhere else.
+    """
+    return bucket if must_store_messages(state) else None
+
+
+def with_stored_messages(
+    state: CollectionState, stored: str | Exception
+) -> CollectionState:
+    """
+    Note where the held messages went.
+
+    Args:
+        state (CollectionState): The collection state.
+        stored (str | Exception): The key they are kept under, or what keeping
+            them failed with.
+
+    Returns:
+        CollectionState: The state, with the key in place of the messages. When
+            they could not be kept there, the state as it was: the metadata
+            still keeps what fits.
+    """
+    if isinstance(stored, Exception):
+        return state
+    return replace(state, agui_messages=(), agui_messages_key=stored)
+
+
+@dataclass(frozen=True)
+class RunInBucket:
+    """Where the messages held from a run are kept."""
+
+    bucket: str
+    key: str
+
+
+def find_held_messages(
+    state: CollectionState, bucket: str | None
+) -> tuple[AguiMessage, ...] | RunInBucket | ValueError:
+    """
+    Find the messages held from the run that asked.
+
+    Args:
+        state (CollectionState): The collection state.
+        bucket (str | None): PAUSED_RUN_BUCKET, when it is set.
+
+    Returns:
+        tuple[AguiMessage, ...] | RunInBucket | ValueError: The messages, or
+            where they are; or, returned rather than raised, that they are in
+            a bucket that is no longer set.
+    """
+    if state.agui_messages_key is None:
+        return state.agui_messages
+    if bucket is None:
+        return ValueError("The paused run is in a bucket that is no longer set")
+    return RunInBucket(bucket, state.agui_messages_key)
+
+
+def read_held_messages(run: object) -> tuple[AguiMessage, ...] | ValueError:
+    """
+    Read the messages held from a run back from where they were kept.
+
+    Args:
+        run (object): What was kept there.
+
+    Returns:
+        tuple[AguiMessage, ...] | ValueError: The messages; or, returned rather
+            than raised, that they are not intact.
+    """
+    if not isinstance(run, list):
+        return ValueError("The paused run holds no messages")
+    messages = tuple(each for each in run if is_message(each))
+    if len(messages) != len(run):
+        return ValueError("The paused run holds a message Welt cannot read")
+    return messages
+
+
 def must_store_messages(state: CollectionState) -> bool:
     """
     Tell whether the held messages need a place outside the metadata.
@@ -1136,21 +1157,21 @@ def loses_paused_run(state: CollectionState) -> bool:
     return bool(state.agui_messages) and "agui_messages" not in kept
 
 
-def open_calls(messages: Sequence[dict]) -> tuple[dict, ...]:
+def open_calls(messages: Sequence[AguiMessage]) -> tuple[AguiMessage, ...]:
     """
     Keep only the tool calls that have no result, and the messages they are in.
 
     Args:
-        messages (Sequence[dict]): AG-UI messages.
+        messages (Sequence[AguiMessage]): AG-UI messages.
 
     Returns:
-        tuple[dict, ...]: The assistant messages with such calls, holding
+        tuple[AguiMessage, ...]: The assistant messages with such calls, holding
             those calls alone.
     """
     answered = {
-        message["toolCallId"] for message in messages if message["role"] == "tool"
+        message.get("toolCallId") for message in messages if message["role"] == "tool"
     }
-    kept = []
+    kept: list[AguiMessage] = []
     for message in messages:
         calls = [
             call
@@ -1186,7 +1207,16 @@ def _collection_metadata(state: CollectionState) -> dict:
                 if state.agui_answer_fields
                 else {}
             ),
-            **({"agui_forms": dict(state.agui_forms)} if state.agui_forms else {}),
+            **(
+                {
+                    "agui_forms": {
+                        interrupt_id: asked.schema
+                        for interrupt_id, asked in state.agui_forms.items()
+                    }
+                }
+                if state.agui_forms
+                else {}
+            ),
             **(
                 {}
                 if state.agui_span is None
@@ -1219,43 +1249,83 @@ def parse_collection_state(message: object) -> CollectionState | None:
             asked before Welt spoke AG-UI only name no AG-UI thread, and
             have nowhere to send their answers, so they read as None too.
     """
-    if not isinstance(message, dict):
-        return None
-    metadata = message.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
+    metadata = fields_in(message, "metadata")
     if metadata.get("event_type") != METADATA_EVENT_TYPE:
         return None
-    state = metadata.get("event_payload")
-    if not isinstance(state, dict):
-        return None
-    pending = state.get("pending")
+    state = fields_in(metadata, "event_payload")
+    pending = _parsed_pending(state.get("pending"))
     answers = state.get("answers")
-    agui_thread_id = state.get("agui_thread_id")
-    if not isinstance(pending, list) or not pending:
+    agui_thread_id = text_in(state, "agui_thread_id")
+    if pending is None or not isinstance(answers, dict) or not agui_thread_id:
         return None
-    if not isinstance(agui_thread_id, str) or not agui_thread_id:
+    kept = _parsed_run(state)
+    if kept is None:
         return None
-    pending_ids = tuple(
-        interrupt_id
-        for interrupt_id in pending
-        if isinstance(interrupt_id, str) and interrupt_id
-    )
-    if len(pending_ids) != len(pending):
-        return None
-    if not isinstance(answers, dict):
-        return None
-    span = state.get("agui_span")
-    return CollectionState(
-        pending=pending_ids,
+    return replace(
+        kept,
+        pending=pending,
         answers=_parsed_answers(answers),
         agui_thread_id=agui_thread_id,
-        agui_messages=tuple(state.get("agui_messages", ())),
-        agui_messages_key=state.get("agui_messages_key"),
-        agui_answer_fields=state.get("agui_answer_fields", {}),
-        agui_forms=state.get("agui_forms", {}),
-        agui_span=None if span is None else ThreadSpan(**span),
     )
+
+
+def _parsed_pending(pending: object) -> tuple[str, ...] | None:
+    """Read the IDs of a state's questions, or None when they are not intact."""
+    if not isinstance(pending, list) or not pending:
+        return None
+    ids = tuple(each for each in pending if isinstance(each, str) and each)
+    return ids if len(ids) == len(pending) else None
+
+
+def _parsed_run(state: dict) -> CollectionState | None:
+    """
+    Read what a state keeps of the run that asked the questions.
+
+    Args:
+        state (dict): The metadata's `event_payload`.
+
+    Returns:
+        CollectionState | None: A state with nothing else in it; None when any
+            of it is there but not intact, since the run would be resumed with
+            something else than it stopped on.
+    """
+    messages = state.get("agui_messages", [])
+    key = state.get("agui_messages_key")
+    answer_fields = state.get("agui_answer_fields", {})
+    span = state.get("agui_span")
+    if not isinstance(messages, list) or not all(is_message(each) for each in messages):
+        return None
+    if not isinstance(key, str | None) or not isinstance(answer_fields, dict):
+        return None
+    if not all(isinstance(each, str) for each in answer_fields.values()):
+        return None
+    forms = _parsed_forms(state.get("agui_forms", {}))
+    read = None if span is None else read_span(span)
+    if forms is None or (span is not None and read is None):
+        return None
+    return CollectionState(
+        pending=(),
+        answers={},
+        agui_thread_id="",
+        agui_messages=tuple(messages),
+        agui_messages_key=key,
+        agui_answer_fields=answer_fields,
+        agui_forms=forms,
+        agui_span=read,
+    )
+
+
+def _parsed_forms(schemas: object) -> dict[str, QuestionForm] | None:
+    """Read the forms of a state's questions, or None when one is not intact."""
+    if not isinstance(schemas, dict):
+        return None
+    forms: dict[str, QuestionForm] = {}
+    for interrupt_id, schema in schemas.items():
+        form = read_question_form(schema)
+        if isinstance(form, str):
+            return None
+        forms[interrupt_id] = form
+    return forms
 
 
 def _parsed_answers(answers: dict) -> dict[str, Answer]:
@@ -1277,14 +1347,17 @@ def _parsed_answers(answers: dict) -> dict[str, Answer]:
         # The value is read by presence — any JSON value is an answer,
         # null included — while the answerer must be a name and the source
         # one of the widgets an answer can come from.
-        source = answer.get("source")
-        user = answer.get("user")
-        if "value" not in answer or source not in ANSWER_SOURCES:
-            continue
-        if not isinstance(user, str):
+        source = _parsed_source(answer.get("source"))
+        user = text_in(answer, "user")
+        if "value" not in answer or source is None or user is None:
             continue
         parsed[interrupt_id] = Answer(value=answer["value"], source=source, user=user)
     return parsed
+
+
+def _parsed_source(source: object) -> AnswerSource | None:
+    """Read the widget an answer came from."""
+    return next((known for known in _ANSWER_SOURCES if known == source), None)
 
 
 def record_answer(
@@ -1292,23 +1365,20 @@ def record_answer(
     *,
     interrupt_id: str,
     value: object,
-    source: str,
+    source: AnswerSource,
     user_id: str,
 ) -> CollectionState | None:
     """
     Record one button press into a collection state.
 
-    A repeated press for the same interrupt overwrites the earlier answer;
-    near-simultaneous presses can still lose one update, which the presser
-    recovers by pressing again (accepted, documented).
+    An answer the interrupt already has is overwritten.
 
     Args:
         state (CollectionState): The current collection state.
         interrupt_id (str): The interrupt the pressed button belongs to.
         value (object): The answer the press submitted — the option's
             declared value, or the typed text.
-        source (str): The widget the answer came from, one of
-            `ANSWER_SOURCES`.
+        source (AnswerSource): The widget the answer came from.
         user_id (str): The Slack user id of the presser, for the audit
             trail in the metadata.
 
@@ -1336,14 +1406,14 @@ def is_fully_answered(state: CollectionState) -> bool:
     return all(interrupt_id in state.answers for interrupt_id in state.pending)
 
 
-def _asked_form(state: CollectionState, interrupt_id: str) -> tuple[str, Form] | None:
+def _asked_form(
+    state: CollectionState, interrupt_id: str
+) -> tuple[str, QuestionForm] | None:
     """Find the form a question was asked with, and its form_id."""
-    if interrupt_id not in state.pending:
+    asked = state.agui_forms.get(interrupt_id)
+    if asked is None or interrupt_id not in state.pending:
         return None
-    form = _form(state.agui_forms.get(interrupt_id))
-    if form is None:
-        return None
-    return _form_id(state.pending.index(interrupt_id)), form
+    return _form_id(state.pending.index(interrupt_id)), asked
 
 
 def form_needs_time_zone(state: CollectionState, interrupt_id: str) -> bool:
@@ -1360,7 +1430,7 @@ def form_needs_time_zone(state: CollectionState, interrupt_id: str) -> bool:
     """
     asked = _asked_form(state, interrupt_id)
     return asked is not None and any(
-        form_field.kind == "date_time" for form_field in asked[1].fields
+        form_field.kind == "date_time" for form_field in asked[1].form.fields
     )
 
 
@@ -1369,7 +1439,7 @@ def read_form_answer(
     *,
     interrupt_id: str,
     press_state: object,
-    time_zone: str | None,
+    time_zone: tzinfo,
 ) -> dict | list[str] | None:
     """
     Read the answer of a question asked as a form, when Send is pressed.
@@ -1379,7 +1449,7 @@ def read_form_answer(
         interrupt_id (str): The question whose Send was pressed.
         press_state (object): The press's `state`, which holds every
             field's current value.
-        time_zone (str | None): The presser's time zone, for date-times.
+        time_zone (tzinfo): The presser's time zone, for date-times.
 
     Returns:
         dict | list[str] | None: The fields that were filled; the problems
@@ -1389,8 +1459,28 @@ def read_form_answer(
     asked = _asked_form(state, interrupt_id)
     if asked is None:
         return None
-    form_id, form = asked
-    return read_form(form, form_id=form_id, state=press_state, time_zone=time_zone)
+    form_id, question = asked
+    return read_form(
+        question.form, form_id=form_id, state=press_state, time_zone=time_zone
+    )
+
+
+def find_message(messages: object, ts: str) -> dict | None:
+    """
+    Find a message among those Slack gave.
+
+    Args:
+        messages (object): The `messages` of conversations.replies.
+        ts (str): The message's timestamp.
+
+    Returns:
+        dict | None: The message, or None when it is not among them.
+    """
+    listed = messages if isinstance(messages, list) else []
+    return next(
+        (each for each in listed if isinstance(each, dict) and each.get("ts") == ts),
+        None,
+    )
 
 
 def needs_time_zone(press: Press, state: CollectionState) -> bool:
@@ -1405,7 +1495,22 @@ def needs_time_zone(press: Press, state: CollectionState) -> bool:
         bool: True for the Send of a form with a date-time field. Cancel
             reads no field.
     """
-    return press.source == "form" and form_needs_time_zone(state, press.interrupt_id)
+    return press.widget.source == "form" and form_needs_time_zone(
+        state, press.widget.interrupt_id
+    )
+
+
+def read_time_zone(user: object) -> str | None:
+    """
+    Read the time zone a user is in.
+
+    Args:
+        user (object): The `user` that users.info gave.
+
+    Returns:
+        str | None: Its name, or None when Slack gave none.
+    """
+    return text_in(user, "tz")
 
 
 @dataclass(frozen=True)
@@ -1413,60 +1518,63 @@ class AnswerTooLong:
     """An answer the metadata has no room for while other questions are open."""
 
 
-ANSWER_TOO_LONG = AnswerTooLong()
+@dataclass(frozen=True)
+class IncompleteForm:
+    """A form that was sent before it was filled in as asked."""
+
+    # What to fix, one sentence each.
+    problems: list[str]
 
 
 def take_answer(
     press: Press,
     state: CollectionState,
     *,
-    user_id: str,
-    press_state: object,
-    time_zone: str | None,
-) -> CollectionState | list[str] | AnswerTooLong | str:
+    time_zone: tzinfo,
+) -> CollectionState | IncompleteForm | AnswerTooLong | str:
     """
     Take the answer a press gives to its question.
 
     Args:
         press (Press): The press.
         state (CollectionState): The collection state.
-        user_id (str): The presser's Slack user ID.
-        press_state (object): The press's `state`, which holds every form
-            field's current value.
-        time_zone (str | None): The presser's time zone, for a press that
+        time_zone (tzinfo): The presser's time zone, for a press that
             `needs_time_zone`.
 
     Returns:
-        CollectionState | list[str] | AnswerTooLong | str: The state with the
-            answer recorded; the problems that keep a form from being sent,
-            one sentence each; `ANSWER_TOO_LONG`; or what the press is when
-            it answers nothing asked here, to follow "Ignoring" in the log.
+        CollectionState | IncompleteForm | AnswerTooLong | str: The state with
+            the answer recorded; what keeps it from being taken; or what the
+            press is when it answers nothing asked here, to follow "Ignoring"
+            in the log.
     """
-    value = press.choice
-    if press.source == "form":
+    widget = press.widget
+    if widget.interrupt_id in state.answers:
+        return "a button press for a question that has its answer"
+    value = widget.choice
+    if widget.source == "form":
         read = read_form_answer(
             state,
-            interrupt_id=press.interrupt_id,
-            press_state=press_state,
+            interrupt_id=widget.interrupt_id,
+            press_state=press.fields,
             time_zone=time_zone,
         )
         if read is None:
             return "a Send for a question not asked as a form"
         if isinstance(read, list):
-            return read
+            return IncompleteForm(read)
         value = read
     updated = record_answer(
         state,
-        interrupt_id=press.interrupt_id,
+        interrupt_id=widget.interrupt_id,
         value=value,
-        source=press.source,
-        user_id=user_id,
+        source=widget.source,
+        user_id=press.user_id,
     )
     if updated is None:
         return "a button press for an unknown interrupt"
     # The last answer goes straight to the agent, so it needs no room.
     if not is_fully_answered(updated) and not has_room_for_answers(updated):
-        return ANSWER_TOO_LONG
+        return AnswerTooLong()
     return updated
 
 
@@ -1522,12 +1630,12 @@ def replace_answered_form(
     asked = _asked_form(state, interrupt_id)
     if asked is None:
         return blocks
-    form_id, form = asked
+    form_id, question = asked
     name = _escape_mrkdwn(presser_name)
     if not isinstance(answer, dict):
         receipt = f"Cancelled by {name}"
     else:
-        described = describe_answer(form, answer)
+        described = describe_answer(question.form, answer)
         receipt = (
             f"{described}\n— answered by {name}"
             if described
@@ -1644,36 +1752,102 @@ def replace_answered_blocks(
 
 
 def show_answer(
-    press: Press, state: CollectionState, *, presser_name: str, answer: object
-) -> list:
+    press: Press, state: CollectionState, *, names: Mapping[str, str]
+) -> list[dict]:
     """
     Show in a button message what its pressed question was answered with.
 
     Args:
         press (Press): The press, with the message's current blocks.
-        state (CollectionState): The collection state.
-        presser_name (str): The answerer's display name.
-        answer (object): The answer: for Send, the fields that were filled.
+        state (CollectionState): The collection state, with the answer.
+        names (Mapping[str, str]): Display names by Slack ID, for who
+            answered. A name that could not be looked up leaves the raw ID.
 
     Returns:
-        list: The blocks with the question's widgets replaced by its receipt,
-            or as they are when they do not hold the pressed widget.
+        list[dict]: The blocks with the question's widgets replaced by its
+            receipt, or as they are when they do not hold the pressed widget.
     """
-    if press.source in ("form", "cancel"):
+    interrupt_id = press.widget.interrupt_id
+    answer = state.answers.get(interrupt_id)
+    if answer is None:
+        return press.blocks
+    presser_name = names.get(answer.user, answer.user)
+    if answer.source in ("form", "cancel"):
         return replace_answered_form(
             press.blocks,
             state,
-            interrupt_id=press.interrupt_id,
+            interrupt_id=interrupt_id,
             presser_name=presser_name,
-            answer=answer,
+            answer=answer.value,
         )
     replaced = replace_answered_blocks(
         press.blocks,
         action_id=press.action_id,
         presser_name=presser_name,
-        answer=answer,
+        answer=answer.value,
     )
     return press.blocks if replaced is None else replaced
+
+
+@dataclass(frozen=True)
+class QuestionMessage:
+    """A message of Welt's about the questions a run stopped on."""
+
+    text: str
+    # None for a message without any, and so for its metadata.
+    blocks: list[dict] | None = None
+    metadata: dict | None = None
+    # What the log is told of what the message could not keep.
+    warning: str | None = None
+
+
+def build_question_message(
+    blocks: Sequence[dict], state: CollectionState
+) -> QuestionMessage:
+    """
+    Build the message that asks, or shows what was answered so far.
+
+    Args:
+        blocks (Sequence[dict]): Its blocks.
+        state (CollectionState): The collection state to carry.
+
+    Returns:
+        QuestionMessage: The message.
+    """
+    return QuestionMessage(
+        text=build_fallback_text(blocks, default=INTERRUPT_PROMPT_TEXT),
+        blocks=list(blocks),
+        metadata=build_collection_metadata(state),
+        warning=(
+            None
+            if has_room_for_open_calls(state)
+            else "The paused calls do not fit the message's metadata, so an agent "
+            "that keeps no paused run cannot resume"
+        ),
+    )
+
+
+def build_asking_message(blocks: list[dict], state: CollectionState) -> QuestionMessage:
+    """
+    Build the message that a stop's questions are first asked with.
+
+    Args:
+        blocks (list[dict]): The questions (`build_interrupt_blocks`).
+        state (CollectionState): The collection state to carry.
+
+    Returns:
+        QuestionMessage: The message, which says so where the paused run could
+            not be kept, or, for a form that could not be answered here, that
+            instead of the questions.
+    """
+    if loses_form(state):
+        return QuestionMessage(
+            text=FORM_TOO_LARGE_TEXT,
+            warning="A form does not fit the question's metadata",
+        )
+    if loses_paused_run(state):
+        blocks = add_overflow_notice(blocks, PAUSED_RUN_TOO_LARGE_TEXT)
+    return build_question_message(blocks, state)
 
 
 def build_fallback_text(blocks: Sequence, *, default: str) -> str:
@@ -1701,7 +1875,7 @@ def build_fallback_text(blocks: Sequence, *, default: str) -> str:
     return _clip(blocks_as_markdown(list(blocks)), _FALLBACK_TEXT_MAX) or default
 
 
-def append_context_notice(blocks: Sequence, text: str) -> list:
+def append_context_notice(blocks: Sequence[dict], text: str) -> list[dict]:
     """
     Add a notice to the end of the receipt line a stop ends with.
 
@@ -1713,15 +1887,21 @@ def append_context_notice(blocks: Sequence, text: str) -> list:
     holds, and answering it leaves the count unchanged.
 
     Args:
-        blocks (Sequence): The message's current blocks.
+        blocks (Sequence[dict]): The message's current blocks.
         text (str): The notice text.
 
     Returns:
-        list: The blocks with the notice at the end of the last one.
+        list[dict]: The blocks with the notice at the end of the last one, or
+            under it when it is no such line and the message has room.
     """
-    *rest, last = blocks
     notice = {"type": "plain_text", "text": text}
-    return [*rest, {**last, "elements": [*last["elements"], notice]}]
+    last = blocks[-1] if blocks else {}
+    if last.get("type") == "context":
+        joined = {**last, "elements": [*entries_in(last, "elements"), notice]}
+        return [*blocks[:-1], joined]
+    if len(blocks) >= _MAX_BLOCKS:
+        return [*blocks]
+    return [*blocks, {"type": "context", "elements": [notice]}]
 
 
 def _receipt_label(block: object, action_id: str, answer: object) -> str | None:

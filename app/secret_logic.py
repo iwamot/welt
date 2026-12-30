@@ -6,9 +6,11 @@ may still be used and what shape the secret must have.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from typing import NamedTuple
+
+from app.env_logic import SLACK_SECRET_KEYS
+from app.json_logic import read_json, text_in
 
 
 class CachedSecret(NamedTuple):
@@ -37,21 +39,29 @@ def reusable_secret(
     return cached.secret
 
 
-def parse_slack_secret(secret_string: str) -> Mapping[str, str]:
+def read_slack_secret(response: Mapping[str, object]) -> dict[str, str] | ValueError:
     """
-    Parse the secret's JSON.
+    Read the Slack credentials from what Secrets Manager gave.
 
     Args:
-        secret_string (str): The secret's SecretString.
+        response (Mapping[str, object]): What GetSecretValue answered.
 
     Returns:
-        Mapping[str, str]: The secret's JSON object.
-
-    Raises:
-        json.JSONDecodeError: If the secret is not JSON.
-        TypeError: If the secret holds JSON other than an object.
+        dict[str, str] | ValueError: The credentials the secret holds, keyed
+            like the environment variables; or why it cannot be used, as an
+            error returned rather than raised. What it says shows nothing of
+            the secret.
     """
-    secret = json.loads(secret_string)
+    text = text_in(response, "SecretString")
+    secret = None if text is None else read_json(text)
     if not isinstance(secret, dict):
-        raise TypeError("SLACK_SECRET_ARN must name a secret holding a JSON object")
-    return secret
+        return ValueError("SLACK_SECRET_ARN must name a secret holding a JSON object")
+    credentials: dict[str, str] = {}
+    for name in SLACK_SECRET_KEYS:
+        if name not in secret:
+            continue
+        value = secret[name]
+        if not isinstance(value, str):
+            return ValueError(f"{name} in SLACK_SECRET_ARN's secret must be text")
+        credentials[name] = value
+    return credentials

@@ -1,13 +1,26 @@
-"""Pure logic for a reply that fails: what it raises and what the thread is told."""
+"""Pure logic for the end of a reply: what it leaves to do, or how it failed."""
 
 from __future__ import annotations
 
-from cobito import TIMEOUT_TEXT
+import logging
+from dataclasses import dataclass, replace
+
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
 
 from app.agent_logic import AgentBusy, AgentSilenceTimeout, AgentUnreachable
-from app.stream_logic import FinalStreamError, RenderEvent, RunStopped, StreamError
+from app.stream_logic import (
+    AguiMessage,
+    FinalStreamError,
+    HeldMessages,
+    Interrupt,
+    RenderEvent,
+    RunStopped,
+    StreamError,
+)
 
-# Part of the fixed texts of Welt's own messages (see `bolt_listeners`).
+# Part of the fixed texts of Welt's own messages (see `interrupt_logic`). Those
+# for a failure, a timeout, and a shutdown are cobito's, shared with every app
+# built on it.
 AGENT_BUSY_TEXT = ":warning: The agent is busy right now. Please try again in a moment."
 AGENT_UNREACHABLE_TEXT = (
     ":warning: Could not reach the agent. Please tell whoever runs this bot."
@@ -65,40 +78,130 @@ def may_resend(error: Exception) -> bool:
     )
 
 
-def refusal_text(error: AgentBusy | AgentUnreachable) -> str:
+def counts_as_reply(event: object) -> bool:
     """
-    Word what the thread is told when the agent refused an invocation.
+    Tell whether an event means that the agent started on the reply.
 
     Args:
-        error (AgentBusy | AgentUnreachable): The refusal.
+        event (object): A render event of the reply.
 
     Returns:
-        str: The text.
+        bool: False for an error the agent reports, which is how it tells of
+            the failure itself, a conversation its model refused among them.
     """
-    return AGENT_BUSY_TEXT if isinstance(error, AgentBusy) else AGENT_UNREACHABLE_TEXT
+    return not isinstance(event, StreamError)
+
+
+@dataclass(frozen=True)
+class ReplyFailure:
+    """A reply that failed: what the thread is told, and what the log is."""
+
+    text: str
+    reason: str
+    # The logging level the reason is worth.
+    level: int
+    # What to log the traceback of, where the reason does not say it all.
+    error: Exception | None = None
+
+
+def read_reply_failure(error: Exception) -> ReplyFailure:
+    """
+    Decide what is said of a reply that failed.
+
+    Args:
+        error (Exception): What the reply failed with.
+
+    Returns:
+        ReplyFailure: What to say.
+    """
+    match error:
+        case AgentSilenceTimeout():
+            return ReplyFailure(TIMEOUT_TEXT, "The agent went quiet", logging.WARNING)
+        case AgentBusy():
+            return ReplyFailure(
+                AGENT_BUSY_TEXT, "Failed to invoke the agent", logging.ERROR, error
+            )
+        case AgentUnreachable():
+            return ReplyFailure(
+                AGENT_UNREACHABLE_TEXT,
+                "Failed to invoke the agent",
+                logging.ERROR,
+                error,
+            )
+        case RunStoppedError():
+            return ReplyFailure(
+                RUN_STOPPED_TEXT, "The agent stopped the run", logging.WARNING
+            )
+        case _:
+            return ReplyFailure(
+                REPLY_FAILURE_TEXT, "Failed to reply", logging.ERROR, error
+            )
 
 
 def read_resume_start(
-    first: RenderEvent | None, failure: Exception | None
-) -> RenderEvent | str:
+    first: RenderEvent | Exception | None,
+) -> RenderEvent | ReplyFailure:
     """
     Judge from how a resume started whether there is a reply to stream.
 
     Args:
-        first (RenderEvent | None): The first event of the resumed run, or
-            None when there was none.
-        failure (Exception | None): What waiting for that event failed with.
+        first (RenderEvent | Exception | None): The first event of the resumed
+            run, or what waiting for it failed with; None when there was none.
 
     Returns:
-        RenderEvent | str: The event the reply starts with, or the notice to
-            put under the questions when the resume gave no reply.
+        RenderEvent | ReplyFailure: The event the reply starts with, or what
+            is said of a resume that gave no reply.
     """
-    if isinstance(failure, AgentSilenceTimeout):
-        return TIMEOUT_TEXT
-    if isinstance(failure, (AgentBusy, AgentUnreachable)):
-        return refusal_text(failure)
-    if isinstance(first, RunStopped):
-        return RUN_STOPPED_TEXT
-    if first is None or isinstance(first, StreamError):
-        return RESUME_FAILURE_TEXT
-    return first
+    match first:
+        case AgentSilenceTimeout() | AgentBusy() | AgentUnreachable():
+            return read_reply_failure(first)
+        case Exception():
+            return ReplyFailure(
+                RESUME_FAILURE_TEXT,
+                "Failed to resume the agent",
+                logging.ERROR,
+                first,
+            )
+        case RunStopped():
+            return ReplyFailure(
+                RUN_STOPPED_TEXT, "The agent stopped the run", logging.WARNING
+            )
+        case StreamError():
+            return ReplyFailure(
+                RESUME_FAILURE_TEXT,
+                f"The agent reported an error on resume: {first.message}",
+                logging.ERROR,
+            )
+        case None:
+            return ReplyFailure(
+                RESUME_FAILURE_TEXT, "The agent resumed with no reply", logging.WARNING
+            )
+        case _:
+            return first
+
+
+@dataclass(frozen=True)
+class ShownReply:
+    """What a reply that was shown to its end leaves to do."""
+
+    # The questions its run stopped on, in the order they came.
+    interrupts: tuple[Interrupt, ...] = ()
+    # The messages to hold with them.
+    held: tuple[AguiMessage, ...] = ()
+
+
+def with_left(shown: ShownReply, event: Interrupt | HeldMessages) -> ShownReply:
+    """
+    Add what an event leaves to do after the reply.
+
+    Args:
+        shown (ShownReply): What the events before it leave.
+        event (Interrupt | HeldMessages): The event.
+
+    Returns:
+        ShownReply: The same with a question added last, or with the messages
+            to hold in place of any before.
+    """
+    if isinstance(event, HeldMessages):
+        return replace(shown, held=event.messages)
+    return replace(shown, interrupts=(*shown.interrupts, event))

@@ -8,12 +8,14 @@ tool-use indicator, a generated file, a question, or a stream error.
 from __future__ import annotations
 
 import base64
-import binascii
-import json
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from typing import NotRequired, TypedDict, TypeGuard
 
 from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
+
+from app.form_logic import QuestionForm
+from app.json_logic import fields_in, read_json, text_in
 
 
 @dataclass(frozen=True)
@@ -26,10 +28,9 @@ class Interrupt:
     # The field a typed answer goes into, for an AG-UI question that takes an
     # object; None sends it as it was typed.
     answer_field: str | None = field(default=None, repr=False)
-    # The `responseSchema` of an AG-UI question asked as a form, one input
-    # per field under Send and Cancel; None for a question asked with
-    # buttons or a text field.
-    form_schema: dict | None = field(default=None, repr=False)
+    # The form of an AG-UI question asked with one, one input per field under
+    # Send and Cancel; None for a question asked with buttons or a text field.
+    form: QuestionForm | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,69 @@ class Cancelled:
 
 
 CANCELLED = Cancelled()
+
+
+class ToolCallFunction(TypedDict):
+    """What a tool call runs."""
+
+    name: str
+    # The JSON text the model wrote.
+    arguments: str
+
+
+class ToolCall(TypedDict):
+    """A tool call of an AG-UI message."""
+
+    id: str
+    function: ToolCallFunction
+
+
+class AguiMessage(TypedDict):
+    """
+    A message of an AG-UI conversation, as far as Welt reads it.
+
+    What else it holds is the agent's, and goes back to the agent as it came.
+    """
+
+    id: str
+    role: str
+    # An assistant message's calls, and a tool message's call.
+    toolCalls: NotRequired[list[ToolCall] | None]
+    toolCallId: NotRequired[str]
+
+
+def is_message(value: object) -> TypeGuard[AguiMessage]:
+    """
+    Tell whether a value is a message Welt can read.
+
+    Args:
+        value (object): What should be one, from the agent or from metadata.
+
+    Returns:
+        TypeGuard[AguiMessage]: True when what Welt reads of it is well-formed.
+    """
+    if not isinstance(value, dict):
+        return False
+    calls = value.get("toolCalls")
+    return (
+        text_in(value, "id") is not None
+        and text_in(value, "role") is not None
+        and ("toolCallId" not in value or text_in(value, "toolCallId") is not None)
+        and (
+            calls is None
+            or (isinstance(calls, list) and all(_is_tool_call(call) for call in calls))
+        )
+    )
+
+
+def _is_tool_call(value: object) -> bool:
+    """Tell whether a value is a tool call Welt can read."""
+    function = fields_in(value, "function")
+    return (
+        text_in(value, "id") is not None
+        and text_in(function, "name") is not None
+        and text_in(function, "arguments") is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -50,7 +114,7 @@ class HeldMessages:
     the question is in the thread too, but after it.
     """
 
-    messages: tuple[dict, ...]
+    messages: tuple[AguiMessage, ...]
 
 
 @dataclass(frozen=True)
@@ -102,31 +166,31 @@ def split_lines(chunks: Iterable[bytes]) -> Iterator[bytes]:
         yield pending
 
 
-def parse_sse_data_line(line: str) -> dict | None:
-    """
-    Parse one SSE line into its JSON object.
+class UnreadableLineError(ValueError):
+    """A line of the agent's stream that says something, but holds no event."""
 
-    AgentCore Runtime emits each yielded event as a `data: {json}` line. Returns
-    the decoded object for a `data:` line carrying a JSON object, or None for
-    anything else (comments, blank lines, non-object or malformed JSON).
+
+def read_sse_line(line: bytes) -> dict | UnreadableLineError | None:
+    """
+    Read one SSE line as the event it carries.
+
+    AgentCore Runtime emits each yielded event as a `data: {json}` line.
 
     Args:
-        line (str): A single line from the SSE response stream.
+        line (bytes): A single line of the SSE response stream.
 
     Returns:
-        dict | None: The decoded event object, or None if not applicable.
+        dict | UnreadableLineError | None: The event; for a line that says
+            something else, that, as an error returned rather than raised,
+            since the agent usually yielded what the Runtime SDK could not
+            keep as JSON, which it degrades to a quoted string; None for a
+            blank line.
     """
-    line = line.strip()
-    if not line.startswith("data:"):
+    text = line.decode("utf-8", errors="replace").strip()
+    if not text:
         return None
-    payload = line[len("data:") :].strip()
-    if not payload:
-        return None
-    try:
-        decoded = json.loads(payload)
-    except json.JSONDecodeError:
-        return None
-    return decoded if isinstance(decoded, dict) else None
+    event = read_json(text.removeprefix("data:")) if text.startswith("data:") else None
+    return event if isinstance(event, dict) else UnreadableLineError(text)
 
 
 def parse_file_output(file: dict) -> FileOutput | None:
@@ -141,12 +205,11 @@ def parse_file_output(file: dict) -> FileOutput | None:
             the base64 payload is missing or malformed. An empty file is
             left to `cobito.ReplyRenderer`, which skips it with a warning.
     """
-    name = file.get("name")
-    data = file.get("bytes")
-    if not isinstance(name, str) or not name or not isinstance(data, str):
+    name, data = text_in(file, "name"), text_in(file, "bytes")
+    if not name or data is None:
         return None
     try:
         decoded = base64.b64decode(data, validate=True)
-    except binascii.Error:
+    except ValueError:
         return None
     return FileOutput(name=name, data=decoded)

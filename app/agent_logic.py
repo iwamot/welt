@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Literal
 
 from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.exceptions import ConnectionError as AwsConnectionError
+
+from app.json_logic import fields_in, read_json
 
 # InvokeAgentRuntime takes a runtimeSessionId of 33 to 256 characters.
 RUNTIME_SESSION_ID_MIN_LENGTH = 33
@@ -78,7 +79,7 @@ def build_runtime_session_id(
     return joined.ljust(RUNTIME_SESSION_ID_MIN_LENGTH, "_")
 
 
-def build_runtime_user_id(*, team_id: str | None, user_id: str) -> str:
+def build_runtime_user_id(*, team_id: str | None, user_id: str | None) -> str | None:
     """
     Build the AgentCore runtimeUserId for a verified Slack user.
 
@@ -88,12 +89,14 @@ def build_runtime_user_id(*, team_id: str | None, user_id: str) -> str:
 
     Args:
         team_id (str | None): The Slack team ID.
-        user_id (str): The verified Slack user ID.
+        user_id (str | None): The verified Slack user ID, or None for a turn
+            on nobody's behalf.
 
     Returns:
-        str: The identity string, e.g. ``slack:T0123456:U0123456``.
+        str | None: The identity string, e.g. ``slack:T0123456:U0123456``, or
+            None for nobody.
     """
-    return f"slack:{team_id or '-'}:{user_id}"
+    return None if user_id is None else f"slack:{team_id or '-'}:{user_id}"
 
 
 def parse_arn_region(arn: str) -> str | None:
@@ -117,7 +120,7 @@ def parse_arn_region(arn: str) -> str | None:
     return None
 
 
-def classify_refusal(status: int | None) -> Literal["busy", "unreachable"] | None:
+def name_refusal(status: object) -> AgentBusy | AgentUnreachable | None:
     """
     Say why an agent refused an invocation, where its status settles that.
 
@@ -126,18 +129,52 @@ def classify_refusal(status: int | None) -> Literal["busy", "unreachable"] | Non
     server error, for one.
 
     Args:
-        status (int | None): The HTTP status of the refusal, if it had one.
+        status (object): The HTTP status of the refusal, if it had one.
 
     Returns:
-        Literal["busy", "unreachable"] | None: "busy" when a later try may
-            pass, "unreachable" when Welt may not call the agent or it is not
-            there, and None otherwise.
+        AgentBusy | AgentUnreachable | None: `AgentBusy` when a later try may
+            pass, `AgentUnreachable` when Welt may not call the agent or it is
+            not there, and None otherwise.
     """
-    if status in (409, 429):
-        return "busy"
-    if status in (401, 403, 404):
-        return "unreachable"
-    return None
+    match status:
+        case 409 | 429:
+            return AgentBusy()
+        case 401 | 403 | 404:
+            return AgentUnreachable()
+        case _:
+            return None
+
+
+def is_success(status: int) -> bool:
+    """
+    Tell whether an HTTP status is one of success.
+
+    Args:
+        status (int): The status.
+
+    Returns:
+        bool: True for 200 to 299.
+    """
+    return 200 <= status < 300
+
+
+def local_refusal(status: int) -> LocalAgentError | None:
+    """
+    Tell whether the local agent refused an invocation.
+
+    A Runtime invoke fails as an exception boto3 raises; a local one answers
+    with a status and raises nothing. Left at that, the error body would read
+    as an event stream carrying nothing. What went wrong is the local agent's
+    own to report, on the console it runs in, so the status is all this
+    carries.
+
+    Args:
+        status (int): The HTTP status it answered with.
+
+    Returns:
+        LocalAgentError | None: The refusal, to raise; None for a success.
+    """
+    return None if is_success(status) else LocalAgentError(status)
 
 
 def name_failure(error: Exception) -> Exception | None:
@@ -171,44 +208,42 @@ def name_failure(error: Exception) -> Exception | None:
     if isinstance(error, (AwsConnectionError, ConnectionRefusedError)):
         return AgentUnreachable()
     if isinstance(error, LocalAgentError):
-        status = error.status
-    elif isinstance(error, ClientError):
-        if error.response.get("Error", {}).get("Code") == QUOTA_EXCEEDED_CODE:
-            return AgentBusy()
-        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    else:
+        return name_refusal(error.status)
+    if not isinstance(error, ClientError):
         return None
-    match classify_refusal(status):
-        case "busy":
-            return AgentBusy()
-        case "unreachable":
-            return AgentUnreachable()
-    return None
+    if fields_in(error.response, "Error").get("Code") == QUOTA_EXCEEDED_CODE:
+        return AgentBusy()
+    return name_refusal(
+        fields_in(error.response, "ResponseMetadata").get("HTTPStatusCode")
+    )
 
 
 def read_refusal_body(body: bytes) -> bytes:
     """
     Give a refusal's body in a form botocore's parser takes.
 
-    The parser reads UTF-8, and takes any JSON in it for an object, as AWS
-    sends. An agent served elsewhere, or a proxy in front of it, may answer
-    with a JSON string or a page in another encoding, which becomes the
-    message here.
+    The parser reads UTF-8, and takes any JSON in it for an object whose
+    fields are text, as AWS sends. An agent served elsewhere, or a proxy in
+    front of it, may answer with a JSON string or a page in another encoding,
+    which becomes the message here.
 
     Args:
         body (bytes): The body, as it came.
 
     Returns:
-        bytes: The body, as UTF-8 that is a JSON object or no JSON at all.
+        bytes: A JSON object of what the body says in text, or nothing for an
+            empty body.
     """
     text = body.decode("utf-8", errors="replace")
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return text.encode()
-    if isinstance(parsed, dict):
-        return text.encode()
-    return json.dumps({"message": text}).encode()
+    if not text:
+        return b""
+    parsed = read_json(text)
+    said = (
+        {name: value for name, value in parsed.items() if isinstance(value, str)}
+        if isinstance(parsed, dict)
+        else {"message": text}
+    )
+    return json.dumps(said).encode()
 
 
 def build_invoke_headers(
@@ -239,6 +274,24 @@ def build_invoke_headers(
     if user_id is None:
         return headers
     return {**headers, "X-Amzn-Bedrock-AgentCore-Runtime-User-Id": user_id}
+
+
+def build_local_headers(session_id: str) -> dict[str, str]:
+    """
+    Build the headers of an invocation of the local agent.
+
+    Args:
+        session_id (str): The runtimeSessionId, which travels in the header the
+            SDK's local server reads.
+
+    Returns:
+        dict[str, str]: The headers.
+    """
+    return {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
+    }
 
 
 def build_user_kwargs(user_id: str | None) -> dict[str, str]:

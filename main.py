@@ -6,19 +6,17 @@ Starts a Bolt AsyncApp on Socket Mode and routes new posts to the agent.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import signal
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
 import boto3
 from cobito import (
     QueuedRequest,
-    close_open_streams,
     poll_queue,
     queue_region,
-    scopes_from_header,
 )
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncAck, AsyncApp
@@ -26,139 +24,176 @@ from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
-from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import bolt_listeners
-from app.agent_service import init_client, init_url_client, log_local_mode
-from app.bolt_logic import FORM_FIELD_ACTION_ID, INTERRUPT_ACTION_PATTERN
+from app.agent_service import connect_agent
+from app.attempt import attempt
+from app.background import in_background
+from app.bolt_listeners import Welt
+from app.bolt_logic import (
+    FORM_FIELD_ACTION_ID,
+    INTERRUPT_ACTION_PATTERN,
+    Bot,
+    read_bot,
+)
 from app.bolt_middlewares import before_authorize
-from app.env import Env, load_env, require_env
+from app.env_logic import Env, load_env, require_env
+from app.identity_service import identify
+from app.log_service import use_log_level
 
 logger = logging.getLogger(__name__)
 
 
-async def main() -> None:
+def set_up_logging(env: Env) -> None:
     """
-    Start Welt: connect to Slack over Socket Mode and serve until a signal.
+    Have the logs written at the levels configured, and the boot warnings.
 
-    Returns:
-        None
+    Timestamps matter here: unlike Lambda, where CloudWatch stamps every line,
+    a local terminal shows only what the format carries.
+
+    Args:
+        env (Env): The validated configuration.
     """
-    env = load_env(os.environ)
-    slack_app_token = require_env(os.environ, "SLACK_APP_TOKEN")
-    # Timestamps matter here: unlike Lambda, where CloudWatch stamps every
-    # line, a local terminal shows only what the format carries.
     logging.basicConfig(
         level=env.deps_log_level,
         format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
     )
-    # LOG_LEVEL applies to Welt's own loggers only, cobito's among them (it
-    # holds Welt's Slack side); the root level above (DEPS_LOG_LEVEL) covers
-    # the dependencies. See Env.deps_log_level.
-    logging.getLogger("app").setLevel(env.log_level)
-    logging.getLogger("cobito").setLevel(env.log_level)
-    logger.setLevel(env.log_level)
+    use_log_level(env, __name__)
     for warning in env.boot_warnings:
         logger.warning(warning)
-    # An agent addressed by AGENT_URL needs no ARN; with neither, there is no
-    # region and Welt runs in local mode.
-    if env.agent_url is not None:
-        init_url_client(url=env.agent_url, signing=env.agent_sigv4)
-    elif env.agent_region is None:
-        log_local_mode()
-    else:
-        init_client(region_name=env.agent_region)
+
+
+async def main() -> None:
+    """
+    Configure Welt from the environment, and serve until a signal.
+
+    Returns:
+        None
+    """
+    env = load_env(os.environ, log_levels=logging.getLevelNamesMapping())
+    if isinstance(env, ValueError):
+        raise env
+    slack_app_token = require_env(os.environ, "SLACK_APP_TOKEN")
+    if isinstance(slack_app_token, ValueError):
+        raise slack_app_token
+    set_up_logging(env)
+    await serve(Welt(env, connect_agent(env.agent)), slack_app_token)
+
+
+async def serve(welt: Welt, slack_app_token: str) -> None:
+    """
+    Answer what Slack and the queue send until a signal.
+
+    The replies in flight are cancelled only once the process ends, as Bolt
+    runs the listeners as untracked tasks. Each then tells its thread by itself.
+
+    Args:
+        welt (Welt): What the replies are made with.
+        slack_app_token (str): The app-level token.
+    """
 
     # Given only the token, Bolt asks Slack whose it is when the first event
     # arrives, and drops the event when that fails. So Welt asks before it
     # connects, where a failure ends the start, and Bolt is given the answer.
     async def authorize() -> AuthorizeResult:
-        return AuthorizeResult.from_auth_test_response(
-            auth_test_response=identity,
-            bot_token=env.slack_bot_token,
-            bot_scopes=identity.headers.get("x-oauth-scopes"),
-        )
+        return authorized
 
-    app = create_bolt_app(env, authorize)
-    identity = await app.client.auth_test()
-    handler = AsyncSocketModeHandler(app, slack_app_token)
+    app = create_bolt_app(welt, authorize)
+    authorized = await identify(app.client, welt.env.slack_bot_token)
+    bot = read_bot(authorized)
+    if isinstance(bot, ValueError):
+        raise bot
+
+    async with (
+        connected_to_slack(app, slack_app_token),
+        queued_requests_answered(welt, app.client, bot, team_id=authorized.team_id),
+    ):
+        await shutdown_signal()
+        logger.info("Shutting down...")
+
+
+async def shutdown_signal() -> None:
+    """Wait for the signal to stop."""
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(signum, stop.set)
-
-    await handler.connect_async()
-    polling = await start_polling(env, app.client, identity, env.sqs_queue_url)
+        asyncio.get_running_loop().add_signal_handler(signum, stop.set)
     await stop.wait()
-    logger.info("Shutting down...")
-    if polling is not None:
-        polling.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await polling
-    # The replies in flight are still to be closed, whatever comes of this.
-    try:
-        await handler.close_async()
-    except Exception:
-        logger.debug("Failed to close the Slack connection", exc_info=True)
-    # Bolt runs the listeners as untracked tasks, so the replies in flight
-    # are cancelled when the loop closes and never reach their own cleanup.
-    # Their messages are closed here instead, while there is still a loop.
-    await close_open_streams()
 
 
-async def start_polling(
-    env: Env,
-    client: AsyncWebClient,
-    identity: AsyncSlackResponse,
-    queue_url: str | None,
-) -> asyncio.Task[None] | None:
+@asynccontextmanager
+async def connected_to_slack(
+    app: AsyncApp, slack_app_token: str
+) -> AsyncGenerator[None]:
     """
-    Start answering the requests that arrive on SQS_QUEUE_URL's queue.
-
-    Nothing starts when the queue is not set. A queued request comes with
-    none of the context a Slack event carries, so the workspace, Welt's own
-    user ID and the bot token's scopes come from what Slack said of the token.
+    Take what Slack sends while the body runs.
 
     Args:
-        env (Env): The validated configuration.
+        app (AsyncApp): Handles it.
+        slack_app_token (str): The app-level token.
+    """
+    connection = AsyncSocketModeHandler(app, slack_app_token)
+    try:
+        await connection.connect_async()
+        yield
+    finally:
+        await attempt(
+            connection.close_async,
+            failure="Failed to close the Slack connection",
+            level=logging.DEBUG,
+        )
+
+
+def queued_requests_answered(
+    welt: Welt, client: AsyncWebClient, bot: Bot, *, team_id: str | None
+) -> AbstractAsyncContextManager[None]:
+    """
+    Answer the requests that arrive on SQS_QUEUE_URL's queue, if one is set,
+    while the body runs.
+
+    A queued request comes with none of the context a Slack event carries, so
+    the workspace and who Welt is come from what Slack said of the token.
+
+    Args:
+        welt (Welt): What the replies are made with.
         client (AsyncWebClient): The Slack Web API client.
-        identity (AsyncSlackResponse): Slack's answer to auth.test.
-        queue_url (str | None): The queue's URL, if one is set.
+        bot (Bot): Welt, as Slack knows it.
+        team_id (str | None): The workspace's team ID.
 
     Returns:
-        asyncio.Task[None] | None: The polling, to cancel on shutdown; None
-            when there is no queue.
+        AbstractAsyncContextManager[None]: Has them answered.
     """
-    if not queue_url:
-        return None
-    sqs = boto3.client("sqs", region_name=queue_region(queue_url))
-    team_id = identity["team_id"]
-    bot_user_id = identity["user_id"]
-    bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
+    queue_url = welt.env.sqs_queue_url
+    if queue_url is None:
+        return nullcontext()
 
     async def answer(request: QueuedRequest, thread_ts: str) -> None:
         await bolt_listeners.answer_queued_request(
-            env=env,
+            welt=welt,
             client=client,
             request=request,
             thread_ts=thread_ts,
             team_id=team_id,
-            bot_user_id=bot_user_id,
-            bot_scopes=bot_scopes,
+            bot=bot,
         )
 
+    region = queue_region(queue_url)
+    if isinstance(region, ValueError):
+        raise region
+    sqs = boto3.client("sqs", region_name=region)
     logger.info("Answering the requests on %s", queue_url)
-    return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
+    return in_background(
+        poll_queue(sqs, queue_url, client, answer), name="queued-requests"
+    )
 
 
 def create_bolt_app(
-    env: Env, authorize: Callable[[], Awaitable[AuthorizeResult]]
+    welt: Welt, authorize: Callable[[], Awaitable[AuthorizeResult]]
 ) -> AsyncApp:
     """
     Create and configure the Slack Bolt app instance.
 
     Args:
-        env (Env): The validated configuration.
+        welt (Welt): What the replies are made with.
         authorize (Callable[[], Awaitable[AuthorizeResult]]): Tells Bolt whose
             the bot token is, for each event.
 
@@ -166,7 +201,7 @@ def create_bolt_app(
         AsyncApp: The configured Slack Bolt app instance.
     """
     app = AsyncApp(
-        token=env.slack_bot_token,
+        token=welt.env.slack_bot_token,
         before_authorize=before_authorize,
         authorize=authorize,
         process_before_response=True,
@@ -177,14 +212,14 @@ def create_bolt_app(
         context: AsyncBoltContext, payload: dict, client: AsyncWebClient
     ) -> None:
         await bolt_listeners.respond_to_new_post(
-            env=env, context=context, payload=payload, client=client
+            welt=welt, context=context, payload=payload, client=client
         )
 
     async def respond_to_interrupt_action(
         context: AsyncBoltContext, body: dict, payload: dict, client: AsyncWebClient
     ) -> None:
         await bolt_listeners.respond_to_interrupt_action(
-            env=env, context=context, body=body, payload=payload, client=client
+            welt=welt, context=context, body=body, payload=payload, client=client
         )
 
     app.event("message")(ack=just_ack, lazy=[respond_to_new_post])
