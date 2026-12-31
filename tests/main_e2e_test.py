@@ -45,9 +45,16 @@ DELIVERY = {
         },
     },
 }
-# Where the agent is told to be: at a URL, and on AgentCore Runtime, which boto3
-# is pointed at this machine for.
+# Where the agent is told to be: at a URL, at one whose requests are signed, and
+# on AgentCore Runtime, which boto3 is pointed at this machine for.
 AT_URL = {"AGENT_URL": "{url}"}
+AT_SIGNED_URL = {
+    "AGENT_URL": "{url}",
+    "AGENT_SIGV4_SERVICE": "lambda",
+    "AGENT_SIGV4_REGION": "us-east-1",
+    "AWS_ACCESS_KEY_ID": "test",
+    "AWS_SECRET_ACCESS_KEY": "test",
+}
 ON_RUNTIME = {
     "AGENT_ARN": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/welt",
     "AWS_ACCESS_KEY_ID": "test",
@@ -171,7 +178,7 @@ async def run_until_answered(
         await runner.cleanup()
 
 
-@pytest.mark.parametrize("agent", [AT_URL, ON_RUNTIME])
+@pytest.mark.parametrize("agent", [AT_URL, AT_SIGNED_URL, ON_RUNTIME])
 def test_a_post_is_answered_in_its_thread(agent: dict[str, str], tmp_path: Path):
     slack = FakeSlack()
     assert asyncio.run(run_until_answered(slack, agent, tmp_path)) == 0
