@@ -9,6 +9,7 @@ mise install
 # Python
 uv sync --locked
 mise run licenses python
+mise run tables python
 uv audit
 uv-override-prune --fix
 ruff check --fix
